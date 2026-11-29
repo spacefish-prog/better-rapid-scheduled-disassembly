@@ -142,29 +142,3 @@ The add-on is built against ReShade's add-on API headers (© Patrick Mours, BSD-
 their licence in `LICENSES\`. ReShade itself is installed separately from [reshade.me](https://reshade.me).
 
 ---
-
-## For developers
-
-| Piece | Source | Installed as | Reloads |
-|---|---|---|---|
-| Loader (ReShade add-on, fixed) | `addon/src/loader.cpp` | `mfx_loader.addon64` | DCS start |
-| Renderer | `addon/src/core.cpp`, `addon/src/impacts_*.hpp` | `missile_fx\mfx_core.dll` | live (hot swap) |
-| Shader | `addon/shaders/impacts.hlsl` | `missile_fx\impacts.hlsl` | live |
-| Look and physics | `config/impacts.json` | `missile_fx\impacts.json` | live |
-| Hook loader | `src/missile_fx_hook.lua` | `Scripts\Hooks\missile_fx_hook.lua` | DCS start |
-| Hook logic | `src/missile_fx/mfx_logic.lua` | `Scripts\MissileFX\mfx_logic.lua` | live |
-
-How the hook reaches the renderer:
-- The camera and model time go over UDP to `127.0.0.1:42071`, one packet per frame.
-- Missile bursts go to `Scripts\MissileFX\mfx_events.txt`.
-- The renderer writes a heartbeat file there. Without a fresh heartbeat the hook sends nothing.
-
-How the renderer fits its bursts into DCS's picture (camera, depth, draw order, cloud occlusion) is in `docs/CAMERA.md`.
-
-```
-cd addon && ./build.sh                     # native tests + MinGW cross-build (needs mingw-w64-gcc, clang, and the
-                                           # ReShade headers in addon/third_party/reshade - build.sh prints the clone)
-python3 tests/check.py                     # the real hook under a stubbed DCS (needs luajit)
-python3 -I tools/make_release.py 0.5       # player zip -> build/release/
-./deploy.sh core | lua | status            # dev-box deployment (LAN, ssh)
-```
