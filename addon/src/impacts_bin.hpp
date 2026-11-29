@@ -1,0 +1,190 @@
+// missile_fx impacts: GPU data layout and screen-tile binning (portable C++, natively tested in tests/test_impacts.cpp)
+#pragma once
+#include "impacts_sim.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace mfx {
+
+struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; };
+struct GBlob { float c[3]; float rho; float m0[4]; float m1[4]; float col[3]; float p0; float em[3]; float p1; };
+struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; };
+static_assert(sizeof(GTube) == 64 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 208, "GPU struct layout");
+
+struct CamView {          // this frame's camera: DCS's own rotation + projection, Lua world position
+	V3 pos, fwd, right, up;
+	double tan_h, tan_v, near_m;
+	int W, H;
+};
+
+// smallest eigenvalue of a symmetric 3x3 (closed form) -> the ellipsoid's largest radius 1/sqrt(lambda_min)
+inline double sym3_min_eig(const double M[3][3])
+{
+	double p1 = M[0][1] * M[0][1] + M[0][2] * M[0][2] + M[1][2] * M[1][2];
+	double q = (M[0][0] + M[1][1] + M[2][2]) / 3.0;
+	if (p1 < 1e-30) return std::min({M[0][0], M[1][1], M[2][2]});
+	double p2 = (M[0][0] - q) * (M[0][0] - q) + (M[1][1] - q) * (M[1][1] - q) + (M[2][2] - q) * (M[2][2] - q) + 2 * p1;
+	double p = std::sqrt(p2 / 6.0);
+	double B[3][3];
+	for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) B[i][j] = (M[i][j] - (i == j ? q : 0)) / p;
+	double r = (B[0][0] * (B[1][1] * B[2][2] - B[1][2] * B[2][1]) - B[0][1] * (B[1][0] * B[2][2] - B[1][2] * B[2][0]) +
+	            B[0][2] * (B[1][0] * B[2][1] - B[1][1] * B[2][0])) / 2.0;
+	double phi = r <= -1 ? 3.141592653589793 / 3 : (r >= 1 ? 0 : std::acos(r) / 3);
+	return q + 2 * p * std::cos(phi + 2 * 3.141592653589793 / 3);
+}
+
+// Bins primitives into tiles. Output: per tile (first, count) and the flat index list (bit 31 = blob).
+struct Binned {
+	std::vector<GTube> tubes;
+	std::vector<GBlob> blobs;
+	std::vector<uint32_t> range;   // 2 per tile
+	std::vector<uint32_t> list;
+	int tiles_x = 0, tiles_y = 0;
+	size_t max_per_tile = 0, busy_tiles = 0, culled = 0;
+	Noise nz;   // from Prims: billow erosion (FrameCB.noise)
+	int layers = 0;   // from Prims: smoke layering (FrameCB.noise3.w)
+};
+
+// world-axis half extents of the 3-sigma ellipsoid exp(-x'Mx): 3 * sqrt(diag(M^-1))
+inline V3 ellipsoid_half_extents(const double M[3][3])
+{
+	double a = M[0][0], b = M[0][1], c = M[0][2], d = M[1][1], e = M[1][2], f = M[2][2];
+	double c00 = d * f - e * e, c11 = a * f - c * c, c22 = a * d - b * b;
+	double det = a * c00 - b * (b * f - e * c) + c * (b * e - d * c);
+	if (det <= 1e-30) return V3(1e6, 1e6, 1e6);
+	return V3(3 * std::sqrt(std::max(c00 / det, 0.0)), 3 * std::sqrt(std::max(c11 / det, 0.0)), 3 * std::sqrt(std::max(c22 / det, 0.0)));
+}
+
+// Screen rectangle (pixels, clamped to the screen) of a world-axis box with camera-relative centre c and half extents
+// h. The box is clipped at a plane just in front of the camera and only the part in front is projected; the whole
+// screen when the camera is INSIDE the box; false when nothing of it is on screen. (Before 'impacts 4' any corner
+// near/behind the camera meant whole screen: flying past smoke made every nearby shape full-screen, 2040 tiles,
+// 16.8 ms GPU, lead 2026-11-24 'only in the cockpit'.)
+inline bool screen_rect(const CamView& cv, const V3& c, const V3& h, double r[4])
+{
+	const double fy = cv.H * 0.5 / cv.tan_v, fx = cv.W * 0.5 / cv.tan_h;
+	if (std::fabs(c.x) <= h.x && std::fabs(c.y) <= h.y && std::fabs(c.z) <= h.z) {
+		r[0] = 0; r[1] = 0; r[2] = cv.W - 1; r[3] = cv.H - 1;
+		return true;
+	}
+	const double zc = 0.25;  // clip plane (m) in front of the camera
+	V3 pts[8];
+	double zs[8];
+	for (int k = 0; k < 8; k++) {
+		pts[k] = c + V3((k & 1) ? h.x : -h.x, (k & 2) ? h.y : -h.y, (k & 4) ? h.z : -h.z);
+		zs[k] = dot(pts[k], cv.fwd);
+	}
+	double mnx = 1e30, mny = 1e30, mxx = -1e30, mxy = -1e30;
+	int n_front = 0;
+	auto add = [&](const V3& p, double z) {
+		double sx = cv.W * 0.5 + dot(p, cv.right) / z * fx, sy = cv.H * 0.5 - dot(p, cv.up) / z * fy;
+		mnx = std::min(mnx, sx); mxx = std::max(mxx, sx); mny = std::min(mny, sy); mxy = std::max(mxy, sy);
+		n_front++;
+	};
+	for (int k = 0; k < 8; k++) if (zs[k] >= zc) add(pts[k], zs[k]);
+	static const int E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+	for (auto& e : E) {
+		double za = zs[e[0]], zb = zs[e[1]];
+		if ((za < zc) != (zb < zc)) {
+			double t = (zc - za) / (zb - za);
+			add(pts[e[0]] + (pts[e[1]] - pts[e[0]]) * t, zc);
+		}
+	}
+	if (n_front == 0) return false;   // entirely behind the camera
+	mnx -= 2; mny -= 2; mxx += 2; mxy += 2;
+	if (mxx < 0 || mxy < 0 || mnx >= cv.W || mny >= cv.H) return false;
+	r[0] = std::max(mnx, 0.0); r[1] = std::max(mny, 0.0); r[2] = std::min(mxx, cv.W - 1.0); r[3] = std::min(mxy, cv.H - 1.0);
+	return true;
+}
+
+// is any part of a shot (at this age) on screen? (conservative: false only when it certainly is not)
+inline bool shot_on_screen(const Shot& S, double age, const CamView& cv)
+{
+	V3 lo, hi;
+	shot_bounds(S, age, lo, hi);
+	double r[4];
+	return screen_rect(cv, (lo + hi) * 0.5 - cv.pos, (hi - lo) * 0.5, r);
+}
+
+inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t max_per_tile = 4096)
+{
+	out.tubes.clear(); out.blobs.clear(); out.list.clear();
+	out.culled = 0;
+	out.nz = P.nz;
+	out.layers = P.layers;
+	out.tiles_x = (cv.W + tile - 1) / tile;
+	out.tiles_y = (cv.H + tile - 1) / tile;
+	const int nt = out.tiles_x * out.tiles_y;
+	std::vector<std::vector<uint32_t>> per(nt);
+	auto rel = [&](const V3& p) { return p - cv.pos; };
+	auto box = [&](const V3& c, const V3& h, int& x0, int& y0, int& x1, int& y1) {
+		double r[4];
+		if (!screen_rect(cv, c, h, r)) { x0 = 0; y0 = 0; x1 = -1; y1 = -1; return; }
+		x0 = std::max(0, int(r[0]) / tile); x1 = std::min(out.tiles_x - 1, int(r[2]) / tile);
+		y0 = std::max(0, int(r[1]) / tile); y1 = std::min(out.tiles_y - 1, int(r[3]) / tile);
+	};
+	auto put = [&](uint32_t id, int x0, int y0, int x1, int y1) {
+		for (int y = y0; y <= y1; y++)
+			for (int x = x0; x <= x1; x++) {
+				auto& v = per[size_t(y * out.tiles_x + x)];
+				if (v.size() < max_per_tile) v.push_back(id);
+			}
+	};
+	auto finite3 = [](const V3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+	for (auto& t : P.tubes) {
+		// never hand the GPU a broken shape: one NaN pixel in DCS's HDR scene spreads to a black screen
+		if (!finite3(t.a) || !finite3(t.b) || !std::isfinite(t.s) || !std::isfinite(t.rho) || !finite3(t.em) || !finite3(t.col) ||
+		    t.s <= 0 || len(t.b - t.a) > 1e5 || len(t.a - cv.pos) > 1e6) { out.culled++; continue; }
+		// invisible: peak optical depth across the tube and peak glow both below what a pixel can show
+		const double peak = 1.7724538509 * t.s;
+		if (t.rho * peak < 2e-3 && std::max({t.em.x, t.em.y, t.em.z}) * peak < 2e-3) { out.culled++; continue; }
+		V3 ab[2] = {rel(t.a), rel(t.b)};
+		const double r3 = 3.0 * t.s;
+		V3 lo(std::min(ab[0].x, ab[1].x) - r3, std::min(ab[0].y, ab[1].y) - r3, std::min(ab[0].z, ab[1].z) - r3);
+		V3 hi(std::max(ab[0].x, ab[1].x) + r3, std::max(ab[0].y, ab[1].y) + r3, std::max(ab[0].z, ab[1].z) + r3);
+		int x0, y0, x1, y1;
+		box((lo + hi) * 0.5, (hi - lo) * 0.5, x0, y0, x1, y1);
+		if (x1 < x0) continue;
+		GTube g{};
+		for (int k = 0; k < 3; k++) { g.a[k] = float(ab[0][k]); g.b[k] = float(ab[1][k]); g.col[k] = float(t.col[k]); g.em[k] = float(t.em[k]); }
+		g.s = float(t.s); g.rho = float(t.rho);
+		put(uint32_t(out.tubes.size()), x0, y0, x1, y1);
+		out.tubes.push_back(g);
+	}
+	for (auto& b : P.blobs) {
+		bool bad = !finite3(b.c) || !std::isfinite(b.rho) || !finite3(b.em) || !finite3(b.col) || len(b.c - cv.pos) > 1e6;
+		for (int i = 0; i < 3 && !bad; i++) for (int j = 0; j < 3; j++) bad |= !std::isfinite(b.M[i][j]);
+		if (bad) { out.culled++; continue; }
+		const double peak = 1.7724538509 / std::sqrt(std::max(sym3_min_eig(b.M), 1e-12));  // through the longest axis
+		if (b.rho * peak < 2e-3 && std::max({b.em.x, b.em.y, b.em.z}) * peak < 2e-3) { out.culled++; continue; }
+		V3 c = rel(b.c);
+		// the ellipsoid's true 3-sigma box (8 corners), not a sphere around its longest axis: stretched slices are
+		// long and thin and a sphere dragged them into many tiles they never touch
+		V3 h = ellipsoid_half_extents(b.M);
+		int x0, y0, x1, y1;
+		box(c, h, x0, y0, x1, y1);
+		if (x1 < x0) continue;
+		GBlob g{};
+		for (int k = 0; k < 3; k++) { g.c[k] = float(c[k]); g.col[k] = float(b.col[k]); g.em[k] = float(b.em[k]); }
+		g.rho = float(b.rho);
+		g.p0 = float(b.seed); g.p1 = float(b.churn);   // billow erosion: seed (< 0 = smooth), churn
+		g.m0[0] = float(b.M[0][0]); g.m0[1] = float(b.M[0][1]); g.m0[2] = float(b.M[0][2]); g.m0[3] = float(b.M[1][1]);
+		g.m1[0] = float(b.M[1][2]); g.m1[1] = float(b.M[2][2]);
+		put(uint32_t(out.blobs.size()) | 0x80000000u, x0, y0, x1, y1);
+		out.blobs.push_back(g);
+	}
+	out.range.assign(size_t(nt) * 2, 0);
+	out.max_per_tile = 0; out.busy_tiles = 0;
+	for (int i = 0; i < nt; i++) {
+		out.max_per_tile = std::max(out.max_per_tile, per[size_t(i)].size());
+		out.busy_tiles += !per[size_t(i)].empty();
+		out.range[size_t(i) * 2] = uint32_t(out.list.size());
+		out.range[size_t(i) * 2 + 1] = uint32_t(per[size_t(i)].size());
+		out.list.insert(out.list.end(), per[size_t(i)].begin(), per[size_t(i)].end());
+	}
+}
+
+} // namespace mfx

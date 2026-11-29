@@ -1,0 +1,898 @@
+// Native tests of addon/src/impacts_sim.hpp (the C++ port of bench/debris.py that feeds the GPU shader).
+// Build + run: addon/build.sh test
+#include "../src/impacts_bin.hpp"
+#include "../src/mfx_math.hpp"
+
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+using namespace mfx;
+static int fails = 0;
+#define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL %s:%d ", __FILE__, __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); fails++; } } while (0)
+
+static std::string slurp(const char* p)
+{
+	std::ifstream f(p, std::ios::binary);
+	std::stringstream ss;
+	ss << f.rdbuf();
+	return ss.str();
+}
+
+static V3 v3(const Json& a) { return V3(a[0].d(), a[1].d(), a[2].d()); }
+
+static double axial_spread(const Shot& S, double age, const Json& cfg)
+{
+	Prims P = primitives(S, age, cfg);
+	double lo = 1e30, hi = -1e30;
+	for (auto& b : P.blobs)
+		if (b.rho > 0) { double p = dot(b.c - S.p0, S.axis); lo = std::min(lo, p); hi = std::max(hi, p); }
+	return hi - lo;
+}
+
+int main(int argc, char** argv)
+{
+	const char* root = argc > 1 ? argv[1] : "..";
+	Json cfg;
+	CHECK(JsonParser::parse(slurp((std::string(root) + "/config/impacts.json").c_str()), cfg), "config/impacts.json does not parse");
+	CHECK(cfg["missiles"]["R-73"]["type"].str == "continuous_rod", "config read wrong");
+	Json bad;
+	CHECK(!JsonParser::parse("{\"a\": [1, 2,", bad), "malformed JSON accepted");
+
+	// integrals vs brute force
+	Rng r(7);
+	double worst_t = 0, worst_b = 0;
+	for (int k = 0; k < 60; k++) {
+		V3 a = V3(r.uni(-30, 30), r.uni(-30, 30), 120 + r.uni(-30, 30));
+		V3 b = a + norm(r.normal3()) * r.uni(20, 60);
+		double s = r.uni(0.5, 3.0);
+		V3 tgt = a + (b - a) * r.uni(0.3, 0.7) + r.normal3() * (s * 0.7);
+		V3 d = norm(tgt);
+		double zmax = k % 3 ? 1e6 : len(tgt) + r.uni(-2 * s, 2 * s);
+		double I = tube_integral(V3(), d, a, b, s, zmax);
+		double ref = 0, dt = std::min(400.0, zmax) / 20000;
+		for (int i = 0; i < 20000; i++) {
+			V3 p = d * ((i + 0.5) * dt);
+			V3 ab = b - a;
+			double h = std::clamp(dot(p - a, ab) / dot(ab, ab), 0.0, 1.0);
+			V3 q = p - (a + ab * h);
+			ref += std::exp(-dot(q, q) / (s * s)) * dt;
+		}
+		if (ref > 0.05 * s) worst_t = std::max(worst_t, std::fabs(I - ref) / ref);
+	}
+	CHECK(worst_t < 0.08, "tube integral off by %.1f%%", worst_t * 100);
+	for (int k = 0; k < 40; k++) {
+		V3 c(r.uni(-20, 20), r.uni(-20, 20), 150 + r.uni(-20, 20));
+		V3 e1 = norm(r.normal3()), e2 = norm(cross(e1, norm(r.normal3()))), e3 = cross(e1, e2);
+		V3 axes[3] = {e1, e2, e3};
+		V3 sig(r.uni(1, 12), r.uni(1, 12), r.uni(1, 12));
+		double M[3][3];
+		make_M(axes, sig, M);
+		V3 tgt = c + r.normal3() * 4.0;
+		V3 d = norm(tgt);
+		double zmax = k % 2 ? 1e6 : len(tgt);
+		double I = blob_integral(V3(), d, c, M, zmax);
+		double ref = 0, dt = std::min(400.0, zmax) / 40000;
+		for (int i = 0; i < 40000; i++) {
+			V3 x = d * ((i + 0.5) * dt) - c;
+			V3 Mx(M[0][0] * x.x + M[0][1] * x.y + M[0][2] * x.z, M[1][0] * x.x + M[1][1] * x.y + M[1][2] * x.z, M[2][0] * x.x + M[2][1] * x.y + M[2][2] * x.z);
+			ref += std::exp(-dot(Mx, x)) * dt;
+		}
+		if (ref > 1e-3) worst_b = std::max(worst_b, std::fabs(I - ref) / ref);
+	}
+	CHECK(worst_b < 0.01, "blob integral off by %.2f%%", worst_b * 100);
+
+	// physics
+	ShotIn in;
+	in.pos = V3(0, 5000, 0); in.vel = V3(480, -110, 360); in.kg = 7.4; in.weapon = "P_73"; in.seed = 42;
+	Shot R73 = simulate(in, cfg);
+	CHECK(R73.type == "continuous_rod" && R73.ring_n > 10 && R73.disc.on && !R73.ball.on, "R-73 must be rod: type %s ring %d", R73.type.c_str(), R73.ring_n);
+	V3 cen;
+	int nr = 0;
+	for (auto& p : R73.pieces) if (p.kind == Piece::Rod) { cen += p.p[3]; nr++; }
+	cen = cen / nr;
+	double maxax = 0, maxr = 0;
+	for (auto& p : R73.pieces) if (p.kind == Piece::Rod) { V3 o = p.p[3] - cen; maxax = std::max(maxax, std::fabs(dot(o, R73.axis))); maxr = std::max(maxr, len(o)); }
+	CHECK(maxax < 0.1 * maxr, "rod ring not perpendicular to the axis (%.2f vs %.2f)", maxax, maxr);
+	// 'less sooty' (lead 2026-11-24): the smoke still stretches along the path, but tens of metres, not hundreds
+	double e = axial_spread(R73, 0.01, cfg), l = axial_spread(R73, 2.0, cfg);
+	CHECK(e < 15 && l > 30 && l < 160, "rod smoke must stretch tens of metres: %.1f m at 0.01 s, %.1f m at 2 s", e, l);
+	Json classic;
+	CHECK(JsonParser::parse(slurp((std::string(root) + "/config/impacts_classic.json").c_str()), classic), "impacts_classic.json does not parse");
+	{
+		Shot C = simulate(in, classic);
+		double lc = axial_spread(C, 2.0, classic);
+		CHECK(lc > 100, "classic look keeps the long stretch (%.1f m at 2 s)", lc);
+		CHECK(lc > 1.5 * l, "the new look must stretch clearly less than classic (%.1f vs %.1f)", l, lc);
+	}
+
+	Shot R73b = simulate(in, cfg);
+	CHECK(R73b.pieces.size() == R73.pieces.size() && R73b.pieces[5].p.back().x == R73.pieces[5].p.back().x, "same seed must repeat");
+	ShotIn in2 = in; in2.seed = 43;
+	CHECK(simulate(in2, cfg).pieces[0].p.back().x != R73.pieces[0].p.back().x, "different seed must differ");
+	ShotIn i54 = in; i54.weapon = "AIM_54A_Mk47"; i54.kg = 60.8;
+	Shot A54 = simulate(i54, cfg);
+	CHECK(A54.type == "continuous_rod" && A54.disc.R > 1.5 * R73.disc.R, "AIM-54: rod, larger disc (%.1f vs %.1f)", A54.disc.R, R73.disc.R);
+	ShotIn i120 = in; i120.weapon = "AIM_120C"; i120.kg = 22; i120.vel = V3(700, -100, 500);
+	Shot A120 = simulate(i120, cfg);
+	CHECK(A120.ball.on && !A120.disc.on, "AIM-120 must use the blast ball");
+	e = axial_spread(A120, 0.01, cfg); l = axial_spread(A120, 2.0, cfg);
+	CHECK(e < 15 && l > 30 && l < 160, "blast ball must stretch tens of metres: %.1f / %.1f", e, l);
+	// glow variation (lead 2026-11-24): sparks and rods differ in size, brightness and colour; wobble bends their paths
+	{
+		double wmin = 1e9, wmax = 0, gmin = 1e9, gmax = 0, hmin = 1, hmax = 0, bend = 0;
+		for (auto& p : A54.pieces) {
+			if (p.kind == Piece::Chunk || p.p.size() < 9) continue;
+			wmin = std::min(wmin, p.width); wmax = std::max(wmax, p.width);
+			gmin = std::min(gmin, p.glow_k); gmax = std::max(gmax, p.glow_k);
+			hmin = std::min(hmin, p.hue); hmax = std::max(hmax, p.hue);
+			// deviation of the midpoint from the straight start-end line (gravity alone bends < 1 m in these life spans)
+			V3 a = p.p.front(), b = p.p.back(), m = p.p[p.p.size() / 2];
+			V3 ab = b - a;
+			double h = std::clamp(dot(m - a, ab) / std::max(dot(ab, ab), 1e-9), 0.0, 1.0);
+			bend = std::max(bend, len(m - (a + ab * h)));
+		}
+		CHECK(wmax > 1.8 * wmin && gmax > 1.8 * gmin && hmax - hmin > 0.6, "glows hardly vary: width %.2f..%.2f bright %.2f..%.2f hue %.2f..%.2f",
+		      wmin, wmax, gmin, gmax, hmin, hmax);
+		CHECK(bend > 1.0, "wobble does not bend the glowing paths (max bend %.2f m)", bend);
+	}
+	// burning pieces flicker and shed embers (not steady flares)
+	{
+		double imin = 1e9, imax = 0;
+		size_t glowing_max = 0;
+		for (int k = 0; k < 40; k++) {
+			double age = 0.2 + k * 0.02;
+			Prims P = primitives(A54, age, cfg, 0);
+			size_t glowing = 0;
+			double brightest = 0;
+			for (auto& t : P.tubes) {
+				double e = t.em.x + t.em.y + t.em.z;
+				if (e > 0 && t.rho == 0) { glowing++; brightest = std::max(brightest, e * t.s); }
+			}
+			glowing_max = std::max(glowing_max, glowing);
+			imin = std::min(imin, brightest); imax = std::max(imax, brightest);
+		}
+		CHECK(imax > 1.4 * imin, "burning heads do not flicker (%.3f..%.3f)", imin, imax);
+		CHECK(glowing_max > A54.pieces.size() / 4, "no embers shed (%u glowing tubes at most)", unsigned(glowing_max));
+	}
+	// trails start soft and keep up with their pieces (lead 2026-11-24 slow motion: a flat-ended trail used to pop in
+	// a whole segment behind the fragments): at every early moment each burning piece's trail ends at the piece, and
+	// the smoke at the burst point is nearly clear
+	double rho_full = 0;   // the trails' full density, once past the fade-in
+	for (auto& t : primitives(A120, 0.5, cfg, 0).tubes) rho_full = std::max(rho_full, t.rho);
+	for (double age : {0.03, 0.08}) {
+		Prims P = primitives(A120, age, cfg, 0);
+		int attached = 0, burning = 0;
+		double rho_origin = 0, rho_max = 0;
+		for (auto& t : P.tubes) if (t.rho > 0) {
+			rho_max = std::max(rho_max, t.rho);
+			if (len(t.a - A120.p0) < 1.0) rho_origin = std::max(rho_origin, t.rho);
+		}
+		for (auto& pc : A120.pieces) {
+			if (pc.kind != Piece::Chunk || age > pc.burn) continue;
+			burning++;
+			for (auto& t : P.tubes) if (t.rho > 0 && len(t.b - pc.at(age)) < 1e-6) { attached++; break; }
+		}
+		CHECK(burning > 3 && attached == burning, "at %.2f s only %d of %d burning pieces have a trail reaching them", age, attached, burning);
+		CHECK(rho_max > 0 && rho_origin < 0.1 * rho_full, "trail starts hard at the burst point (%.3f vs full %.3f at %.2f s)", rho_origin, rho_full, age);
+	}
+	// physics never blows up (lead 2026-11-24: a fast SA-10's light piece flew to 1e25 m, every pixel turned NaN and
+	// DCS's screen went black): every path point and every primitive stays finite and near the burst, for every
+	// warhead, speed and seed
+	{
+		const char* W[] = {"SA5B55", "SA9M38", "AIM_54A_Mk47", "AIM_120C", "P_73", "AIM_9X", "UNKNOWN_SAM"};
+		const double K[] = {133, 70, 60.8, 22, 7.4, 9.4, 300};
+		int bad_path = 0, bad_prim = 0, shots = 0;
+		double far = 0;
+		for (int w = 0; w < 7; w++)
+			for (double sp : {150.0, 700.0, 1261.0, 1400.0})
+				for (uint64_t sd = 1; sd <= 6; sd++) {
+					ShotIn fz = in; fz.weapon = W[w]; fz.kg = K[w]; fz.seed = sd * 7919 + w;
+					fz.vel = norm(V3(-0.2, -0.3, -0.93)) * sp;
+					Shot X = simulate(fz, cfg);
+					shots++;
+					for (auto& p : X.pieces)
+						for (auto& q : p.p) {
+							double d = len(q - X.p0);
+							if (!std::isfinite(d) || d > 20000) { bad_path++; break; }
+							far = std::max(far, d);
+						}
+					for (double age : {0.05, 0.5, 2.0, 6.0}) {
+						Prims P = primitives(X, age, cfg, 1);
+						for (auto& t : P.tubes) if (!std::isfinite(t.a.x + t.b.x + t.s + t.rho + t.em.x + t.col.x) || len(t.b - X.p0) > 20000) bad_prim++;
+						for (auto& b : P.blobs) if (!std::isfinite(b.c.x + b.rho + b.em.x + b.col.x + b.M[0][0]) || len(b.c - X.p0) > 20000) bad_prim++;
+					}
+				}
+		CHECK(bad_path == 0 && bad_prim == 0, "physics blew up: %d bad paths, %d bad primitives over %d shots", bad_path, bad_prim, shots);
+		std::printf("stability: %d shots, all finite, farthest piece %.0f m from its burst\n", shots, far);
+	}
+	// billow erosion (lead 2026-11-24: "the billows shape is the most cartoony"): outlines break up (many rays near a
+	// billow's edge lose a lot of smoke, the cores barely change), the cloud keeps most of its body, and it is the same
+	// every time for a given shot and moment (fixed to the billows, not random per frame)
+	{
+		ShotIn bi = in; bi.weapon = "SA5B55"; bi.kg = 133; bi.seed = 9;
+		Shot X = simulate(bi, cfg);
+		Prims P = primitives(X, 1.5, cfg, 0), Q = P;
+		Q.nz.on = 0;
+		CHECK(P.nz.on > 0.5, "billow noise is not configured");
+		V3 c = X.p0 + carry(X.V, 1.5, 0.08) + V3(0, 1.2, 0);
+		V3 side = norm(cross(X.axis, V3(0, 1, 0))), up = norm(cross(side, X.axis));
+		V3 cam = c - side * 400.0;
+		Rng rr(3);
+		Prims P2 = primitives(X, 1.5, cfg, 0);
+		for (int k = 0; k < 20; k++) {   // fixed to the billows: the same shot at the same moment shades identically
+			V3 d = norm(c + X.axis * rr.uni(-60, 60) + up * rr.uni(-45, 45) - cam);
+			CHECK(shade(cam, d, 1e7, P2).trans == shade(cam, d, 1e7, P).trans, "erosion not repeatable");
+		}
+		int edge_rays = 0, edge_cut = 0, core_rays = 0;
+		double a_on = 0, a_off = 0;
+		int core_kept = 0;
+		for (int k = 0; k < 3000; k++) {
+			V3 aim = c + X.axis * rr.uni(-60, 60) + up * rr.uni(-45, 45);
+			V3 d = norm(aim - cam);
+			double a1 = 1 - shade(cam, d, 1e7, P).trans, a0 = 1 - shade(cam, d, 1e7, Q).trans;
+			a_on += a1; a_off += a0;
+			if (a0 > 0.15 && a0 < 0.7) { edge_rays++; edge_cut += a1 < 0.6 * a0; }
+			if (a0 > 0.97) { core_rays++; core_kept += a1 > 0.8; }
+		}
+		CHECK(edge_rays > 50 && edge_cut > edge_rays / 10, "edges not broken up: %d of %d edge rays lost > 40%% of their smoke", edge_cut, edge_rays);
+		CHECK(core_rays > 50 && core_kept > core_rays * 3 / 4, "erosion eats the cores: %d of %d stay dense", core_kept, core_rays);
+		CHECK(a_on > 0.55 * a_off && a_on < a_off, "cloud body changed too much (coverage %.0f vs %.0f)", a_on, a_off);
+		std::printf("billow erosion: %d/%d edge rays broken up, %d/%d cores kept, coverage %.0f%% of smooth\n",
+		            edge_cut, edge_rays, core_kept, core_rays, 100 * a_on / a_off);
+	}
+	// the explosion cloud dwells (lead 2026-11-24: "the main explosion smoke ball can remain a while longer"): an SA-10
+	// cloud is still there at 40 s, bigger but not ballooned, carried by the wind, and drawn with far fewer billows
+	{
+		ShotIn lw = in; lw.weapon = "SA5B55"; lw.kg = 133; lw.seed = 4; lw.wind = V3(6, 0, -8);   // 10 m/s
+		Shot X = simulate(lw, cfg);
+		CHECK(X.ball.life >= 30, "SA-10 cloud lives only %.0f s", X.ball.life);
+		auto centre_size = [&](double age, V3& c, double& rad, size_t& n) {
+			Prims P = primitives(X, age, cfg, 0);
+			c = V3(); double m = 0; n = 0;
+			for (auto& b : P.blobs) if (b.rho > 0) { double w = b.rho; c += b.c * w; m += w; n++; }
+			c = c * (1.0 / std::max(m, 1e-12));
+			rad = 0; for (auto& b : P.blobs) if (b.rho > 0) rad = std::max(rad, len(b.c - c));
+		};
+		V3 c1, c40; double r1, r40; size_t n1, n40;
+		centre_size(1.0, c1, r1, n1); centre_size(40.0, c40, r40, n40);
+		V3 moved = c40 - c1;
+		CHECK(n40 > 0 && r40 > 1.3 * r1 && r40 < 6.0 * r1, "cloud at 40 s: radius %.0f m vs %.0f m at 1 s", r40, r1);
+		CHECK(std::fabs(moved.x - 6 * 39) < 30 && std::fabs(moved.z + 8 * 39) < 30, "cloud did not drift with the wind (%.0f, %.0f)", moved.x, moved.z);
+		CHECK(n40 < n1 / 2, "an old cloud must be drawn with fewer billows (%u vs %u)", unsigned(n40), unsigned(n1));
+		// still visible: a ray through its middle at 40 s
+		V3 side = norm(cross(X.axis, V3(0, 1, 0)));
+		double t40 = shade(c40 - side * 3000.0, side, 1e7, primitives(X, 40.0, cfg, 0)).trans;
+		CHECK(t40 < 0.9, "cloud invisible at 40 s (transmittance %.2f)", t40);
+		std::printf("dwell: life %.0f s; at 40 s radius %.0f m (1 s: %.0f), %u billows (1 s: %u), drifted %.0f m, transmittance %.2f\n",
+		            X.ball.life, r40, r1, unsigned(n40), unsigned(n1), len(moved), t40);
+	}
+	// no stepping (lead 2026-11-25: the billows "step through various shapes"): over the cloud's whole life, one frame
+	// (1/60 s) later the billows have changed only a little everywhere - shapes evolve, they never jump
+	{
+		ShotIn st = in; st.weapon = "SA5B55"; st.kg = 133; st.seed = 6; st.wind = V3(4, 0, 3);
+		Shot X = simulate(st, cfg);
+		V3 side = norm(cross(X.axis, V3(0, 1, 0))), up = norm(cross(side, X.axis));
+		// a shape swap changes MANY pixels at once; a drifting crisp edge changes a few, a little
+		double worst = 0, worst_age = 0, worst_frac = 0, frac_age = 0;
+		for (double age = 2.0; age < 40.0; age += 0.37) {
+			V3 c = X.p0 + carry(X.V, age, 0.08) + V3(0, 0.8 * X.slow(age), 0) + X.drift(age);
+			V3 cam = c - side * 900.0;
+			// the cloud's billows only: a fast trail's tip legitimately sweeps a crisp edge across a pixel in one frame
+			Prims A = primitives(X, age, cfg, 0), B = primitives(X, age + 1.0 / 60.0, cfg, 0);
+			A.tubes.clear(); B.tubes.clear();
+			int changed = 0, smoky = 0;
+			for (int y = 0; y < 24; y++)
+				for (int x = 0; x < 32; x++) {
+					V3 d = norm(c + X.axis * ((x - 15.5) * 7.0) + up * ((y - 11.5) * 7.0) - cam);
+					double ta = shade(cam, d, 1e7, A).trans, dt = std::fabs(ta - shade(cam, d, 1e7, B).trans);
+					smoky += ta < 0.98;
+					changed += dt > 0.05;
+					if (dt > worst) { worst = dt; worst_age = age; }
+				}
+			double frac = smoky ? double(changed) / smoky : 0.0;
+			if (frac > worst_frac) { worst_frac = frac; frac_age = age; }
+		}
+		CHECK(worst < 0.3 && worst_frac < 0.03, "billows jump: %.0f%% of the cloud's pixels changed in one frame at %.1f s (worst pixel %.2f at %.1f s)",
+		      100 * worst_frac, frac_age, worst, worst_age);
+		std::printf("no stepping: at most %.1f%% of cloud pixels change noticeably per frame, worst pixel %.2f\n", 100 * worst_frac, worst);
+	}
+	// relief (lead 2026-11-27: billows "very undetailed"): light and shade across the bulges - the cloud's brightness
+	// varies clearly more from pixel to pixel with relief than without, and it is not darker overall
+	{
+		ShotIn rl = in; rl.weapon = "SA5B55"; rl.kg = 133; rl.seed = 9;
+		Shot X = simulate(rl, cfg);
+		Prims P = primitives(X, 1.5, cfg, 1), Q = P;
+		Q.nz.relief = 0;
+		CHECK(P.nz.relief > 0, "relief not configured");
+		V3 c = X.p0 + carry(X.V, 1.5, 0.08) + V3(0, 1.2, 0);
+		V3 side = norm(cross(X.axis, V3(0, 1, 0))), up = norm(cross(side, X.axis));
+		V3 cam = c - side * 400.0;
+		// detail = fine-scale contrast: mean brightness difference between neighbouring pixels 0.4 m apart, in the body
+		auto stats = [&](const Prims& R, double& mean, double& sd) {
+			const int W = 90, H = 60;
+			std::vector<double> lum(W * H, -1);
+			for (int y = 0; y < H; y++)
+				for (int x = 0; x < W; x++) {
+					V3 d = norm(c + X.axis * ((x - W / 2) * 0.4) + up * ((y - H / 2) * 0.4) - cam);
+					Shaded sh = shade(cam, d, 1e7, R);
+					if (sh.trans < 0.2) lum[y * W + x] = sh.col.x + sh.col.y + sh.col.z;
+				}
+			double s1 = 0, sm = 0; int n = 0;
+			for (int y = 0; y < H; y++)
+				for (int x = 0; x + 1 < W; x++) {
+					double a0 = lum[y * W + x], a1 = lum[y * W + x + 1];
+					if (a0 < 0 || a1 < 0) continue;
+					s1 += std::fabs(a1 - a0); sm += a0; n++;
+				}
+			sd = n ? s1 / n : 0; mean = n ? sm / n : 0;
+			return n;
+		};
+		double m1, d1, m0, d0;
+		int n1 = stats(P, m1, d1), n0 = stats(Q, m0, d0);
+		CHECK(n1 > 200 && n0 > 200 && d1 > 1.25 * d0 && m1 > 0.9 * m0, "relief adds no detail: fine contrast %.4f vs %.4f, mean %.3f vs %.3f", d1, d0, m1, m0);
+		std::printf("relief: fine contrast %.4f vs %.4f without, mean brightness %.3f vs %.3f\n", d1, d0, m1, m0);
+	}
+	// a big warhead is not a scaled-up small one (lead 2026-11-24, SA-10): more burning pieces, each only a little
+	// bigger; more, finer billows; and smoke no thicker to look through than a reference-size burst
+	{
+		ShotIn ref = in; ref.weapon = "SA5B55"; ref.kg = 20; ref.seed = 5;      // reference size (scale 1)
+		ShotIn bigs = ref; bigs.kg = 133;                                         // SA-10 (scale 1.88)
+		double n_ref = 0, n_big = 0, hw_ref = 0, hw_big = 0;
+		for (uint64_t sd = 1; sd <= 6; sd++) {
+			ref.seed = bigs.seed = sd;
+			Shot R = simulate(ref, cfg), B = simulate(bigs, cfg);
+			for (auto& p : R.pieces) if (p.kind == Piece::Chunk) { n_ref++; hw_ref += p.head_w / std::pow(p.size, 0.8); }
+			for (auto& p : B.pieces) if (p.kind == Piece::Chunk) { n_big++; hw_big += p.head_w / std::pow(p.size, 0.8); }
+		}
+		Shot B = simulate(bigs, cfg), R = simulate(ref, cfg);
+		double sc = B.scale;
+		CHECK(n_big > 2.0 * n_ref, "a big warhead must throw many more pieces (%.0f vs %.0f)", n_big, n_ref);
+		CHECK(hw_big / n_big < 1.4 * hw_ref / n_ref, "pieces of a big warhead must not grow with it (head %.2f vs %.2f, scale %.2f)",
+		      hw_big / n_big, hw_ref / n_ref, sc);
+		size_t bb = primitives(B, 1.0, cfg, 0).blobs.size(), br = primitives(R, 1.0, cfg, 0).blobs.size();
+		CHECK(bb > 2.5 * br, "a big ball needs more billows (%u vs %u)", unsigned(bb), unsigned(br));
+		// optical depth straight through the ball's middle, at 1.5 s
+		auto tau_mid = [&](const Shot& X) {
+			Prims P = primitives(X, 1.5, cfg, 0);
+			V3 c = X.p0 + carry(X.V, 1.5, 0.08) + V3(0, 1.2, 0);
+			V3 side = norm(cross(X.axis, V3(0, 1, 0)));
+			V3 o = c - side * 2000.0;
+			double t = 0;
+			for (auto& b : P.blobs) t += b.rho * blob_integral(o, side, b.c, b.M, 1e7);
+			return t;
+		};
+		double tb = tau_mid(B), tr = tau_mid(R);
+		CHECK(tb < 1.5 * tr, "a big ball must not be much blacker to look through (tau %.2f vs %.2f)", tb, tr);
+		std::printf("big warhead: %.1fx pieces, head %.2fx, %.1fx billows, tau %.2f vs %.2f\n", n_big / n_ref,
+		            (hw_big / n_big) / (hw_ref / n_ref), double(bb) / br, tb, tr);
+	}
+	// no blown-out smoke in full sun (lead 2026-11-27: "completely blown out in sun light ... a weird rainbow around their
+	// edges"): every lit smoke colour stays below the display's white, and limiting it never shifts its hue
+	{
+		double worst = 0, hue_err = 0;
+		ShotIn sn = in; sn.weapon = "SA2V755"; sn.kg = 195;
+		Shot X = simulate(sn, cfg);
+		for (double age : {0.8, 3.0, 10.0}) {
+			Prims P = primitives(X, age, cfg, 1);
+			for (auto& b : P.blobs) if (b.rho > 0) worst = std::max({worst, b.col.x, b.col.y, b.col.z});
+			for (auto& t : P.tubes) if (t.rho > 0) worst = std::max({worst, t.col.x, t.col.y, t.col.z});
+		}
+		for (V3 c : {V3(1.3, 1.1, 0.9), V3(2.0, 0.5, 0.2), V3(0.9, 0.95, 1.4)}) {
+			V3 k = soft_clip(c);
+			hue_err = std::max({hue_err, std::fabs(k.y / k.x - c.y / c.x), std::fabs(k.z / k.x - c.z / c.x)});
+			worst = std::max({worst, k.x, k.y, k.z});
+		}
+		CHECK(worst <= 0.95 + 1e-9 && hue_err < 1e-12, "smoke colour %.3f above the limit or hue shifted (%.2e)", worst, hue_err);
+		std::printf("sunlit smoke: brightest channel %.3f (limit 0.95), hue kept\n", worst);
+	}
+	// smoke greys with age: an old rod-disc puff is lighter than a fresh one
+	{
+		Prims young = primitives(R73, 0.2, cfg), old = primitives(R73, 3.0, cfg);
+		auto alb = [](const Prims& P) { for (auto& b : P.blobs) if (b.rho > 0) return b.alb.x + b.alb.y + b.alb.z; return 0.0; };
+		CHECK(alb(old) > 1.2 * alb(young), "smoke does not grey with age (%.3f -> %.3f)", alb(young), alb(old));
+	}
+	// debris weights vary: in a typical SA-10 shot the burning pieces leave at clearly different speeds
+	int varied = 0;
+	for (uint64_t sd = 1; sd <= 5; sd++) {
+		ShotIn isa = in; isa.weapon = "SA5B55"; isa.kg = 133; isa.seed = sd;
+		Shot SA10 = simulate(isa, cfg);
+		double vmin = 1e9, vmax = 0;
+		for (auto& p : SA10.pieces)
+			if (p.kind == Piece::Chunk && p.p.size() > 5) { double v = len(p.p[5] - p.p[0]) / p.t[5]; vmin = std::min(vmin, v); vmax = std::max(vmax, v); }
+		varied += vmax > 1.6 * vmin;
+	}
+	CHECK(varied >= 3, "burning pieces leave at similar speeds in %d of 5 SA-10 shots", 5 - varied);
+	// streamers differ (lead 2026-11-24): most are small, a few large; small ones are thinner, dimmer, burn shorter,
+	// slow down and drop sooner, and wander more (light pieces, less inertia, pushed about by turbulence)
+	{
+		int n = 0, small = 0, large = 0;
+		double hw_min = 1e9, hw_max = 0, g_min = 1e9, g_max = 0, b_min = 1e9, b_max = 0;
+		double curl_s = 0, curl_l = 0, keep_s = 0, keep_l = 0, drop_s = 0, drop_l = 0;
+		int ns = 0, nl = 0;
+		for (uint64_t sd = 1; sd <= 8; sd++) {
+			ShotIn is = in; is.seed = sd;
+			if (sd & 1) { is.weapon = "SA5B55"; is.kg = 133; } else { is.weapon = "AIM_120C"; is.kg = 22; is.vel = V3(700, -100, 500); }
+			Shot X = simulate(is, cfg);
+			for (auto& p : X.pieces) {
+				if (p.kind != Piece::Chunk) continue;
+				n++;
+				small += p.size < 0.5; large += p.size > 0.7;
+				hw_min = std::min(hw_min, p.head_w / X.scale); hw_max = std::max(hw_max, p.head_w / X.scale);
+				double g = p.glow * p.glow_k; g_min = std::min(g_min, g); g_max = std::max(g_max, g);
+				b_min = std::min(b_min, p.burn); b_max = std::max(b_max, p.burn);
+				if (p.t.size() < 40 || (p.size > 0.4 && p.size < 0.7)) continue;
+				// over the first 0.6 s: how much the path curls off its chord, speed kept, height lost vs ballistic start
+				size_t k = 36;
+				V3 a = p.p[0], c = p.p[k], m = p.p[k / 2];
+				V3 ab = c - a;
+				double h = std::clamp(dot(m - a, ab) / std::max(dot(ab, ab), 1e-9), 0.0, 1.0);
+				double curl = len(m - (a + ab * h)) / std::max(len(ab), 1e-6);
+				double v0 = len(p.p[2] - p.p[0]) / p.t[2], v1 = len(p.p[k] - p.p[k - 2]) / (p.t[k] - p.t[k - 2]);
+				// heading down at the same moment (1.5 s): gained dive angle (sin), i.e. gravity taking over from momentum
+				if (p.t.size() < 95) continue;
+				V3 u0 = norm(p.p[2] - p.p[0]), u1 = norm(p.p[90] - p.p[88]);
+				double drop = u0.y - u1.y;
+				if (p.size <= 0.4) { curl_s += curl; keep_s += v1 / v0; drop_s += drop; ns++; }
+				else { curl_l += curl; keep_l += v1 / v0; drop_l += drop; nl++; }
+			}
+		}
+		CHECK(small > n / 2 && large >= 3 && large < n / 4, "size mix wrong: %d small, %d large of %d", small, large, n);
+		CHECK(hw_max > 3 * hw_min && g_max > 3 * g_min && b_max > 3 * b_min,
+		      "streamers too alike: head %.2f..%.2f glow %.2f..%.2f burn %.1f..%.1f", hw_min, hw_max, g_min, g_max, b_min, b_max);
+		CHECK(ns > 5 && nl > 2, "too few small (%d) or large (%d) pieces to compare", ns, nl);
+		curl_s /= ns; curl_l /= nl; keep_s /= ns; keep_l /= nl; drop_s /= ns; drop_l /= nl;
+		CHECK(curl_s > 2 * curl_l, "small pieces do not wander more (curl %.4f vs %.4f)", curl_s, curl_l);
+		CHECK(keep_s < keep_l, "small pieces do not slow faster (speed kept %.2f vs %.2f)", keep_s, keep_l);
+		CHECK(drop_s > drop_l + 0.2, "small pieces do not turn earthward sooner (dive gained %.2f vs %.2f)", drop_s, drop_l);
+		// tumbling (lead 2026-11-24 "nothing tumbles"): every sized piece spins; small ones faster; spin slows with speed
+		{
+			ShotIn is = in; is.weapon = "SA5B55"; is.kg = 133; is.seed = 3;
+			Shot X = simulate(is, cfg);
+			double rate_s = 0, rate_l = 0; int cs = 0, cl = 0, spun = 0, slowed = 0, chunks = 0;
+			for (auto& p : X.pieces) {
+				if (p.kind != Piece::Chunk) continue;
+				chunks++;
+				if (p.ph.size() != p.t.size() || p.t.size() < 70) continue;
+				spun++;
+				double early = (p.ph[6] - p.ph[0]) / p.t[6], late = (p.ph[66] - p.ph[60]) / (p.t[66] - p.t[60]);
+				slowed += late < early;
+				if (p.size < 0.4) { rate_s += early; cs++; } else if (p.size > 0.6) { rate_l += early; cl++; }
+			}
+			CHECK(spun >= chunks / 2 && slowed == spun, "tumble: %d of %d long-lived pieces spin, %d slow down", spun, chunks, slowed);
+			CHECK(cs && cl && rate_s / cs > 1.3 * rate_l / cl, "small pieces must tumble faster (%.1f vs %.1f rad/s)", cs ? rate_s / cs : 0, cl ? rate_l / cl : 0);
+		}
+		std::printf("streamers: %d pieces, %d small, %d large; curl %.4f vs %.4f, speed kept %.2f vs %.2f, dive gained %.2f vs %.2f\n",
+		            n, small, large, curl_s, curl_l, keep_s, keep_l, drop_s, drop_l);
+	}
+	Prims P = primitives(R73, 0.3, cfg);
+	double lmin = 1e9, lmax = 0;
+	for (auto& b : P.blobs) if (b.rho > 0) { double lu = b.col.x + b.col.y + b.col.z; lmin = std::min(lmin, lu); lmax = std::max(lmax, lu); }
+	CHECK(lmax > 1.5 * lmin, "no self-shadowing (%.3f..%.3f)", lmin, lmax);
+	CHECK(primitives(R73, R73.life_max + 1, cfg).blobs.empty(), "nothing must be drawn after life_max");
+
+	// binning is conservative: every pixel a shape visibly touches lies in a tile the shape was assigned to, for shapes
+	// in front of, beside, straddling, behind and around the camera (near-plane clipping, lead 2026-11-24 cockpit case)
+	{
+		CamView cv;
+		cv.pos = V3(100, 5000, -50); cv.fwd = norm(V3(0.8, -0.1, 0.6)); cv.right = norm(cross(cv.fwd, V3(0, 1, 0)));
+		cv.up = cross(cv.right, cv.fwd); cv.tan_v = std::tan(0.5); cv.tan_h = cv.tan_v * 16.0 / 9.0; cv.near_m = 0.02; cv.W = 320; cv.H = 180;
+		const int tile = 16;
+		Rng rb(21);
+		int missed = 0, checked = 0, full_wrong = 0, behind_drawn = 0;
+		for (int trial = 0; trial < 120; trial++) {
+			Prims P;
+			int kind = trial % 5;  // 0 ahead, 1 beside/straddling, 2 behind, 3 around the camera, 4 tube passing by
+			V3 off = kind == 0 ? cv.fwd * rb.uni(20, 200) + rb.normal3() * 10.0
+			       : kind == 1 ? cv.right * rb.uni(-15, 15) + cv.up * rb.uni(-8, 8) + cv.fwd * rb.uni(-6, 6)
+			       : kind == 2 ? cv.fwd * -rb.uni(30, 120) + rb.normal3() * 5.0
+			       : kind == 3 ? rb.normal3() * 0.5 : cv.right * rb.uni(-6, 6) + cv.fwd * rb.uni(-20, 20);
+			if (kind == 4) {
+				Tube t{cv.pos + off - cv.fwd * 30.0, cv.pos + off + cv.fwd * 30.0 + cv.up * rb.uni(-5, 5), rb.uni(0.5, 2.0), 0.5, V3(0.3, 0.3, 0.3), V3()};
+				P.tubes.push_back(t);
+			} else {
+				V3 e1 = norm(rb.normal3()), e2 = norm(cross(e1, norm(rb.normal3()))), e3 = cross(e1, e2);
+				V3 axes[3] = {e1, e2, e3};
+				Blob B;
+				B.c = cv.pos + off;
+				// 'ahead' and 'behind' shapes stay farther from the camera than their own 3-sigma extent
+				const double long_s = (kind == 0 || kind == 2) ? rb.uni(2, 8) : rb.uni(4, 30);
+				if (kind == 0) off = cv.fwd * rb.uni(60, 200) + rb.normal3() * 10.0;
+				if (kind == 2) off = cv.fwd * -rb.uni(60, 200) + rb.normal3() * 5.0;
+				make_M(axes, V3(rb.uni(1, 6), rb.uni(1, 6), long_s), B.M);
+				B.rho = 0.5; B.alb = B.col = V3(0.2, 0.2, 0.2);
+				P.blobs.push_back(B);
+			}
+			Binned Bn;
+			bin(P, cv, tile, Bn);
+			std::vector<char> hit(size_t(Bn.tiles_x * Bn.tiles_y), 0);
+			for (int i = 0; i < Bn.tiles_x * Bn.tiles_y; i++) hit[size_t(i)] = Bn.range[size_t(i) * 2 + 1] > 0;
+			int vis = 0;
+			for (int y = 0; y < cv.H; y += 2)
+				for (int x = 0; x < cv.W; x += 2) {
+					double nx = (x + 0.5) / cv.W * 2 - 1, ny = 1 - (y + 0.5) / cv.H * 2;
+					V3 d = norm(cv.fwd + cv.right * (nx * cv.tan_h) + cv.up * (ny * cv.tan_v));
+					double I = P.tubes.empty() ? blob_integral(V3(), d, P.blobs[0].c - cv.pos, P.blobs[0].M, 1e7)
+					                           : tube_integral(V3(), d, P.tubes[0].a - cv.pos, P.tubes[0].b - cv.pos, P.tubes[0].s, 1e7);
+					if (I * 0.5 < 1e-3) continue;   // not visibly touched
+					vis++; checked++;
+					if (!hit[size_t((y / tile) * Bn.tiles_x + x / tile)]) missed++;
+				}
+			if (kind == 2 && Bn.busy_tiles > 0 && vis == 0) behind_drawn++;
+			if (kind == 0 && Bn.busy_tiles == size_t(Bn.tiles_x * Bn.tiles_y) && vis < cv.W * cv.H / 8) full_wrong++;
+		}
+		CHECK(checked > 1000 && missed == 0, "binning dropped %d of %d visibly touched pixels", missed, checked);
+		CHECK(behind_drawn == 0, "%d shapes entirely behind the camera were still binned", behind_drawn);
+		CHECK(full_wrong == 0, "%d small shapes ahead were binned as whole-screen", full_wrong);
+		std::printf("binning: %d visible pixels checked, %d missed\n", checked, missed);
+	}
+
+	// off-screen skip is safe: whenever shot_on_screen says no, the shot's real primitives bin to no tiles
+	{
+		Rng rc(33);
+		int skipped = 0, wrong = 0, total = 0;
+		for (const char* w : {"P_73", "SA5B55", "AIM_54A_Mk47"}) {
+			ShotIn si = in; si.weapon = w; si.kg = std::string(w) == "SA5B55" ? 133 : (std::string(w) == "P_73" ? 7.4 : 60.8);
+			Shot S = simulate(si, cfg);
+			for (int k = 0; k < 150; k++) {
+				double age = rc.uni(0.0, std::min(S.life_max, 12.0));
+				CamView cv;
+				cv.pos = S.p0 + rc.normal3() * rc.uni(50, 900);
+				V3 look = norm(rc.normal3());
+				cv.fwd = look; cv.right = norm(cross(look, std::fabs(look.y) < 0.95 ? V3(0, 1, 0) : V3(1, 0, 0)));
+				cv.up = cross(cv.right, cv.fwd); cv.tan_v = std::tan(rc.uni(0.3, 0.7)); cv.tan_h = cv.tan_v * 16.0 / 9.0;
+				cv.near_m = 0.02; cv.W = 320; cv.H = 180;
+				total++;
+				if (shot_on_screen(S, age, cv)) continue;
+				skipped++;
+				Prims P = primitives(S, age, cfg, 0);
+				Binned Bn;
+				bin(P, cv, 16, Bn);
+				if (Bn.busy_tiles) wrong++;
+			}
+		}
+		CHECK(wrong == 0, "%d of %d off-screen-judged shots actually had visible shapes", wrong, skipped);
+		CHECK(skipped > total / 5, "off-screen test hardly ever skips (%d of %d): bounds too loose", skipped, total);
+		std::printf("off-screen skip: %d of %d random views skipped, 0 wrongly\n", skipped, total);
+	}
+
+	// cross-language seam (lead 2026-11-24 "wire it up"): the REAL mfx_logic.lua's event lines (written by
+	// tests/check.py from the hook harness) parse with the core's parser and become the right shots
+	{
+		std::string ev = slurp((std::string(root) + "/addon/tests/data/lua_events.txt").c_str());
+		CHECK(!ev.empty(), "addon/tests/data/lua_events.txt missing (python3 tests/check.py)");
+		int parsed = 0;
+		size_t a = 0, nl;
+		while ((nl = ev.find('\n', a)) != std::string::npos) {
+			std::string line = ev.substr(a, nl - a);
+			a = nl + 1;
+			if (line.empty()) continue;
+			ShotIn ei;
+			double t = 0;
+			unsigned long long seq = 0;
+			bool ok = parse_event_line(line.c_str(), ei, t, seq);
+			CHECK(ok, "core cannot parse Lua's event line '%s'", line.c_str());
+			if (!ok) continue;
+			parsed++;
+			Shot X = simulate(ei, cfg);
+			if (ei.weapon == "AIM_120C")
+				CHECK(X.key == "AIM-120" && std::fabs(X.kg_drawn - 0.9) < 1e-9 && std::fabs(len(ei.vel) - 1000) < 1e-6 && t == 8.0,
+				      "AIM-120 event -> %s, %.2f kg drawn, %.0f m/s at %.2f s", X.key.c_str(), X.kg_drawn, len(ei.vel), t);
+			CHECK(std::fabs(ei.wind.x - 3.0) < 1e-6 && std::fabs(ei.wind.z + 4.0) < 1e-6, "event wind not carried (%.2f, %.2f)", ei.wind.x, ei.wind.z);
+			if (ei.weapon == "SA5B55") CHECK(X.key == "SA-10" && X.type == "he_frag" && X.kg_drawn == 133, "SA-10 event -> %s %s %.0f kg", X.key.c_str(), X.type.c_str(), X.kg_drawn);
+			if (ei.weapon == "SA2V755") CHECK(X.key == "SA-2" && std::fabs(ei.flight_s - 3.0) < 0.05, "SA-2 event -> %s, %.2f s since launch", X.key.c_str(), ei.flight_s);
+			else CHECK(ei.flight_s == -1, "%s: already flying when the hook started, launch time must be unknown (%.2f)", ei.weapon.c_str(), ei.flight_s);
+			if (ei.weapon == "SA-6_3M9") CHECK(X.key == "SA-6" && X.kg_drawn == 59 && ei.a2a_hint == 0, "SA-6 event -> %s %.0f kg", X.key.c_str(), X.kg_drawn);
+			CHECK(!X.pieces.empty() && X.life_max > 1, "event shot %s draws nothing", ei.weapon.c_str());
+		}
+		CHECK(parsed == 4, "parsed %d of the 4 Lua events", parsed);
+		ShotIn u; u.weapon = "SOME_NEW_AAM"; u.kg = 10; u.a2a_hint = 1;
+		CHECK(std::fabs(simulate(u, cfg).kg_drawn - 3.0) < 1e-9, "unknown air-to-air missile must take the a2a factor from DCS's flag");
+		u.a2a_hint = 0;
+		CHECK(simulate(u, cfg).kg_drawn == 10, "unknown surface-to-air missile is drawn at full mass");
+		std::printf("Lua events: %d parsed and simulated\n", parsed);
+	}
+
+	// cross-language seam: the REAL hook's camera packets (tests/check.py) parse with
+	// the renderer's own parser into exactly the camera the harness gave DCS
+	{
+		std::string cs = slurp((std::string(root) + "/addon/tests/data/lua_camera.txt").c_str());
+		CHECK(!cs.empty(), "addon/tests/data/lua_camera.txt missing (python3 tests/check.py)");
+		int parsed = 0;
+		unsigned long long last = 0;
+		size_t a = 0, nl;
+		while ((nl = cs.find('\n', a)) != std::string::npos) {
+			std::string line = cs.substr(a, nl - a);
+			a = nl + 1;
+			if (line.empty()) continue;
+			Cam c{};
+			unsigned long long seq = 0;
+			bool ok = parse_cam_packet(line.c_str(), c, seq);
+			CHECK(ok, "renderer cannot parse the hook's camera packet '%s'", line.c_str());
+			if (!ok) continue;
+			parsed++;
+			CHECK(seq > last, "camera packet sequence must rise");
+			last = seq;
+			CHECK(c.pos[0] == 0 && c.pos[1] == 2000 && c.pos[2] == 0 && std::fabs(c.fwd[0] - 0.6) < 1e-9 && std::fabs(c.fwd[2] - 0.8) < 1e-9 &&
+			      c.up[1] == 1 && std::fabs(c.right[0] + 0.8) < 1e-9 && std::fabs(c.right[2] - 0.6) < 1e-9 && c.t > 0,
+			      "camera packet decoded wrong (pos %.1f %.1f %.1f fwd %.3f %.3f %.3f t %.3f)", c.pos[0], c.pos[1], c.pos[2], c.fwd[0], c.fwd[1], c.fwd[2], c.t);
+		}
+		CHECK(parsed == 5, "parsed %d of 5 camera packets", parsed);
+		Cam junk{};
+		unsigned long long sq = 0;
+		CHECK(!parse_cam_packet("MFXC1 1 2 3", junk, sq) && !parse_cam_packet("MFXC1 1 nan 0 0 0 0 0 0 0 0 0 0 0 0", junk, sq),
+		      "short or non-finite camera packets must be rejected");
+		std::printf("camera packets: %d parsed\n", parsed);
+	}
+
+	{   // the real sun (lead 2026-11-28: at night our smoke was lit like noon) - solar position against known cases
+		auto sun = [](double lat, double lon, int y, int m, int d, double hh, double utc, double& el, double& az) {
+			Geo g; g.lat = lat; g.lon = lon; g.year = y; g.month = m; g.day = d; g.secs = hh * 3600.0; g.utc = utc;
+			sun_position(g, el, az);
+		};
+		double el, az;
+		sun(0, 0, 2026, 3, 20, 12.0, 0, el, az);
+		CHECK(el > 85, "equinox noon on the equator: sun overhead (elevation %.1f)", el);
+		sun(0, 0, 2026, 3, 20, 6.5, 0, el, az);
+		CHECK(el > 2 && el < 12 && az > 80 && az < 100, "equinox sunrise on the equator: low in the east (elevation %.1f azimuth %.1f)", el, az);
+		sun(42, 42, 2026, 6, 21, 12.0, 4, el, az);   // Caucasus, mission clock 12:00 at UTC+4 = solar 10:48
+		CHECK(el > 60 && el < 72 && az > 110 && az < 175, "Caucasus midsummer, 12:00 mission time: high in the south-east (elevation %.1f azimuth %.1f)", el, az);
+		sun(42, 42, 2026, 6, 21, 23.0, 4, el, az);
+		CHECK(el < -10, "Caucasus 23:00: below the horizon (elevation %.1f)", el);
+		sun(42, 42, 2026, 6, 21, 23.0 + 24.0, 4, el, az);   // mission clock past midnight: the next day
+		CHECK(el < -10, "mission clock past midnight still works (elevation %.1f)", el);
+		Geo g;
+		CHECK(parse_geo_packet("MFXG1 42.25000 41.75000 2026 6 21 43200.0 4.00", g) && g.month == 6 && std::fabs(g.lon - 41.75) < 1e-9,
+		      "geo packet parse");
+		CHECK(!parse_geo_packet("MFXG1 42 41 2026 13 21 43200 4", g) && !parse_geo_packet("MFXG1 nan 41 2026 6 21 43200 4", g) &&
+		      !parse_geo_packet("MFXC1 1 2 3", g), "bad geo packets rejected");
+		std::string gs = slurp((std::string(root) + "/addon/tests/data/lua_geo.txt").c_str());
+		CHECK(!gs.empty(), "addon/tests/data/lua_geo.txt missing (python3 tests/check.py)");
+		int gp = 0;
+		size_t a = 0, nl;
+		while ((nl = gs.find('\n', a)) != std::string::npos) {
+			std::string line = gs.substr(a, nl - a);
+			a = nl + 1;
+			if (line.empty()) continue;
+			Geo h;
+			const bool ok = parse_geo_packet(line.c_str(), h);
+			CHECK(ok, "renderer cannot parse the hook's geo packet '%s'", line.c_str());
+			if (ok) { gp++; CHECK(std::fabs(h.lat - 42.25) < 1e-6 && std::fabs(h.lon - 41.75) < 1e-6 && h.year == 2026 && h.month == 6 && h.day == 21 && std::fabs(h.utc - 4) < 1e-9,
+			                       "geo packet decoded wrong: %s", line.c_str()); }
+		}
+		CHECK(gp >= 2, "parsed %d hook geo packets", gp);
+		// lighting: a live sun where the fixed one is changes nothing; a sun below the horizon leaves the smoke dark
+		Json day = cfg, night = cfg;
+		auto put = [](Json& c, double e, double az) {
+			Json ls; ls.type = Json::Obj;
+			Json n1; n1.type = Json::Num; n1.num = e; Json n2; n2.type = Json::Num; n2.num = az;
+			ls.obj["elevation"] = n1; ls.obj["azimuth"] = n2;
+			c.obj["light"].obj["live_sun"] = ls;
+		};
+		const Light fixed(cfg);
+		put(day, cfg["light"]["sun_dir_deg"]["elevation"].d(35), cfg["light"]["sun_dir_deg"]["azimuth"].d(120));
+		put(night, -30, 300);
+		const Light Ld(day), Ln(night);
+		const V3 cf = fixed.lit(fixed.smoke_alb), cd = Ld.lit(Ld.smoke_alb), cn = Ln.lit(Ln.smoke_alb);
+		CHECK(len(cf - cd) < 1e-6 && len(fixed.sun_dir - Ld.sun_dir) < 1e-9, "a live sun at the configured place must change nothing");
+		CHECK(cn.x < 0.1 * cf.x && cn.y < 0.1 * cf.y && cn.z < 0.1 * cf.z && len(Ln.sun) < 1e-9,
+		      "night: no sunlight, smoke at most a tenth as bright (%.4f vs %.4f)", cn.y, cf.y);
+		std::printf("sun: night smoke %.4f of day %.4f\n", cn.y, cf.y);
+		// DCS's measured sky (twilight): brighter than the curve -> it wins; dimmer -> the curve stays; capped at day
+		auto with_sky = [&](double e, double k) {
+			Json c = cfg;
+			put(c, e, 300);
+			Json arr; arr.type = Json::Arr;
+			for (double x : {0.36 * k, 0.46 * k, 0.66 * k}) { Json n; n.type = Json::Num; n.num = x; arr.arr.push_back(n); }
+			c.obj["light"].obj["live_sun"].obj["sky"] = arr;
+			return Light(c);
+		};
+		Json dusk_c = cfg; put(dusk_c, -4, 300);
+		const Light dusk(dusk_c), dusk_bright = with_sky(-4, 0.9), dusk_dim = with_sky(-4, 0.05), night_dim = with_sky(-30, 0.01), over = with_sky(-4, 5.0);
+		CHECK(dusk_bright.sky.y > dusk.sky.y * 1.2, "dusk: a bright measured DCS sky lifts the smoke's sky light (%.3f vs %.3f)", dusk_bright.sky.y, dusk.sky.y);
+		CHECK(std::fabs(dusk_dim.sky.y - dusk.sky.y) < 1e-9 && std::fabs(night_dim.sky.y - Ln.sky.y) < 1e-9,
+		      "a dimmer measured sky leaves the curve (and the approved night look) alone");
+		CHECK(over.sky.y <= fixed.sky.y * 1.0001, "a measured sky never lights the smoke above the configured day sky (%.3f vs %.3f)", over.sky.y, fixed.sky.y);
+		const Light day_blue = with_sky(35, 1.4), day_dim = with_sky(35, 0.3);
+		Json noon_c = cfg; put(noon_c, 35, 300);
+		const Light noon(noon_c);
+		CHECK(len(day_blue.sky - noon.sky) < 1e-12 && len(day_dim.sky - noon.sky) < 1e-12,
+		      "sun high: the measured sky has no say (no blue flicker by day)");
+	}
+
+	// cross-language: shade() on the Python bench's own primitives must reproduce the bench's shading
+	Json ref;
+	std::string rs = slurp((std::string(root) + "/addon/tests/data/shade_ref.json").c_str());
+	if (rs.empty() || !JsonParser::parse(rs, ref)) {
+		CHECK(false, "addon/tests/data/shade_ref.json missing (python3 -I bench/export_shade_ref.py)");
+	} else {
+		double worst = 0;
+		int n = 0;
+		for (auto& c : ref["cases"].arr) {
+			Prims Q;
+			for (auto& t : c["tubes"].arr) Q.tubes.push_back({v3(t["a"]), v3(t["b"]), t["s"].d(), t["rho"].d(), v3(t["col"]), v3(t["em"])});
+			for (auto& b : c["blobs"].arr) {
+				Blob B;
+				B.c = v3(b["c"]);
+				for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) B.M[i][j] = b["M"][i][j].d();
+				B.rho = b["rho"].d(); B.col = v3(b["col"]); B.em = v3(b["em"]);
+				Q.blobs.push_back(B);
+			}
+			V3 cam = v3(c["cam"]);
+			for (size_t k = 0; k < c["rays"].arr.size(); k++) {
+				Shaded s = shade(cam, v3(c["rays"][k]["d"]), c["rays"][k]["z"].d(), Q);
+				const Json& x = c["expected"][k];
+				double err = std::max({std::fabs(s.col.x - x["col"][0].d()), std::fabs(s.col.y - x["col"][1].d()),
+				                       std::fabs(s.col.z - x["col"][2].d()), std::fabs(s.trans - x["trans"].d())});
+				worst = std::max(worst, err);
+				n++;
+			}
+		}
+		CHECK(n == 192 && worst < 2e-4, "C++ shade differs from the Python bench: worst %.2e over %d rays", worst, n);
+		std::printf("cross-language shade: %d rays, worst difference %.2e\n", n, worst);
+	}
+
+	// missile names (lead 2026-11-28: "loads of different A, B, C models ... concerned impacts.json doesn't take this into
+	// account"): every air-to-air and surface-to-air missile in DCS's database maps to a config entry; overlapping names
+	// go to the right family (exact name first, then the longest match); new variants still find their family
+	{
+		std::string names = slurp((std::string(root) + "/addon/tests/data/dcs_missiles.txt").c_str());
+		CHECK(!names.empty(), "addon/tests/data/dcs_missiles.txt missing");
+		int n = 0, unmatched = 0;
+		size_t a = 0, nl;
+		while ((nl = names.find('\n', a)) != std::string::npos) {
+			std::string line = names.substr(a, nl - a);
+			a = nl + 1;
+			if (line.empty() || line[0] == '#') continue;
+			std::string w = line.substr(0, line.find('\t'));
+			std::string key; const Json* m = nullptr;
+			n++;
+			if (!missile_entry(cfg, w, key, m)) { unmatched++; std::printf("  DCS missile without a config entry: %s\n", w.c_str()); }
+		}
+		CHECK(n > 90 && unmatched == 0, "%d of %d DCS missiles have no config entry", unmatched, n);
+		auto fam = [&](const char* w) { std::string key; const Json* m = nullptr; return missile_entry(cfg, w, key, m) ? key : std::string("-"); };
+		const char* want[][2] = {{"SA9M33", "SA-8"}, {"SA9M330", "SA-15"}, {"SA9M333", "SA-13"}, {"SA9M38M1", "SA-11"}, {"SA5B27", "SA-3"},
+		                         {"SA48H6E2", "SA-10"}, {"SA5B55", "SA-10"}, {"R_550_M1", "Magic"}, {"R_550", "Magic"}, {"AIM_9X", "AIM-9"},
+		                         {"AIM-9P5", "AIM-9"}, {"Rb_24J", "AIM-9"}, {"HB-AIM-7E", "AIM-7"}, {"SeaSparrow", "AIM-7"}, {"P_27PE", "R-27"},
+		                         {"P_60", "R-60"}, {"R-60", "R-60"}, {"MICA_T", "MICA"}, {"SA9M311", "SA-19"}, {"SA2V755", "SA-2"},
+		                         {"AIM_9Z", "AIM-9"}, {"AIM_54D_Mk99", "AIM-54"}, {"P_27PZ", "R-27"}};   // the last three: future variants
+		for (auto& p : want) CHECK(fam(p[0]) == p[1], "%s is drawn as '%s', not '%s'", p[0], fam(p[0]).c_str(), p[1]);
+		{   // the rule itself, independent of today's entry names (they happen to sort the specific entry first): an entry
+			// that sorts first with a SHORTER fragment must not win
+			Json adv;
+			JsonParser::parse(R"({"missiles": {"A": {"match": ["X1"]}, "B": {"match": ["X12"]}, "C": {"match": ["Y"]}}})", adv);
+			std::string key; const Json* m = nullptr;
+			CHECK(missile_entry(adv, "X12", key, m) && key == "B", "exact name lost to a shorter fragment (%s)", key.c_str());
+			CHECK(missile_entry(adv, "X123", key, m) && key == "B", "longest match lost to an earlier shorter one (%s)", key.c_str());
+			CHECK(missile_entry(adv, "X19", key, m) && key == "A" && !missile_entry(adv, "Z", key, m), "fragment fallback broken");
+		}
+		ShotIn mt; mt.weapon = "MICA_T"; mt.kg = 12; mt.a2a_hint = 0;   // DCS files it as air-to-ground: the entry must still say air-to-air
+		CHECK(std::fabs(simulate(mt, cfg).kg_drawn - 12 * cfg["a2a_kg_factor"].d()) < 1e-9, "MICA-IR not drawn at the air-to-air size");
+		std::printf("missile names: %d DCS air-to-air / surface-to-air missiles, %d without an entry\n", n, unmatched);
+	}
+
+	// smoke layering (lead 2026-11-28: billows "painted on with cotton pads"): a dense billow in front hides the one
+	// behind it (its colour wins, not the average); as two billows pass each other the colour changes smoothly (no seam,
+	// no pop); the opacity is the same as without layering; and the billow settings at extremes stay finite
+	{
+		auto two = [&](double z_red, int layers) {
+			Prims P;
+			P.layers = layers;
+			V3 ax[3] = {V3(1, 0, 0), V3(0, 1, 0), V3(0, 0, 1)};
+			Blob r, g;
+			r.c = V3(0, 0, z_red); make_M(ax, V3(3, 3, 3), r.M); r.rho = 1.5; r.col = V3(0.9, 0.1, 0.1);
+			g.c = V3(0, 0, 100); make_M(ax, V3(3, 3, 3), g.M); g.rho = 1.5; g.col = V3(0.1, 0.9, 0.1);
+			P.blobs = {g, r};   // the far one first: the order in the list must not matter
+			return shade(V3(), V3(0, 0, 1), 1e7, P);
+		};
+		Shaded avg = two(80, 0), lay = two(80, 6);
+		CHECK(std::fabs(avg.trans - lay.trans) < 1e-12, "layering changed the opacity (%.6f vs %.6f)", lay.trans, avg.trans);
+		CHECK(lay.col.x > 2.5 * lay.col.y && std::fabs(avg.col.x - avg.col.y) < 1e-9,
+		      "layering: the dense red billow in front must hide the green one behind (r %.3f g %.3f; averaged r %.3f g %.3f)", lay.col.x, lay.col.y, avg.col.x, avg.col.y);
+		// continuous, not merely steep: dense billows (optical depth ~8) swap over ~2 m, but a smaller step must give a
+		// proportionally smaller change (a seam - a jump - would not shrink)
+		auto worst_step = [&](double h) {
+			double w = 0, prev = two(85, 6).col.x;
+			for (double z = 85 + h; z <= 115; z += h) { double c = two(z, 6).col.x; w = std::max(w, std::fabs(c - prev)); prev = c; }
+			return w;
+		};
+		const double worst = worst_step(0.05), fine_step = worst_step(0.005);
+		CHECK(worst / std::max(fine_step, 1e-12) > 7.0 && worst < 0.05, "layering: a seam as two billows pass each other (step %.4f at 5 cm, %.5f at 5 mm)", worst, fine_step);
+		Shot S = simulate([] { ShotIn i; i.weapon = "SA5B55"; i.kg = 133; i.vel = V3(900, 0, 0); i.seed = 3; return i; }(), cfg);
+		Json c2 = cfg;
+		c2.obj["smoke_layers"].type = Json::Num; c2.obj["smoke_layers"].num = 8;
+		for (const char* k : {"surface", "shape", "crease", "rim", "sharp", "wisp", "roll"}) { auto& j = c2.obj["billow"].obj["noise"].obj[k]; j.type = Json::Num; j.num = 3.0; }
+		bool fin = true;
+		double opq = 0;
+		for (double age : {0.3, 3.0, 20.0}) {
+			Prims P = primitives(S, age, c2);
+			CHECK(P.layers == 8 && P.nz.sharp == 3.0, "billow settings not read from the config");
+			for (int k = 0; k < 400; k++) {
+				V3 d = norm(S.p0 + V3(std::sin(k * 1.7) * 40, std::cos(k * 0.9) * 40, std::sin(k * 0.3) * 40) - V3(-300, 6000, -200));
+				Shaded sh = shade(V3(-300, 6000, -200), d, 1e7, P);
+				fin &= std::isfinite(sh.col.x) && std::isfinite(sh.col.y) && std::isfinite(sh.col.z) && std::isfinite(sh.trans) && sh.col.x <= 1.0 && sh.col.x >= 0;
+				opq += 1 - sh.trans;
+			}
+		}
+		CHECK(fin, "billow settings at 3.0 / 8 layers: a non-finite or out-of-range pixel");
+		CHECK(opq > 10, "billow settings at extremes erased the cloud (summed opacity %.1f)", opq);
+		std::printf("smoke layering: front billow r %.3f g %.3f (averaged %.3f / %.3f), worst step passing %.4f\n", lay.col.x, lay.col.y, avg.col.x, avg.col.y, worst);
+	}
+
+	// the SA-2's runaway motor (lead 2026-11-28): only while its motor still burns, never with no launch time, and the
+	// rest of the burst is the same with or without it; the path corkscrews irregularly (no clean helix), stays finite
+	{
+		auto sa2 = [&](double flight, int runaway, uint64_t seed) {
+			ShotIn in; in.weapon = "SA2V755"; in.kg = 196; in.pos = V3(0, 6000, 0); in.vel = V3(650, 80, 0); in.seed = seed;
+			in.flight_s = flight; in.runaway = runaway;
+			return simulate(in, cfg);
+		};
+		auto motor = [](const Shot& S) -> const Piece* { for (auto& p : S.pieces) if (p.kind == Piece::Motor) return &p; return nullptr; };
+		const double end = cfg["missiles"]["SA-2"]["runaway"]["motor_end_s"].d();
+		CHECK(end > 5, "SA-2 runaway: motor_end_s missing");
+		CHECK(motor(sa2(12, 1, 5)), "forced runaway with the motor burning: no motor piece");
+		CHECK(!motor(sa2(end + 1, 1, 5)), "runaway after the motor burnt out");
+		CHECK(!motor(sa2(end - 0.2, 1, 5)), "runaway with only 0.2 s of burn left (min_left_s)");
+		CHECK(!motor(sa2(-1, 1, 5)), "runaway with no launch time (multiplayer / missile already flying)");
+		CHECK(!motor(sa2(12, 0, 5)), "runaway although switched off for this shot");
+		{   // other missiles never; a burst's other pieces are untouched by the runaway
+			ShotIn in; in.weapon = "SA5B55"; in.kg = 133; in.vel = V3(900, 0, 0); in.flight_s = 5; in.runaway = 1;
+			CHECK(!motor(simulate(in, cfg)), "an SA-10 grew a runaway motor (only missiles with a runaway block)");
+			Shot A = sa2(12, 1, 9), B = sa2(12, 0, 9);
+			CHECK(A.pieces.size() == B.pieces.size() + 1, "runaway changed the piece count beyond the motor itself");
+			bool same = true;
+			for (size_t i = 0; i < B.pieces.size() && same; i++) same = len(A.pieces[i].p.back() - B.pieces[i].p.back()) == 0;
+			CHECK(same, "the runaway changed other pieces of the burst (its own random stream)");
+		}
+		int n_run = 0;
+		for (uint64_t sd = 1; sd <= 400; sd++) n_run += motor(sa2(12, -1, sd)) != nullptr;
+		const double ch = cfg["missiles"]["SA-2"]["runaway"]["chance"].d();
+		CHECK(std::fabs(n_run / 400.0 - ch) < 0.08, "runaway by chance: %d of 400, chance %.2f", n_run, ch);
+		// the path: keeps going past the burst, curls (sideways deviation from a straight line), irregular turn rate,
+		// finite; the burst stays within the shot's bounds and its primitives are sane while the flame burns
+		double worst_rate_cv = 1e9, max_dev_min = 1e9, past_min = 1e9;
+		bool finite = true, inside = true;
+		for (uint64_t sd = 1; sd <= 20; sd++) {
+			Shot S = sa2(12, 1, sd);
+			const Piece* m = motor(S);
+			if (!m) { CHECK(false, "seed %llu: no motor", (unsigned long long)sd); continue; }
+			for (auto& p : m->p) finite &= std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && len(p - S.p0) < 2e4;
+			double past = -1e9;   // at some point well past the blast site (it may loop back: a thrashing motor)
+			for (auto& p : m->p) past = std::max(past, dot(p - S.p0, S.axis));
+			past_min = std::min(past_min, past);
+			double dev = 0;
+			const V3 a = m->p.front(), b = m->p.back(), u = norm(b - a);
+			for (auto& p : m->p) { V3 w = p - a; dev = std::max(dev, len(w - u * dot(w, u))); }
+			max_dev_min = std::min(max_dev_min, dev);
+			std::vector<double> rate;   // turn rate (rad/s) over 0.25 s windows
+			for (size_t i = 15; i + 15 < m->p.size(); i += 15) {
+				V3 d0 = norm(m->p[i] - m->p[i - 15]), d1 = norm(m->p[i + 15] - m->p[i]);
+				rate.push_back(std::acos(std::clamp(dot(d0, d1), -1.0, 1.0)) / 0.25);
+			}
+			double mu = 0, var = 0;
+			for (double r : rate) mu += r / rate.size();
+			for (double r : rate) var += (r - mu) * (r - mu) / rate.size();
+			worst_rate_cv = std::min(worst_rate_cv, std::sqrt(var) / std::max(mu, 1e-9));
+			for (double age : {0.5, 3.0, std::min(m->burn, 6.0)}) {
+				V3 lo, hi; shot_bounds(S, age, lo, hi);
+				V3 h = m->at(std::min(age, m->burn));
+				inside &= h.x > lo.x && h.y > lo.y && h.z > lo.z && h.x < hi.x && h.y < hi.y && h.z < hi.z;
+				Prims P = primitives(S, age, cfg);
+				for (auto& t : P.tubes) finite &= std::isfinite(t.s) && std::isfinite(t.rho) && std::isfinite(t.em.x) && std::isfinite(t.a.x) && std::isfinite(t.b.x);
+			}
+		}
+		CHECK(finite, "runaway motor: non-finite or runaway (> 20 km) position / primitive");
+		CHECK(inside, "runaway motor outside the shot's bounds (would be culled off screen)");
+		// 150 m: ~5 radii of an SA-2's burst cloud (ball ~30 m). A thrashing motor sheds speed fast (that keeps its loops
+		// tight), so the worst of 20 carries ~200 m before it loops back; most go much further
+		CHECK(past_min > 150, "runaway motor never got past the blast site (%.0f m along the path at worst)", past_min);
+		CHECK(max_dev_min > 20, "runaway motor flies nearly straight (%.0f m off a straight line at least)", max_dev_min);
+		CHECK(worst_rate_cv > 0.25, "runaway corkscrew too regular (turn-rate variation %.2f): a clean helix", worst_rate_cv);
+		std::printf("runaway motor: %d/400 by chance (%.2f), >= %.0f m past the burst, >= %.0f m off straight, turn-rate variation >= %.2f\n",
+		            n_run, ch, past_min, max_dev_min, worst_rate_cv);
+	}
+
+	if (fails) std::printf("%d FAILED\n", fails);
+	else std::printf("impacts OK (tube %.2f%%, blob %.3f%%)\n", worst_t * 100, worst_b * 100);
+	return fails ? 1 : 0;
+}

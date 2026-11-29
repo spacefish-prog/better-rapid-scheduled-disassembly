@@ -1,0 +1,1041 @@
+{
+ "_doc": [
+  "missile_fx impacts config: the look and physics per warhead type and missile. Read by the renderer, reloaded live.",
+  "Scales: every 'per_kg' quantity is multiplied by (warhead_kg / ref_kg)^(1/3) (cube-root law for blast size);",
+  "air-to-air warheads use 'a2a_kg_factor' x their DCS mass, as the current look does (lead 2026-11-23).",
+  "Ranges [a, b] are drawn uniformly per piece from the shot's seed: every detonation differs slightly.",
+  "Warhead TYPES per missile are best public knowledge; adjust a missile's \"type\" if you know better.",
+  "Continuous-rod look (lead 2026-11-24, reference: China Lake 1972 arena firing, Wikipedia 'Continuous-rod warhead'): a thin FLAT DARK SMOKE DISC perpendicular to the missile axis, a fireball column ALONG the axis, and a thin bright ring (the rod) expanding in the disc's plane, breaking into pieces; in flight all of it is swept forward by the missile's speed. Applies to later-model AIM-9s and the R-73 (lead), and R-27/R-77 (assumed).",
+  "min_pixel_footprint: no primitive is drawn narrower than this many pixels at its distance; when widened, its density and glow are scaled down by the same factor (same total smoke/light per metre, no flicker).",
+  "Stretch (lead 2026-11-24): a supersonic detonation's smoke does not move as a rigid shape: it is built from slices the air stops at different rates (tau_s, log-spaced rear->front); at the instant of detonation they coincide (the arena-test disc), then the front runs ahead and narrows (neck) into a cone along the flight path.",
+  "billow: every smoke/fire blob is a seeded cluster of smaller puffs (no smooth cartoon shapes); lit with self-shadowing toward light.sun_dir_deg (DCS: azimuth from north, elevation).",
+  "chunks.count / wiggle_m_per_s / wiggle_freq are ranges drawn per shot / per piece (lead 2026-11-24: randomise how many trails and how much they wiggle).",
+  "ball (blast-frag / HE-frag, lead 2026-11-24 review): a round fireball that cools white->orange->red then becomes a dark puffy self-shadowed smoke ball, stretched along the path like the rod disc. chunks: each piece gets a random weight: heavy = keeps more missile speed, low drag; light = stopped by the air and falls (inherit / drag ranges, anti-correlated).",
+  "2026-11-24 'less sooty' (lead asked to compare against impacts_classic.json in the sim): smoke dark grey-brown (not near-black) that greys further with age (smoke_grey_s / smoke_grey_max), ~40% thinner, gone in 4-8 s, smoke smear capped ~60-90 m (tau 0.08-0.12 s): the long streaking is the debris' job. Brighter flash / fireball / column / glows. glow_variation: per spark/rod size, brightness, hue (0 white-hot .. 1 deep orange-red), streak length, drag, and a sideways wobble (m/s^2) that curves their paths.",
+  "chunks.flicker_depth / sputter / embers_per_s / ember_life_s / ember_glow / fire_lit_smoke (lead 2026-11-24: burning, disintegrating pieces of rocket, not marker/illumination flares): heads flicker irregularly and sputter, drift yellow-orange..dull red and cool as they burn out, shed embers that fall and fade, and light the smoke right behind them. 0 = off (impacts_classic.json).",
+  "draw_stage: 'overlay' = just before DCS's 2D overlay (under the frame-time graph/text, but OVER a 3D-cockpit HUD); 'hdr' = into DCS's 16-bit HDR scene image before the cockpit glass/HUD pass (experiment 2026-11-24; colours are display values x hdr_gain until calibrated against DCS's tone curve); 'present' = over everything.",
+  "exposure_match (2026-11-24): DCS's final picture = sRGB(ACESfit(exposure x HDR)) (fitted on paired captures, mean error 0.023); the core measures DCS's current exposure live (16x16 grid, every 8 frames). In the 'hdr' draw stage, smoke is converted with the CURRENT exposure (keeps its designed look relative to the scene) and glows with exposure_reference (self-lit: brighter and more bloom when DCS exposes up at dusk/night). hdr_gain is only used when exposure_match is false."
+ ],
+ "ref_kg": 20.0,
+ "a2a_kg_factor": 0.3,
+ "light": {
+  "sun_fade_deg": [
+   -2.5,
+   2.5
+  ],
+  "_sun_fade_note": "with the mission's real sun: sunlight on the smoke fades out between these sun elevations (degrees). Higher = darker twilight",
+  "sun": [
+   1.6,
+   1.41,
+   1.15
+  ],
+  "sky": [
+   0.36,
+   0.46,
+   0.66
+  ],
+  "smoke_albedo": [
+   0.44,
+   0.43,
+   0.41
+  ],
+  "soot_albedo": [
+   0.34,
+   0.32,
+   0.29
+  ],
+  "sun_dir_deg": {
+   "azimuth": 120.0,
+   "elevation": 35.0
+  },
+  "sun_floor": 0.5,
+  "sky_floor": 0.9,
+  "_floor_note": "light that still reaches shadowed smoke (multiple scattering): sun_floor of the direct sun, sky_floor of the sky. Higher = less black interiors"
+ },
+ "warhead_types": {
+  "blast_frag": {
+   "sparks": {
+    "count": [
+     40,
+     70
+    ],
+    "speed_ms": [
+     350,
+     900
+    ],
+    "spread_deg": 18,
+    "life_s": [
+     0.25,
+     0.8
+    ],
+    "glow": 6.5,
+    "width_m": 0.2,
+    "drag": 0.012
+   },
+   "chunks": {
+    "count": [
+     8,
+     18
+    ],
+    "inherit": [
+     0.15,
+     0.95
+    ],
+    "eject_ms": [
+     50,
+     260
+    ],
+    "drag": [
+     0.0015,
+     0.03
+    ],
+    "burn_s": [
+     2.0,
+     6.0
+    ],
+    "smoke_s": [
+     6.0,
+     14.0
+    ],
+    "smoke": 0.35,
+    "glow": 3.0,
+    "trail_r0_m": 1.4,
+    "trail_grow_m_per_s": 1.2,
+    "head_width_m": 0.8,
+    "wiggle_m_per_s": [
+     0.3,
+     1.6
+    ],
+    "wiggle_freq": [
+     0.05,
+     0.2
+    ],
+    "flicker_depth": 0.55,
+    "sputter": 0.15,
+    "embers_per_s": 14.0,
+    "ember_life_s": [
+     0.3,
+     0.7
+    ],
+    "ember_glow": 1.4,
+    "fire_lit_smoke": 0.8,
+    "size": {
+     "min": 0.15,
+     "pow": 2.6,
+     "_note": "size = min + (1-min)*u^pow: most pieces small, few large; size drives glow, width, burn, trail, drag, wobble"
+    },
+    "turbulence": 0.15,
+    "_turbulence_note": "sideways buffet as a fraction of the piece's drag force, divided by its size: small (high-drag) pieces wander and flutter down, big sections fly nearly straight",
+    "tumble": {
+     "hz": [
+      1.2,
+      3.0
+     ],
+     "lift": 0.25,
+     "glow_depth": 0.7,
+     "width_depth": 0.45,
+     "puff_depth": 0.6,
+     "_note": "spin Hz at speed (divided by sqrt(size): small pieces spin faster, slowing with airspeed); lift = fraction of drag force, turning with the spin (corkscrew, leaf-fall spiral); depths = how much the head dims / narrows and the smoke puffs per turn"
+    },
+    "trail_fade_s": 0.15,
+    "count_scale_pow": 1.5,
+    "size_scale_pow": 0.35
+   },
+   "flash": {
+    "radius_m": 5.2,
+    "grow_m": 6.0,
+    "glow": 10.0,
+    "decay_s": 0.07
+   },
+   "ball": {
+    "radius_m": [
+     7,
+     10
+    ],
+    "rise_s": 0.08,
+    "grow_m_per_s": 1.3,
+    "density": 1.5,
+    "life_s": [
+     20,
+     35
+    ],
+    "burn_s": [
+     0.25,
+     0.45
+    ],
+    "glow": 7.0,
+    "lumps": 3,
+    "lump_spread": 0.45,
+    "stretch": {
+     "slices": 6,
+     "tau_s": [
+      0.04,
+      0.12
+     ],
+     "neck": 0.55
+    },
+    "life_scale_pow": 0.5
+   }
+  },
+  "continuous_rod": {
+   "sparks": {
+    "count": [
+     24,
+     40
+    ],
+    "speed_ms": [
+     500,
+     1100
+    ],
+    "spread_deg": 6,
+    "life_s": [
+     0.2,
+     0.6
+    ],
+    "glow": 6.5,
+    "width_m": 0.2,
+    "drag": 0.01
+   },
+   "chunks": {
+    "count": [
+     6,
+     12
+    ],
+    "inherit": [
+     0.6,
+     0.92
+    ],
+    "eject_ms": [
+     30,
+     120
+    ],
+    "drag": [
+     0.002,
+     0.005
+    ],
+    "burn_s": [
+     1.5,
+     4.0
+    ],
+    "smoke_s": [
+     5.0,
+     10.0
+    ],
+    "smoke": 0.35,
+    "glow": 3.0,
+    "trail_r0_m": 1.4,
+    "trail_grow_m_per_s": 1.2,
+    "head_width_m": 0.8,
+    "wiggle_m_per_s": [
+     0.3,
+     1.6
+    ],
+    "wiggle_freq": [
+     0.05,
+     0.2
+    ],
+    "flicker_depth": 0.55,
+    "sputter": 0.15,
+    "embers_per_s": 14.0,
+    "ember_life_s": [
+     0.3,
+     0.7
+    ],
+    "ember_glow": 1.4,
+    "fire_lit_smoke": 0.8,
+    "size": {
+     "min": 0.15,
+     "pow": 2.6,
+     "_note": "size = min + (1-min)*u^pow: most pieces small, few large; size drives glow, width, burn, trail, drag, wobble"
+    },
+    "turbulence": 0.15,
+    "_turbulence_note": "sideways buffet as a fraction of the piece's drag force, divided by its size: small (high-drag) pieces wander and flutter down, big sections fly nearly straight",
+    "tumble": {
+     "hz": [
+      1.2,
+      3.0
+     ],
+     "lift": 0.25,
+     "glow_depth": 0.7,
+     "width_depth": 0.45,
+     "puff_depth": 0.6,
+     "_note": "spin Hz at speed (divided by sqrt(size): small pieces spin faster, slowing with airspeed); lift = fraction of drag force, turning with the spin (corkscrew, leaf-fall spiral); depths = how much the head dims / narrows and the smoke puffs per turn"
+    },
+    "trail_fade_s": 0.15,
+    "count_scale_pow": 1.5,
+    "size_scale_pow": 0.35
+   },
+   "ring": {
+    "pieces": [
+     18,
+     28
+    ],
+    "speed_ms": [
+     900,
+     1300
+    ],
+    "break_radius_m": [
+     6,
+     11
+    ],
+    "spread_deg": 1.5,
+    "glow": 7.5,
+    "width_m": 0.25,
+    "life_s": [
+     0.15,
+     0.4
+    ],
+    "inherit": 0.97
+   },
+   "disc": {
+    "radius_m": [
+     11,
+     16
+    ],
+    "rise_s": 0.15,
+    "grow_m_per_s": 1.4,
+    "thickness_m": 0.9,
+    "density": 2.0,
+    "life_s": [
+     20,
+     35
+    ],
+    "carry_s": 0.35,
+    "blobs": 14,
+    "stretch": {
+     "slices": 7,
+     "tau_s": [
+      0.03,
+      0.12
+     ],
+     "neck": 0.65,
+     "ring_blobs": 10
+    }
+   },
+   "column": {
+    "length_m": [
+     9,
+     14
+    ],
+    "radius_m": 2.2,
+    "glow": 5.0,
+    "burn_s": 0.45,
+    "smoke_s": 18.0,
+    "density": 0.5,
+    "carry_s": 0.35,
+    "stretch": {
+     "slices": 5,
+     "tau_s": [
+      0.04,
+      0.1
+     ]
+    }
+   },
+   "flash": {
+    "radius_m": 5.2,
+    "grow_m": 6.0,
+    "glow": 10.0,
+    "decay_s": 0.07
+   }
+  },
+  "he_frag": {
+   "sparks": {
+    "count": [
+     80,
+     140
+    ],
+    "speed_ms": [
+     400,
+     1200
+    ],
+    "spread_deg": 35,
+    "life_s": [
+     0.3,
+     1.0
+    ],
+    "glow": 6.5,
+    "width_m": 0.2,
+    "drag": 0.01
+   },
+   "chunks": {
+    "count": [
+     10,
+     24
+    ],
+    "inherit": [
+     0.15,
+     0.95
+    ],
+    "eject_ms": [
+     60,
+     320
+    ],
+    "drag": [
+     0.0015,
+     0.03
+    ],
+    "burn_s": [
+     3.0,
+     9.0
+    ],
+    "smoke_s": [
+     8.0,
+     18.0
+    ],
+    "smoke": 0.35,
+    "glow": 3.0,
+    "trail_r0_m": 1.8,
+    "trail_grow_m_per_s": 1.2,
+    "head_width_m": 0.8,
+    "wiggle_m_per_s": [
+     0.3,
+     1.6
+    ],
+    "wiggle_freq": [
+     0.05,
+     0.2
+    ],
+    "flicker_depth": 0.55,
+    "sputter": 0.15,
+    "embers_per_s": 14.0,
+    "ember_life_s": [
+     0.3,
+     0.7
+    ],
+    "ember_glow": 1.4,
+    "fire_lit_smoke": 0.8,
+    "size": {
+     "min": 0.15,
+     "pow": 2.6,
+     "_note": "size = min + (1-min)*u^pow: most pieces small, few large; size drives glow, width, burn, trail, drag, wobble"
+    },
+    "turbulence": 0.15,
+    "_turbulence_note": "sideways buffet as a fraction of the piece's drag force, divided by its size: small (high-drag) pieces wander and flutter down, big sections fly nearly straight",
+    "tumble": {
+     "hz": [
+      1.2,
+      3.0
+     ],
+     "lift": 0.25,
+     "glow_depth": 0.7,
+     "width_depth": 0.45,
+     "puff_depth": 0.6,
+     "_note": "spin Hz at speed (divided by sqrt(size): small pieces spin faster, slowing with airspeed); lift = fraction of drag force, turning with the spin (corkscrew, leaf-fall spiral); depths = how much the head dims / narrows and the smoke puffs per turn"
+    },
+    "trail_fade_s": 0.15,
+    "count_scale_pow": 1.5,
+    "size_scale_pow": 0.35
+   },
+   "flash": {
+    "radius_m": 7.800000000000001,
+    "grow_m": 6.0,
+    "glow": 10.0,
+    "decay_s": 0.07
+   },
+   "ball": {
+    "radius_m": [
+     10,
+     14
+    ],
+    "rise_s": 0.08,
+    "grow_m_per_s": 1.6,
+    "density": 1.5,
+    "life_s": [
+     30,
+     50
+    ],
+    "burn_s": [
+     0.35,
+     0.6
+    ],
+    "glow": 7.0,
+    "lumps": 3,
+    "lump_spread": 0.45,
+    "stretch": {
+     "slices": 6,
+     "tau_s": [
+      0.04,
+      0.12
+     ],
+     "neck": 0.55
+    },
+    "life_scale_pow": 0.5
+   }
+  }
+ },
+ "missiles": {
+  "AIM-54": {
+   "match": [
+    "AIM_54",
+    "AIM_54A_Mk47",
+    "AIM_54A_Mk60",
+    "AIM_54C_Mk47",
+    "AIM_54C_Mk60",
+    "AIM-54"
+   ],
+   "type": "continuous_rod",
+   "a2a": true,
+   "_note": "lead 2026-11-24: the AIM-54 has a continuous-rod warhead; same look as the R-73, larger warhead"
+  },
+  "AIM-120": {
+   "match": [
+    "AIM_120",
+    "AIM_120C",
+    "AIM-120"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "AIM-7": {
+   "match": [
+    "AIM_7",
+    "AIM-7E",
+    "AIM-7E-2",
+    "AIM-7F",
+    "AIM-7MH",
+    "AIM-7P",
+    "HB-AIM-7E",
+    "HB-AIM-7E-2",
+    "SeaSparrow",
+    "AIM-7"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "AIM-9": {
+   "match": [
+    "AIM_9",
+    "AIM_9X",
+    "AIM-9E",
+    "AIM-9J",
+    "AIM-9JULI",
+    "AIM-9L",
+    "AIM-9P",
+    "AIM-9P3",
+    "AIM-9P5",
+    "GAR-8",
+    "CATM_9M",
+    "Rb_24",
+    "Rb_24J",
+    "Rb_74",
+    "AIM-9"
+   ],
+   "type": "continuous_rod",
+   "a2a": true,
+   "_note": "lead 2026-11-24: later-model AIM-9s are continuous-rod; early variants not yet decided; early variants (AIM-9B/E/J/P, Rb 24/24J, GAR-8) still drawn as continuous rod with the rest - not researched (lead 2026-11-28)"
+  },
+  "R-27": {
+   "match": [
+    "P_27P",
+    "P_27PE",
+    "P_27T",
+    "P_27TE",
+    "P_27"
+   ],
+   "type": "continuous_rod",
+   "a2a": true
+  },
+  "R-73": {
+   "match": [
+    "P_73",
+    "R_73"
+   ],
+   "type": "continuous_rod",
+   "a2a": true,
+   "_note": "lead 2026-11-24"
+  },
+  "R-77": {
+   "match": [
+    "P_77",
+    "R_77"
+   ],
+   "type": "continuous_rod",
+   "a2a": true
+  },
+  "SA-2": {
+   "match": [
+    "SA2V755",
+    "SA2V7",
+    "V_755",
+    "V-755"
+   ],
+   "type": "he_frag",
+   "a2a": false,
+   "runaway": {
+    "_note": "the motor section keeps flying after the warhead goes off (lead 2026-11-28: test footage, 'the rocket motor keeps sending the missile on an uncontrolled randomly corkscrewing pattern past the blast site'). ONLY while its motor still burns: the hook's time since launch must be under motor_end_s (unknown time = never). chance = how often then; Ctrl+Alt+Shift+F11 forces one",
+    "chance": 0.35,
+    "motor_end_s": 26.0,
+    "_motor_end_note": "seconds after launch the sustainer burns out: ~4 s booster + ~22 s sustainer (V-750 figures, an estimate - DCS's own value is not readable on the box); min_left_s = at least this much burn left, max_burn_s = drawn at most this long",
+    "min_left_s": 0.5,
+    "max_burn_s": 12.0,
+    "inherit": [
+     0.8,
+     0.95
+    ],
+    "blast_kick_ms": [
+     10,
+     40
+    ],
+    "behind_m": 3.0,
+    "thrust_g": [
+     3.0,
+     4.5
+    ],
+    "top_speed_ms": [
+     220,
+     320
+    ],
+    "lift_g": [
+     40,
+     65
+    ],
+    "lift_drag": 0.6,
+    "roll_hz": [
+     0.22,
+     0.45
+    ],
+    "turn_g": [
+     8,
+     22
+    ],
+    "turn_hz": [
+     0.15,
+     0.45
+    ],
+    "wander": 0.7,
+    "wander_s": 0.5,
+    "kick_per_s": 1.2,
+    "side_max_g": 80,
+    "_path_note": "no clean helix: lift_g turns with the roll (roll_hz) - the corkscrew; turn_g = a slower, wandering pull (turn_hz) - the big loops; wander = how much roll rate and pulls drift at random (wander_s smoothing), kick_per_s = sudden jerks / roll reversals per second. Pulls scale with the speed squared and are capped at side_max_g",
+    "glow": 5.0,
+    "flame_length_m": [
+     7,
+     12
+    ],
+    "flame_width_m": 0.7,
+    "flame_aoa": 0.25,
+    "trail_albedo": [
+     0.62,
+     0.6,
+     0.57
+    ],
+    "trail_r0_m": 0.9,
+    "trail_grow_m_per_s": 0.6,
+    "smoke": 0.8,
+    "smoke_s": [
+     45,
+     65
+    ],
+    "trail_fade_s": 0.15,
+    "trail_seg_m": 40,
+    "_tune_note": "lead 2026-11-28 after the first fly: 'needs to change direction a lot more frequently, more corkscrewing and the smoke trail needs to stay on screen longer' - a slow, thrashing motor (cruise 220-320 m/s, pulls 40-65 g turning with a 0.2-0.45 Hz roll = loops ~100-200 m across), a kick every ~0.8 s, a denser trail that spreads slower and lasts 45-65 s",
+    "onset_s": 0.6
+   }
+  },
+  "SA-3": {
+   "match": [
+    "SA5B27",
+    "5V27"
+   ],
+   "type": "he_frag",
+   "a2a": false,
+   "_note": "DCS calls it SA5B27 (a B): the old patterns SA5V27 / 5V27 never matched, so every SA-3 got the generic look until 2026-11-28"
+  },
+  "SA-6": {
+   "match": [
+    "SA3M9M",
+    "3M9"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-10": {
+   "match": [
+    "SA5B55",
+    "SA48H6E2",
+    "48N6",
+    "48H6"
+   ],
+   "type": "he_frag",
+   "a2a": false,
+   "_note": "SA48H6E2 = the naval S-300F (48N6, SA-N-6); DCS spells it with an H"
+  },
+  "SA-11": {
+   "match": [
+    "SA9M38M1",
+    "SA9M38"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "R-60": {
+   "match": [
+    "P_60",
+    "R-60"
+   ],
+   "type": "continuous_rod",
+   "a2a": true,
+   "_note": "lead 2026-11-28: continuous rod (weaponsystems.net)"
+  },
+  "R-3 / R-13": {
+   "match": [
+    "R-3R",
+    "R-3S",
+    "R-13M",
+    "R-13M1"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "R-24": {
+   "match": [
+    "P_24R",
+    "P_24T"
+   ],
+   "type": "continuous_rod",
+   "a2a": true,
+   "_note": "lead 2026-11-28: R-23/R-24 continuous rod"
+  },
+  "R-33": {
+   "match": [
+    "P_33E"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "R-40": {
+   "match": [
+    "P_40R",
+    "P_40T"
+   ],
+   "type": "blast_frag",
+   "a2a": true,
+   "_note": "lead 2026-11-28: blast-frag"
+  },
+  "R-55 / RS-2US": {
+   "match": [
+    "R-55",
+    "RS2US"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "Magic": {
+   "match": [
+    "R_550",
+    "R_550_M1",
+    "MMagicII"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "Super 530": {
+   "match": [
+    "R_530F_EM",
+    "R_530F_IR",
+    "Super_530D",
+    "Super_530F",
+    "Matra_Super_530D"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "MICA": {
+   "match": [
+    "MICA_R",
+    "MICA_T"
+   ],
+   "type": "blast_frag",
+   "a2a": true,
+   "_note": "MICA_T (IR) is filed by DCS as an air-to-ground missile: without this entry it got the full ground-attack size"
+  },
+  "PL-5 / PL-8": {
+   "match": [
+    "PL-5EII",
+    "PL-8A",
+    "PL-8B"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "PL-12 / SD-10": {
+   "match": [
+    "PL-12",
+    "SD-10"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "SA-5": {
+   "match": [
+    "SA5V28"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-8": {
+   "match": [
+    "SA9M33"
+   ],
+   "type": "he_frag",
+   "a2a": false,
+   "_note": "SA9M33 is inside SA9M330 (SA-15) and SA9M333 (SA-13): exact names win, so each gets its own look"
+  },
+  "SA-9": {
+   "match": [
+    "SA9M31"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-13": {
+   "match": [
+    "SA9M333"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-15": {
+   "match": [
+    "SA9M330",
+    "SA9M338K"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-17": {
+   "match": [
+    "9M317"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-19": {
+   "match": [
+    "SA9M311"
+   ],
+   "type": "he_frag",
+   "a2a": false,
+   "_note": "Tunguska: DCS files it as a cruise missile (class 11), so it only reaches us because it is listed here"
+  },
+  "SA-22": {
+   "match": [
+    "SA57E6"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "MIM-23 Hawk": {
+   "match": [
+    "HAWK_RAKETA"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "MIM-104 Patriot": {
+   "match": [
+    "MIM_104"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "MIM-72 Chaparral": {
+   "match": [
+    "MIM_72G"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "Roland": {
+   "match": [
+    "ROLAND_R"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "Rapier": {
+   "match": [
+    "Rapier"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "IRIS-T SLM": {
+   "match": [
+    "SA_IRIS_T_SL"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "HQ-7": {
+   "match": [
+    "HQ-7B"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "HQ-16": {
+   "match": [
+    "HQ-16"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "HQ-9": {
+   "match": [
+    "HHQ-9"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "Standard (SM-1 / SM-2 / SM-6)": {
+   "match": [
+    "SM_1",
+    "SM_2",
+    "SM_2ER",
+    "SM_6"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "Sea Dart": {
+   "match": [
+    "Sea_Dart"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "Sea Wolf": {
+   "match": [
+    "Sea_Wolf"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "Sea Cat": {
+   "match": [
+    "Sea_Cat"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "RIM-116 RAM": {
+   "match": [
+    "RIM_116A"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "MANPADS": {
+   "match": [
+    "FIM_92C",
+    "CHAP_AIM92",
+    "OH58D_FIM_92",
+    "Igla_1E",
+    "Mistral"
+   ],
+   "type": "he_frag",
+   "a2a": false,
+   "_note": "Stinger (incl. the air-launched ones), Igla, Mistral: their real 0.4-3 kg warheads keep them small"
+  }
+ },
+ "exposure_s": 0.0125,
+ "min_pixel_footprint": 0.8,
+ "billow": {
+  "puffs": 8,
+  "spread": 0.6,
+  "size": [
+   0.35,
+   0.65
+  ],
+  "drift_per_s": 0.12,
+  "scale_detail": true,
+  "shell_radius": 1.3,
+  "_scale_note": "scale_detail: warheads above ref_kg get (scale^2)x billows, each 1/scale the size, same smoke thickness; billows sit on the lump surface (shell_radius x spread)",
+  "noise": {
+   "amp": 0.5,
+   "edge": 1.2,
+   "freq": 1.0,
+   "churn_per_s": 0.25,
+   "_note": "billow erosion + relief from the baked 64^3 Worley texture (NoiseTex): freq = big bulges per billow sigma; amp/edge = how much the bulges thin the billow (core/edge); detail + detail_freq = finer bulges; relief = light and shade across the bulges (a sample a step towards the sun); churn_per_s = how fast it boils",
+   "detail": 0.5,
+   "detail_freq": 2.3,
+   "relief": 0.8,
+   "bulge_m": 1.5,
+   "_bulge_note": "two scales: big bulges follow each billow (freq per sigma, its lumpy outline); the fine bulges and their light and shade are at most bulge_m metres, so big clouds carry many small bulges. Fine detail fades out below ~1.5 pixels (no shimmer at distance)",
+   "surface": 0.6,
+   "shape": 0.35,
+   "crease": 0.6,
+   "rim": 0.0,
+   "sharp": 0.0,
+   "wisp": 0.0,
+   "wisp_freq": 2.4,
+   "roll": 1.0,
+   "_billowing_note": "lead 2026-11-28 ('cotton pads instead of smoke billowing'), all 0 = the look before: surface = bulges sit on each billow's front surface (3-D lumps, not a flat decal); shape = each billow lit as a lump from the sun; crease = dark folds between bulges (brightness-neutral); sharp = crisp cauliflower outlines; wisp/wisp_freq = a finer, fraying octave at the edges; roll = bulges roll round each billow instead of sliding through it; rim = backlit edge glow (0: at 0.6 it outlined every puff with a ring). sharp and wisp are OFF (and surface held at 0.6): fine detail is sized in metres (bulge_m) while a young cloud expands at metres per second, so its surface slides through the fine pattern; sharp / wisp / a bigger surface amplify that into flicker (tests 'no stepping' rose from 2.3% to 5-12% of pixels per frame). Turning them up needs detail that grows with each billow first"
+  },
+  "lod_s": 10.0,
+  "lod_min": 0.3,
+  "_lod_note": "an ageing cloud is drawn with fewer, bigger puffs: 1/(1+age/lod_s), not below lod_min (cost of long-lived smoke)"
+ },
+ "smoke_grey_s": 1.5,
+ "smoke_grey_max": 0.85,
+ "glow_variation": {
+  "size": [
+   0.6,
+   1.6
+  ],
+  "brightness": [
+   0.6,
+   1.5
+  ],
+  "hue": [
+   0.0,
+   1.0
+  ],
+  "streak": [
+   0.6,
+   2.2
+  ],
+  "drag": [
+   0.6,
+   1.8
+  ],
+  "wobble_ms2": 45.0
+ },
+ "draw_stage": "hdr_after_clouds",
+ "cloud_occlusion": true,
+ "cloud_probe_px": 8,
+ "cloud_probe_ease": 0.35,
+ "cloud_probe_heal": true,
+ "_cloud_probe_heal_note": "cloud occlusion leaves a small square without the cloud behind it at each burst's probe (seen through thin smoke): it is refilled from the pixels around it. false = leave it (live).",
+ "_cloud_occlusion_note": "cloud occlusion (with hdr_after_clouds and DCS's volumetric clouds): each burst is dimmed by the amount of DCS cloud between the camera and the burst, measured with a small probe (cloud_probe_px square) at the burst's densest point and read back a few frames later (eased in by cloud_probe_ease per reading). false = bursts always in front of clouds (live).",
+ "_hdr_after_clouds_note": "hdr_after_clouds: with DCS's volumetric clouds in the frame, draw right after the clouds and before contrails / missile smoke (no hard edges against clouds, no layering that changes with the view). Without volumetric clouds: as hdr_n. Set hdr_n to go back (live).",
+ "hdr_draw_index": 4,
+ "hdr_after_draw": "i5046",
+ "_hdr_after_note": "hdr_n: draw right after the scene draw named here ('i' indexed / 'v' plain + its index or vertex count), so DCS's haze does not paint over our soft edges. Not found in the last frame: hdr_draw_index, logged.",
+ "_hdr_n_note": "hdr_n: draw before the hdr_draw_index-th draw (from 0) into DCS's HDR scene with the scene depth, after DCS's haze and before its transparent effects (lead: 'whenever clouds or haze are in the background the edges get hard').",
+ "hdr_gain": 0.45,
+ "exposure_match": true,
+ "exposure_default": 4.5,
+ "exposure_reference": 4.5,
+ "smoke_slow_s": 4.0,
+ "_smoke_slow_note": "the explosion cloud's expansion, billow spread and rise slow down after about this many seconds (grows like sqrt(age) later); wind drift is not slowed",
+ "hdr_late_after": 2,
+ "_draw_stage_note": "where in DCS's frame we draw: 'hdr_after_clouds' (default) = after DCS's volumetric clouds, before its transparent effects; 'hdr_n' = see _hdr_n_note; 'hdr' = start of the HDR scene (under the HUD, but clouds cover us); 'hdr_mid' / 'hdr_late' = older draw points.",
+ "hdr_mid_bind": 2,
+ "glow_halo": {
+  "radius": 2.6,
+  "flash": 0.06,
+  "flash_decay": 1.8,
+  "fire": 0.08,
+  "_note": "soft glow round the flash, the hot fireball and the rod fire column: smooth emission-only halos, radius x the glowing core; flash/fire = peak glow of the halo through its centre as a fraction of the core glow setting (x1.77)"
+ },
+ "glow_hdr_gain": 1.6,
+ "_glow_note": "fire and flashes use min(DCS exposure, exposure_reference) - at least their designed brightness by day, brighter at night - times glow_hdr_gain, so they reach DCS bloom",
+ "write_depth": true,
+ "write_depth_opacity": 0.5,
+ "_write_depth_note": "write our smoke depth into the scene depth where it is at least write_depth_opacity opaque, so DCS effects drawn after us (smoke and fire of damaged aircraft, contrails) are hidden behind it or drawn over it by their own depth. Use with draw_stage hdr (before them)",
+ "smoke_layers": 6,
+ "_smoke_layers_note": "lead 2026-11-28 ('painted on with cotton pads'): each pixel composites its nearest N smoke contributions front to back (a billow in front hides the ones behind it) instead of averaging everything along the ray - depth, and each billow's light and shade survives. 0 = the old average. At most 8; GPU cost grows with N",
+ "_missiles_note": "missiles.<name>.match: the DCS weapon type names (as DCS's own database spells them, spaces as underscores - e.g. 'Rb 24J' arrives as Rb_24J). An exact name wins; otherwise the LONGEST listed name or fragment contained in the weapon's name (so a new variant like AIM_9Z still finds AIM-9). Checked against the DCS 2.9.31 database: every air-to-air and surface-to-air missile is listed (tests). Missiles not listed get blast_frag at their real warhead mass."
+}

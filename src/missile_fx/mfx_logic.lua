@@ -1,0 +1,370 @@
+-- missile_fx hook LOGIC (Saved Games\DCS.openbeta\Scripts\MissileFX\mfx_logic.lua), loaded and live-reloaded by the
+-- loader in Scripts\Hooks\missile_fx_hook.lua (edit + save: the next second uses it). Must end with `return cb`.
+--
+-- How the hook reaches the renderer (mfx_core, the ReShade add-on):
+--   * every simulation frame: the camera and DCS model time, one UDP packet to 127.0.0.1:42071 (LuaSocket ships with
+--     DCS). Format: "MFXC1 seq model_t px py pz fx fy fz ux uy uz rx ry rz" (addon/src/mfx_math.hpp parse_cam_packet)
+--   * every ~2 s: where and when the mission is, for the real sun (lead 2026-11-28: at night our smoke was lit like
+--     noon). Same port. "MFXG1 lat lon year month day seconds_of_day utc_offset_h" (mfx_math.hpp parse_geo_packet)
+--   * every missile that bursts in the air: one line appended to mfx_events.txt beside this file,
+--     "seq model_t x y z vx vy vz kg a2a weapon wind_x wind_z flight_s" (addon/src/impacts_sim.hpp parse_event_line;
+--     flight_s = seconds since launch, -1 unknown: a motor still burning can run away after the burst) - only
+--     while the renderer's heartbeat (mfx_core_alive.txt) is fresh; otherwise DCS's own explosion is all there is.
+-- Bombs, rockets, shells and ground impacts are left to DCS's default effects (lead 2026-11-27: "default explosions
+-- are fine for now").
+local function L(msg) pcall(function() log.write("MISSILE_FX", log.INFO, msg) end) end
+
+local MFX = {
+	enabled = true,       -- false: send nothing (DCS's own explosions only). Live: edit + save
+	min_speed = 100,      -- m/s: slower weapons that vanish are not treated as bursts
+	max_m = 25000,        -- bursts farther than this from the camera are not sent (the renderer culls off-screen ones itself)
+	anchor_lift_m = 0,    -- metres to lift every burst (to line up with DCS's own explosion sprite, if ever needed)
+	cam_port = 42071,     -- must match mfx_math.hpp CAM_PORT
+	a2a_level3 = {[7] = true, [100] = true},   -- Export type level3: air-to-air missile, air-to-air training round
+	-- warhead kg when the mission script could not record it (multiplayer client): air-to-air 3 kg, others 50 kg
+	-- (the renderer applies the air-to-air factor itself)
+	fallback_kg_a2a = 3, fallback_kg = 50,
+	-- the mission clock's offset from UTC by map (hours), for the sun's position. The maps' real local standard time -
+	-- not checked against DCS for every map (the renderer logs the sun it works out: "sun: elevation ..." in mfx.log).
+	-- A map not listed uses its longitude / 15.
+	utc_by_theatre = {Caucasus = 4, PersianGulf = 4, Syria = 3, Nevada = -8, MarianaIslands = 10, Normandy = 1,
+		TheChannel = 1, SinaiMap = 2, Kola = 3, Afghanistan = 4.5, Falklands = -3, GermanyCW = 1, Iraq = 3},
+}
+
+local DIR = lfs.writedir() .. "Scripts\\MissileFX\\"
+pcall(lfs.mkdir, DIR)
+local EVENTS_FILE = DIR .. "mfx_events.txt"
+local ALIVE_FILE = DIR .. "mfx_core_alive.txt"
+local AIRBURST_FILE = DIR .. "mfx_airburst.txt"   -- the desktop toggle: "off" = no missile effects from us
+
+local cb = {}
+
+-- ---------------------------------------------------------------- UDP (LuaSocket, shipped with DCS)
+local socket
+do
+	local ok, s = pcall(function()
+		local cwd = lfs.currentdir()
+		if string.sub(cwd, -1) ~= "\\" and string.sub(cwd, -1) ~= "/" then cwd = cwd .. "\\" end
+		if not string.find(package.cpath, "LuaSocket", 1, true) then
+			package.path = package.path .. ";" .. cwd .. "LuaSocket\\?.lua"
+			package.cpath = package.cpath .. ";" .. cwd .. "LuaSocket\\?.dll"
+		end
+		return require("socket")
+	end)
+	if ok and s then socket = s else L("LuaSocket not available: " .. tostring(s) .. " - the renderer gets no camera") end
+end
+local function udp()
+	if not cb.udp and socket then
+		local ok, u = pcall(socket.udp)
+		if ok and u then pcall(u.settimeout, u, 0); cb.udp = u end
+	end
+	return cb.udp
+end
+
+-- ---------------------------------------------------------------- the world
+-- terrain height under (x, z): the export API when it answers, else the terrain module, else sea level
+local has_terrain, terrain = pcall(require, "terrain")
+if not has_terrain then terrain = nil end
+local function terrain_height(x, z)
+	local h = Export and Export.LoGetAltitude and Export.LoGetAltitude(x, z)
+	if h == nil and terrain and terrain.GetHeight then h = terrain.GetHeight(x, z) end
+	return h or 0
+end
+
+-- exported "weapons" that never make a missile air burst: decoys and ejected debris, and ballistic missiles (which
+-- come down on the ground, where DCS's own effect stays). Matched anywhere in the upper-cased object name.
+local NOT_BURSTS = {"FLARE", "CHAFF", "BULLET", "SHELL", "PARACHUTE", "SMOKE", "SEAT", "PILOT", "FUEL", "CANOPY",
+	"SCUD", "8K14", "R-17", "R_17"}
+local function never_bursts(name)
+	local upper = string.upper(name or "")
+	if upper == "" then return true end
+	for i = 1, #NOT_BURSTS do
+		if string.find(upper, NOT_BURSTS[i], 1, true) then return true end
+	end
+	return false
+end
+
+-- The mission side. Warhead masses are only readable inside the mission's own scripting state, so a small recorder
+-- goes in there: at every shot it notes the weapon type's explosive mass in the global table mfx_wmass.
+local RECORDER = [==[
+if not mfx_installed then
+	mfx_wmass = {}
+	world.addEventHandler({onEvent = function(_, ev)
+		if ev.id ~= world.event.S_EVENT_SHOT or not ev.weapon then return end
+		pcall(function()
+			local w = ev.weapon:getDesc().warhead
+			if w then mfx_wmass[ev.weapon:getTypeName()] = w.explosiveMass or w.mass end
+		end)
+	end})
+	mfx_installed = true
+end
+return tostring(mfx_installed)
+]==]
+local RECORDER_ALIVE = "return tostring(mfx_installed)"
+local HAS_SCRIPTING = "return (world and timer) and 'yes' or 'no'"
+local STATES = {"scripting", "mission"}   -- where the mission's scripting API may live, best first
+local RECORDER_RETRY_FRAMES, RECORDER_MAX_TRIES, RECORDER_CHECK_FRAMES = 120, 30, 300
+
+-- run code in a mission state; the result as a string, or nil when the call failed
+local function in_mission(state, code)
+	local ok, res = pcall(net.dostring_in, state, code)
+	if ok then return res end
+	return nil
+end
+
+local function install_recorder()
+	if not cb.env then
+		for i = 1, #STATES do
+			if in_mission(STATES[i], HAS_SCRIPTING) == "yes" then cb.env = STATES[i]; break end
+		end
+	end
+	if not cb.env then
+		cb.recorder_tries = math.huge   -- give up until the next simulation start
+		L("no mission scripting environment (multiplayer client?): warhead masses fall back to typical values")
+		return
+	end
+	local res = in_mission(cb.env, RECORDER)
+	cb.recorder_on = res == "true"
+	L("warhead-mass recorder in the mission (" .. cb.env .. "): " .. tostring(res))
+end
+
+-- once per frame: install the recorder (a few tries), and put it back if the mission lost it
+local function keep_recorder(frame)
+	if cb.recorder_on then
+		if frame % RECORDER_CHECK_FRAMES == 0 then
+			local res = in_mission(cb.env, RECORDER_ALIVE)
+			if res ~= "true" then
+				L("mission script gone (" .. tostring(res) .. ") - injecting again")
+				cb.recorder_on = false; cb.recorder_tries = 0
+			end
+		end
+	elseif (cb.recorder_tries or 0) < RECORDER_MAX_TRIES and frame % RECORDER_RETRY_FRAMES == 1 then
+		cb.recorder_tries = (cb.recorder_tries or 0) + 1
+		install_recorder()
+	end
+end
+
+local function warhead_kg(name)
+	if not cb.env then return nil end
+	local res = in_mission(cb.env, string.format("return tostring(mfx_wmass and mfx_wmass[%q] or '')", tostring(name)))
+	local kg = tonumber(res)
+	if kg and kg > 0 then return kg end
+	return nil
+end
+
+-- the mission wind 100 m above a point (x, z components, m/s); calm when it cannot be read
+local function mission_wind(x, y, z)
+	local res = in_mission(cb.env or "scripting", string.format(
+		"local w = atmosphere.getWind({x = %.1f, y = %.1f, z = %.1f}) return string.format('%%.3f,%%.3f', w.x, w.z)", x, y + 100, z))
+	local wx, wz = string.match(res or "", "^%s*(%S-),(%S+)%s*$")
+	wx, wz = tonumber(wx), tonumber(wz)
+	if wx and wz and math.abs(wx) < 1000 and math.abs(wz) < 1000 then return wx, wz end   -- (also refuses inf / nan)
+	return 0, 0
+end
+
+-- ---------------------------------------------------------------- to the renderer
+local function core_alive()   -- the renderer running and able to draw? (heartbeat rewritten ~1/s; checked at most 1/s)
+	local now = os.time()
+	if cb.alive_t and now - cb.alive_t < 1 then return cb.alive end
+	cb.alive_t = now
+	local a = lfs.attributes(ALIVE_FILE)
+	local was = cb.alive
+	cb.alive = a ~= nil and math.abs(now - a.modification) <= 10
+	if was ~= cb.alive then
+		L(cb.alive and "the missile_fx renderer is running - missile air bursts go to it"
+			or "the missile_fx renderer is not running (no fresh heartbeat) - DCS's own explosions only")
+	end
+	return cb.alive
+end
+local function airburst_on()
+	local f = io.open(AIRBURST_FILE, "r")
+	if not f then return true end
+	local v = string.lower(f:read("*l") or ""); f:close()
+	return not string.find(v, "off", 1, true)
+end
+local function send_camera(c, t)
+	local u = udp()
+	if not u then return end
+	cb.cam_seq = (cb.cam_seq or 0) + 1
+	pcall(u.sendto, u, string.format("MFXC1 %d %.4f %.3f %.3f %.3f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f", cb.cam_seq, t,
+		c.p.x, c.p.y, c.p.z, c.x.x, c.x.y, c.x.z, c.y.x, c.y.y, c.y.z, c.z.x, c.z.y, c.z.z), "127.0.0.1", MFX.cam_port)
+end
+-- the mission's date / start time / map, read once per mission (DCS.getCurrentMission copies the whole mission table)
+local function mission_clock()
+	if cb.mis == nil then
+		cb.mis = false
+		local ok, m = pcall(DCS.getCurrentMission)
+		local mm = ok and type(m) == "table" and m.mission
+		if type(mm) == "table" and type(mm.date) == "table" and tonumber(mm.start_time) then
+			cb.mis = {y = tonumber(mm.date.Year), m = tonumber(mm.date.Month), d = tonumber(mm.date.Day), start = tonumber(mm.start_time),
+				theatre = tostring(mm.theatre or "")}
+			if not (cb.mis.y and cb.mis.m and cb.mis.d) then cb.mis = false end
+		end
+		if not cb.mis then L("no mission date / time (multiplayer client?): the renderer keeps its fixed sun") end
+	end
+	return cb.mis or nil
+end
+local function send_geo(c, t)
+	local mc = mission_clock()
+	if not mc or not Export.LoLoCoordinatesToGeoCoordinates then return end
+	local ok, g = pcall(Export.LoLoCoordinatesToGeoCoordinates, c.p.x, c.p.z)
+	if not ok or type(g) ~= "table" or not tonumber(g.latitude) or not tonumber(g.longitude) then return end
+	local u = udp()
+	if not u then return end
+	local utc = MFX.utc_by_theatre[mc.theatre] or math.floor(g.longitude / 15 + 0.5)
+	pcall(u.sendto, u, string.format("MFXG1 %.5f %.5f %d %d %d %.1f %.2f", g.latitude, g.longitude, mc.y, mc.m, mc.d, mc.start + t, utc),
+		"127.0.0.1", MFX.cam_port)
+end
+local function send_burst(t, x, y, z, v, kg, a2a, name, wx, wz, flight)
+	cb.ev_seq = (cb.ev_seq or 0) + 1
+	local f = io.open(EVENTS_FILE, "a")
+	if not f then return false end
+	f:write(string.format("%d %.3f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %d %s %.2f %.2f %.2f\n", cb.ev_seq, t, x, y, z, v.x, v.y, v.z, kg, a2a,
+		(string.gsub(name and name ~= "" and tostring(name) or "?", "%s", "_")), wx or 0, wz or 0, flight or -1))
+	f:close()
+	return true
+end
+
+-- ---------------------------------------------------------------- missiles in flight -> air bursts
+-- Every missile in the export is followed while it flies: last position, the model time of that position, velocity,
+-- and its launch time. When one leaves the export, where it was going decides what happened: into the ground within
+-- the time since we last saw it = a ground impact (left to DCS); otherwise an air burst, sent to the renderer.
+local GROUND_PROBE_STEP_S, GROUND_PROBE_MAX_S = 0.01, 3.0
+
+local function copy_pos(p) return {x = p.x, y = p.y, z = p.z} end
+
+-- a missile from the export: start following it, or update what we know
+local function follow(id, obj, t, launched_now)
+	local m = cb.flying[id]
+	local pos = obj.Position
+	if not m then
+		cb.flying[id] = {pos = copy_pos(pos), t = t, launch_t = launched_now and t or nil, name = obj.Name, level3 = obj.Type.level3}
+		return
+	end
+	local dt = t - m.t
+	if dt <= 1e-4 then return end
+	-- slow motion repeats positions over several frames: measure velocity only on a real move
+	if pos.x == m.pos.x and pos.y == m.pos.y and pos.z == m.pos.z then return end
+	m.vel = {x = (pos.x - m.pos.x) / dt, y = (pos.y - m.pos.y) / dt, z = (pos.z - m.pos.z) / dt}
+	m.pos = copy_pos(pos); m.t = t
+end
+
+-- along the missile's last velocity: does it meet the ground within `window` seconds?
+local function reaches_ground(m, vel, window)
+	if vel.y >= -2 then return false end   -- not descending
+	local steps = math.floor(math.min(window, GROUND_PROBE_MAX_S) / GROUND_PROBE_STEP_S + 1e-9)
+	for i = 0, steps do
+		local s = i * GROUND_PROBE_STEP_S
+		local x, z = m.pos.x + vel.x * s, m.pos.z + vel.z * s
+		if m.pos.y + vel.y * s <= terrain_height(x, z) + 1 then return true end
+	end
+	return false
+end
+
+-- a missile that left the export at time t
+local function vanished(m, t, cam)
+	local vel = m.vel or {x = 0, y = 0, z = 0}
+	local speed = math.sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z)
+	local unseen = t - m.t
+	if reaches_ground(m, vel, unseen + 0.3) then return end   -- ground impact: DCS's own effect
+	-- it burst somewhere in the gap since we last saw it: take the middle of at most the first 0.1 s of it
+	local lead = math.min(unseen, 0.1) * 0.5
+	local x, y, z = m.pos.x + vel.x * lead, m.pos.y + vel.y * lead, m.pos.z + vel.z * lead
+	local agl = y - terrain_height(x, z)
+	if not MFX.enabled or agl <= 20 or speed < MFX.min_speed then return end
+	-- a real burst, not a slow weapon that merely dropped out of the export: low, or still fast
+	if not (agl < 60 or speed > 150) then return end
+	local cx, cy, cz = x - cam.p.x, y - cam.p.y, z - cam.p.z
+	if math.sqrt(cx * cx + cy * cy + cz * cz) > MFX.max_m then return end
+	if not airburst_on() or not core_alive() then return end
+	local a2a = MFX.a2a_level3[m.level3 or -1] and 1 or 0
+	local kg_dcs = warhead_kg(m.name)
+	local kg = kg_dcs or (a2a == 1 and MFX.fallback_kg_a2a or MFX.fallback_kg)
+	local wx, wz = mission_wind(x, y, z)
+	local flight = m.launch_t and (t - m.launch_t) or -1
+	if send_burst(t, x, y + MFX.anchor_lift_m, z, vel, kg, a2a, m.name, wx, wz, flight) then
+		L(string.format("%s burst -> renderer, %.0f m/s, %.1f s after launch, %s%s", tostring(m.name), speed, flight,
+			kg_dcs and string.format("%.1f kg warhead", kg_dcs) or string.format("no mass from DCS: %.1f kg assumed", kg),
+			a2a == 1 and ", air-to-air" or ""))
+	else
+		L("could not write " .. EVENTS_FILE .. " - burst lost")
+	end
+end
+
+local function is_missile(obj)
+	local ty = obj.Type
+	return ty ~= nil and ty.level1 == 4 and ty.level2 == 4 and obj.Position ~= nil and not never_bursts(obj.Name)
+end
+
+local function track_missiles(t, cam)
+	if not Export.LoGetWorldObjects then return end
+	local objects = Export.LoGetWorldObjects()
+	if not objects then
+		if not cb.export_warned then cb.export_warned = true; L("the server does not export objects: no missile bursts") end
+		return
+	end
+	cb.flying = cb.flying or {}
+	-- time since launch = since we first saw it. Missiles already in the air on our very first pass (the hook started
+	-- mid-flight) have no launch time, so the renderer never draws a runaway motor for them
+	local launched_now = cb.tracked == true
+	cb.tracked = true
+	local present = {}
+	for id, obj in pairs(objects) do
+		if is_missile(obj) then present[id] = true; follow(id, obj, t, launched_now) end
+	end
+	for id, m in pairs(cb.flying) do
+		if not present[id] then cb.flying[id] = nil; vanished(m, t, cam) end
+	end
+end
+
+-- ---------------------------------------------------------------- callbacks
+function cb.onSimulationFrame()
+	local ok, err = pcall(function()
+		cb.frame = (cb.frame or 0) + 1
+		keep_recorder(cb.frame)
+		local cam = Export.LoGetCameraPosition()
+		if not cam then return end
+		local t = DCS.getModelTime()
+		send_camera(cam, t)
+		if cb.frame % 120 == 2 then send_geo(cam, t) end
+		track_missiles(t, cam)
+	end)
+	if not ok and not cb.err_logged then cb.err_logged = true; L("frame error: " .. tostring(err)) end
+end
+local function forget_mission()
+	cb.recorder_on = false; cb.env = nil; cb.flying = {}; cb.mis = nil
+end
+function cb.onSimulationStart() cb.recorder_on = false; cb.recorder_tries = 0 end
+function cb.onMissionLoadEnd() forget_mission(); cb.recorder_tries = 0 end
+function cb.onSimulationStop() forget_mission() end
+
+-- handover between logic versions (live reload): missiles in flight and the sequence numbers carry on
+function cb.mfx_export()
+	return {flying = cb.flying, ev_seq = cb.ev_seq, cam_seq = cb.cam_seq, env = cb.env, recorder_on = cb.recorder_on}
+end
+-- pre-release logic versions hand over their missiles as `bal` = {p, t, t0, v, name, lvl3}
+local function from_old(bal)
+	local flying = {}
+	for id, e in pairs(bal or {}) do
+		if type(e) == "table" and type(e.p) == "table" then
+			flying[id] = {pos = e.p, t = e.t, launch_t = e.t0, vel = e.v, name = e.name, level3 = e.lvl3}
+		end
+	end
+	return flying
+end
+function cb.mfx_import(s)
+	s = s or {}
+	cb.flying = s.flying or from_old(s.bal)
+	cb.ev_seq = s.ev_seq; cb.cam_seq = s.cam_seq
+	cb.env = s.env or s.state
+	if s.recorder_on ~= nil then cb.recorder_on = s.recorder_on else cb.recorder_on = s.injected end
+	-- the loader copies the old version's plain fields across first: an older version's frame count and recorder tries
+	-- carry on under the new names, its other old-name fields go, and each version logs its warnings once
+	cb.frame = cb.frame or cb.f; cb.recorder_tries = cb.recorder_tries or cb.inj_try
+	cb.bal = nil; cb.state = nil; cb.injected = nil; cb.inj_try = nil; cb.f = nil
+	cb.err_logged = nil; cb.export_warned = nil
+end
+function cb.mfx_shutdown() if cb.udp then pcall(cb.udp.close, cb.udp); cb.udp = nil end end
+
+L("missile_fx logic ready (camera -> UDP " .. MFX.cam_port .. ", bursts -> " .. EVENTS_FILE .. ")")
+return cb

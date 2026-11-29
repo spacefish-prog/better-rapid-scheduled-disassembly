@@ -1,0 +1,369 @@
+// missile_fx impacts: per-pixel analytic shading of missile detonations.
+// The core simulates each detonation on the CPU (impacts_sim.hpp) and uploads camera-relative primitives binned into
+// screen tiles; this shader evaluates exactly impacts_sim.hpp's shade(): Gaussian tubes (trails, streaks, the rod
+// ring) and Gaussian ellipsoids (disc, ball, column, flash, billows), each with a closed-form optical depth / glow
+// along the pixel's ray, cut by DCS's own depth buffer. No ray-march steps, so no grain.
+// Loaded by the core at run time from bin\missile_fx\impacts.hlsl and recompiled when the file changes (no restart).
+
+cbuffer Frame : register(b0)
+{
+	float4 camF;      // xyz: camera forward (unit, DCS world axes), w: tan(horizontal half-FOV)
+	float4 camR;      // xyz: right, w: tan(vertical half-FOV)
+	float4 camU;      // xyz: up, w: near plane (m) of DCS's reversed infinite projection
+	float4 screen;    // width, height, 1/width, 1/height
+	uint4  tiles;     // tiles_x, tiles_y, tile size (px), debug flags
+	float4 depthInfo; // x: depth available, y: colour gain (1 on the back buffer; hdr_gain in DCS's HDR scene), z: depth texture width, w: height
+	float4 expo;      // x: DCS's current exposure (measured), y: exposure for self-lit glows, z: 1 = exposure-matched HDR output, w: glow HDR gain
+	float4 noise;     // billow erosion: x amp, y edge, z freq, w on (impacts_sim.hpp Noise / blob_erosion)
+	float4 noise2;    // x detail amount, y detail frequency, z noise texture size (texels), w relief (light on the bulges)
+	float4 sunDir;    // xyz: direction to the sun (world)
+	float4 noise3;    // x bulge_m (cap on a bulge's real size, 0 = none), y one pixel's angle (rad), z depth-write opacity, w smoke layers (K)
+	float4 noise4;    // billowing (impacts_sim.hpp Noise): x surface, y shape, z crease, w rim
+	float4 noise5;    // x sharp, y wisp, z wisp_freq, w roll
+};
+
+// DCS's tone curve, measured 2026-11-24 from paired HDR/final captures: final = sRGB(ACESfit(exposure * hdr)).
+// Our colours are designed as final-picture colours; going backwards gives the HDR value that DCS turns into them.
+float3 srgb_to_linear(float3 c) { c = saturate(c); return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float3 aces_inverse(float3 y)
+{
+	y = min(y, 0.99);   // the fit's asymptote is 1.033
+	float3 a = 2.51 - 2.43 * y, b = 0.03 - 0.59 * y, c = -0.14 * y;
+	return (-b + sqrt(b * b - 4.0 * a * c)) / (2.0 * a);
+}
+float3 to_hdr(float3 display, float exposure) { return aces_inverse(srgb_to_linear(display)) / max(exposure, 1e-6); }
+// impacts_sim.hpp soft_clip: roll the brightest channel off towards 0.95, all three scaled together (no blown-out
+// white, no per-channel colour fringes)
+float3 soft_clip(float3 c)
+{
+	const float knee = 0.7, top = 0.95;
+	float m = max(c.r, max(c.g, c.b));
+	if (m <= knee) return c;
+	float w = top - knee;
+	return c * ((knee + w * tanh((m - knee) / w)) / m);
+}
+// self-lit glow: below the knee, the designed look (1 - exp(-em) as a final-picture colour); above it, the HDR value
+// keeps rising linearly (C1-continuous) instead of pinning at the tone curve's ceiling, so a brighter head stays
+// brighter and blooms wider in DCS's own tonemap/bloom rather than every head clamping to the same white dot
+float3 glow_to_hdr(float3 em, float exposure)
+{
+	const float knee = 1.5, h = 0.05;
+	float3 e = min(em, knee);
+	float3 base = to_hdr(1.0 - exp(-e), exposure);
+	float slope = (to_hdr(1.0 - exp(-knee), exposure).x - to_hdr(1.0 - exp(-(knee - h)), exposure).x) / h;
+	return base + max(em - knee, 0.0) * slope;
+}
+
+struct Tube { float3 a; float s; float3 b; float rho; float3 col; float pad0; float3 em; float pad1; };
+struct Blob { float3 c; float rho; float4 m0; float4 m1; float3 col; float seed; float3 em; float churn; };  // M: m0 = (xx, xy, xz, yy), m1 = (yz, zz, -, -); seed < 0 = smooth
+
+StructuredBuffer<Tube>  Tubes     : register(t0);
+StructuredBuffer<Blob>  Blobs     : register(t1);
+StructuredBuffer<uint2> TileRange : register(t2);  // (first, count) into TileList
+StructuredBuffer<uint>  TileList  : register(t3);  // primitive index; bit 31 set = blob
+#ifdef DEPTH_MS
+Texture2DMS<float> Depth : register(t4);
+#define LOAD_DEPTH(p) Depth.Load(p, 0)
+#else
+Texture2D<float> Depth : register(t4);
+#define LOAD_DEPTH(p) Depth.Load(int3(p, 0))
+#endif
+
+struct VSOut { float4 pos : SV_Position; float2 ndc : TEXCOORD0; };
+
+VSOut vs_main(uint id : SV_VertexID)
+{
+	VSOut o;
+	float2 uv = float2((id << 1) & 2, id & 2);
+	o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+	o.ndc = o.pos.xy;
+	return o;
+}
+
+// Abramowitz-Stegun 7.1.26 (|error| < 1.5e-7), the same as the CPU side's std::erf to well below a colour step
+float erf_as(float x)
+{
+	float s = sign(x);
+	x = abs(x);
+	float t = 1.0 / (1.0 + 0.3275911 * x);
+	float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+	return s * y;
+}
+
+// integral of exp(-r^2/s^2) along the unit ray d from the camera (origin) for a tube around a..b, cut at zmax
+float tube_integral(float3 d, float3 a, float3 b, float s, float zmax, out float t_close)
+{
+	float3 ax = b - a;
+	float L = max(length(ax), 1e-6);
+	float3 u = ax / L;
+	float3 w0 = a;                       // a - origin
+	float du = dot(d, u);
+	float sin2 = max(1.0 - du * du, 1e-6);
+	float wd = dot(w0, d), wu = dot(w0, u);
+	float t_r = (wd - du * wu) / sin2;
+	float s_l = (du * wd - wu) / sin2;
+	float D2 = max(dot(w0, w0) - wd * t_r + wu * s_l, 0.0);
+	float sn = sqrt(sin2);
+	t_close = t_r;
+	float full = 1.7724538509 * s / sn * exp(-D2 / (s * s));
+	float wa = s * max(abs(du), 1e-3) / sn + 1e-6;
+	float win = 0.5 * (erf_as((L - s_l) / wa) - erf_as(-s_l / wa));
+	full = min(full * saturate(win), L + 2.0 * s);
+	float wz = s / sn + 1e-6;
+	return full * 0.5 * (1.0 + erf_as((zmax - t_r) / wz)) * 0.5 * (1.0 + erf_as(t_r / wz));
+}
+
+// integral of exp(-(x-c)'M(x-c)) along the unit ray d from the camera, t in (0, zmax)
+float blob_integral(float3 d, float3 c, float4 m0, float4 m1, float zmax, out float t_peak, out float q_min, out float a_out)
+{
+	float3x3 M = float3x3(m0.x, m0.y, m0.z,
+	                      m0.y, m0.w, m1.x,
+	                      m0.z, m1.x, m1.y);
+	float3 w = -c;
+	float3 Md = mul(M, d);
+	float a = max(dot(Md, d), 1e-12);
+	float b = dot(Md, w);
+	float cc = dot(mul(M, w), w);
+	float t0 = -b / a;
+	float sa = sqrt(a);
+	t_peak = t0;
+	a_out = a;
+	q_min = max(cc - b * b / a, 0.0);
+	float core = sqrt(3.14159265 / a) * 0.5 * exp(-max(cc - b * b / a, 0.0));
+	return core * clamp(erf_as(sa * (zmax - t0)) - erf_as(-sa * t0), 0.0, 2.0);
+}
+
+// billow erosion: a line-for-line copy of impacts_sim.hpp blob_erosion - keep them identical. The noise is the CPU's
+// baked tileable texture (NoiseTex), filtered by the hardware: texel i sits at coordinate i, so sample at (x + 0.5) / N
+Texture3D<float> NoiseTex : register(t5);
+SamplerState NoiseSmp : register(s0);
+float noise_at(float3 x) { return NoiseTex.SampleLevel(NoiseSmp, (x + 0.5) / noise2.z, 0); }
+float blob_erosion(float3 rel, float q, float4 m0, float4 m1, float seed, float churn, out float relief, float t, float3 d, float a)
+{
+	relief = 1.0;
+	if (noise.w < 0.5 || seed < 0 || q > 9.0) return 1.0;
+	float s = 1.0 / sqrt(max((m0.x + m0.w + m1.y) / 3.0, 1e-12));
+	float3 rs = rel - d * (noise4.x * max(2.0 - q, 0.0) * 0.7071067811865476 / sqrt(max(a, 1e-12)));   // towards the billow's front surface
+	float3 rn = rs;
+	if (noise5.w > 0) {
+		float ka = seed * 2.399, kb = seed * 0.618;
+		float3 k = float3(sin(ka) * cos(kb), sin(kb), cos(ka) * cos(kb));
+		float th = churn * noise5.w, c = cos(th), sn = sin(th);
+		rn = rs * c + cross(k, rs) * sn + k * (dot(k, rs) * (1.0 - c));
+	}
+	float big = s / max(noise.z, 1e-6);
+	float fine = big / max(noise2.y, 1e-6);
+	if (noise3.x > 0) fine = min(fine, noise3.x);
+	float3 off = float3(seed * 1.713, seed * 3.171, seed * 0.931) + float3(7.0, -4.0, 11.0) * (noise5.w > 0 ? 0.0 : churn);
+	float3 x = rn * (16.0 / big) + off, xf = rn * (16.0 / fine) + off * 1.7 + float3(17.3, 5.1, 29.7);
+	float pix = noise3.y * max(t, 0.0);
+	float wd = pix > 0 ? saturate(fine / pix / 1.5 - 0.5) : 1.0;
+	float wr = pix > 0 ? saturate(big / 4.0 / pix / 1.5 - 0.5) : 1.0;
+	float n = noise_at(x);
+	float nd = noise_at(xf);
+	float e = saturate(q / 3.0);
+	float nw = 1.0, ww = 0.0;
+	if (noise5.y > 0) {
+		float fw = fine / max(noise5.z, 1e-6);
+		ww = pix > 0 ? saturate(fw / pix / 1.5 - 0.5) : 1.0;
+		nw = noise_at(rn * (16.0 / fw) + off * 2.3 + float3(3.7, 23.1, 11.9));
+	}
+	if (noise2.w > 0 || noise4.y > 0 || noise4.z > 0 || noise4.w > 0) {
+		float rl = 1.0;
+		if (noise2.w > 0) {
+			float rb = noise_at(x + sunDir.xyz * 4.0) - n, rf = noise_at(xf + sunDir.xyz * 4.0) - nd;
+			rl = 1.0 - noise2.w * (wr * rb * 2.4 + wd * rf * 1.6);
+		}
+		if (noise4.y > 0) {
+			float3x3 M = float3x3(m0.x, m0.y, m0.z, m0.y, m0.w, m1.x, m0.z, m1.x, m1.y);
+			float3 g = mul(M, rs);
+			float gl = length(g);
+			if (gl > 1e-12) rl += noise4.y * dot(g, sunDir.xyz) / gl;
+		}
+		if (noise4.z > 0) rl *= 1.0 + noise4.z * (min(1.0, (0.65 * n + 0.35 * nd) * 1.6) - 0.75) * 1.33;
+		if (noise4.w > 0) { float b = max(0.0, dot(d, sunDir.xyz)); rl += noise4.w * e * b * b * b * b; }
+		bool old = noise4.y <= 0 && noise4.z <= 0 && noise4.w <= 0;
+		relief = clamp(rl, old ? 0.45 : 0.3, old ? 1.35 : 1.5);
+	}
+	float v = 1.0 + noise.x * (2.0 * n - 1.0) - noise.y * e * (1.0 - n) * 2.0 - noise2.x * wd * (1.0 - nd) * (0.25 + e) - noise5.y * ww * (1.0 - nw) * e * 1.5;
+	if (noise5.x > 0) v = 0.5 + (v - 0.5) * (1.0 + 4.0 * noise5.x * e);
+	return saturate(v);
+}
+
+// smoke layering: impacts_sim.hpp KBuf, line for line (the nearest K contributions composited front to back with a
+// soft order, the rest lumped behind them; K = 0: the plain average). Fixed-size arrays, every index a constant
+// (unrolled loops), so they stay in registers
+#define KB_MAX 8
+void kb_add(inout float kt[KB_MAX], inout float ktau[KB_MAX], inout float kw[KB_MAX], inout float3 kc[KB_MAX], inout int kn,
+            inout float ftau, inout float3 fc, int K, float tau_i, float t_i, float w_i, float3 c_i)
+{
+	if (K <= 0 || tau_i < 1e-4) { ftau += tau_i; fc += c_i * tau_i; return; }
+	if (kn < K) {
+		[unroll] for (int j = 0; j < KB_MAX; j++) if (j == kn) { kt[j] = t_i; ktau[j] = tau_i; kw[j] = w_i; kc[j] = c_i; }
+		kn++;
+		return;
+	}
+	int jm = 0;
+	float tm = kt[0];
+	[unroll] for (int j = 1; j < KB_MAX; j++) if (j < kn && kt[j] > tm) { tm = kt[j]; jm = j; }
+	if (t_i < tm) {
+		[unroll] for (int j = 0; j < KB_MAX; j++)
+			if (j == jm) { ftau += ktau[j]; fc += kc[j] * ktau[j]; kt[j] = t_i; ktau[j] = tau_i; kw[j] = w_i; kc[j] = c_i; }
+	} else { ftau += tau_i; fc += c_i * tau_i; }
+}
+float3 kb_colour(float kt[KB_MAX], float ktau[KB_MAX], float kw[KB_MAX], float3 kc[KB_MAX], int kn, float ftau, float3 fc)
+{
+	float front[KB_MAX];
+	float kept = 0;
+	[unroll] for (int i = 0; i < KB_MAX; i++) { front[i] = 0; if (i < kn) kept += ktau[i]; }
+	[unroll] for (int i = 0; i < KB_MAX; i++)
+		[unroll] for (int j = i + 1; j < KB_MAX; j++)
+			if (j < kn) {
+				float f = 0.5 * (1.0 + erf_as((kt[j] - kt[i]) / (sqrt(kw[i] * kw[i] + kw[j] * kw[j]) * 1.4142135623730951 + 1e-6)));
+				front[j] += ktau[i] * f;
+				front[i] += ktau[j] * (1.0 - f);
+			}
+	float us = 0;
+	float3 cs = 0;
+	[unroll] for (int i = 0; i < KB_MAX; i++) if (i < kn) { float u = (1.0 - exp(-ktau[i])) * exp(-front[i]); us += u; cs += kc[i] * u; }
+	if (ftau > 1e-12) { float u = (1.0 - exp(-ftau)) * exp(-kept); us += u; cs += fc * (u / ftau); }
+	return us > 1e-12 ? cs / us : 0;
+}
+
+// SV_Target1 (the depth pass's input, bound only when writing depth): x = DCS-style reversed depth of where our smoke
+// sits (its contributions' distance, weighted by their smoke), y = our smoke's opacity
+struct PSOut { float4 c : SV_Target0; float2 d : SV_Target1; };
+
+PSOut ps_main(VSOut i)
+{
+	uint2 pix = uint2(i.pos.xy);
+	uint2 tile = pix / tiles.z;
+	if (tile.x >= tiles.x || tile.y >= tiles.y) discard;
+	uint2 range = TileRange[tile.y * tiles.x + tile.x];
+	if (range.y == 0) discard;
+
+	float3 dir = camF.xyz + i.ndc.x * camF.w * camR.xyz + i.ndc.y * camR.w * camU.xyz;  // forward component 1
+	float dl = length(dir);
+	float3 d = dir / dl;
+	float zmax = 1e7;
+	if (depthInfo.x > 0.5)
+	{
+		int2 dp = int2(i.pos.xy * screen.zw * depthInfo.zw);
+		float raw = LOAD_DEPTH(dp);
+		if (raw > 1e-7) zmax = camU.w / raw * dl;  // reversed infinite depth: view depth = near / raw; along the unit ray x dl
+	}
+
+	float tau = 0, wsum = 0, zt = 0, zw = 0;
+	float3 em = 0;
+	const int K = clamp(int(noise3.w + 0.5), 0, KB_MAX);   // as KBuf: never more layers than slots (they would be lost)
+	float kt[KB_MAX], ktau[KB_MAX], kw[KB_MAX];
+	float3 kc[KB_MAX];
+	[unroll] for (int j0 = 0; j0 < KB_MAX; j0++) { kt[j0] = 0; ktau[j0] = 0; kw[j0] = 0; kc[j0] = 0; }
+	int kn = 0;
+	float ftau = 0;
+	float3 fc = 0;
+	[loop]
+	for (uint k = 0; k < range.y; k++)
+	{
+		uint e = TileList[range.x + k];
+		float tp;
+		if (e & 0x80000000u)
+		{
+			Blob B = Blobs[e & 0x7fffffffu];
+			float q, aa;
+			float I = blob_integral(d, B.c, B.m0, B.m1, zmax, tp, q, aa);
+			float rl;
+			I *= blob_erosion(d * tp - B.c, q, B.m0, B.m1, B.seed, B.churn, rl, tp, d, aa);   // camera at the origin
+			tau += I * B.rho; kb_add(kt, ktau, kw, kc, kn, ftau, fc, K, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), B.col * rl); em += B.em * I; wsum += I;
+			zt += I * B.rho * tp; zw += I * B.rho;
+		}
+		else
+		{
+			Tube T = Tubes[e];
+			float I = tube_integral(d, T.a, T.b, T.s, zmax, tp);
+			tau += I * T.rho; kb_add(kt, ktau, kw, kc, kn, ftau, fc, K, I * T.rho, tp, T.s, T.col); em += T.em * I; wsum += I;
+			zt += I * T.rho * tp; zw += I * T.rho;
+		}
+	}
+	float a = 1.0 - exp(-tau);
+	float3 smoke = tau > 1e-9 ? kb_colour(kt, ktau, kw, kc, kn, ftau, fc) * a : 0;
+	float3 glow = 1.0 - exp(-em);
+	float gm = max(glow.r, max(glow.g, glow.b));
+	float trans = exp(-tau);
+	float3 col;
+	if (expo.z > 0.5)
+	{
+		// smoke is lit by the scene's own light: it keeps its designed look at DCS's CURRENT exposure; glows are
+		// self-lit: a fixed brightness (reference exposure), so they read brighter and bloom more when DCS exposes up
+		float3 smoke_unpremult = soft_clip(a > 1e-6 ? smoke / a : 0);   // relief can lift lit bulges past white
+		// expo.w: extra HDR gain on self-lit glows, so flashes and fire reach DCS's own bloom
+		col = to_hdr(smoke_unpremult, expo.x) * a * (1.0 - gm) + glow_to_hdr(em, expo.y) * max(expo.w, 1e-3);
+	}
+	else
+	{
+		col = (smoke * (1.0 - gm) + glow) * depthInfo.y;
+	}
+	// last line of defence: a non-finite value in DCS's HDR scene spreads through its bloom / exposure to a black screen
+	if (any(!isfinite(col)) || !isfinite(trans)) discard;
+	col = min(col, 1000.0);                                       // and nothing near half-float overflow (65504)
+	if ((tiles.w & 1u) != 0) { col += float3(0.15, 0, 0); }        // debug: tint every tile with work
+	else if (trans > 0.999 && gm < 1e-3) discard;
+	PSOut o;
+	o.c = float4(col, trans);   // blend: destination = source + destination * alpha (premultiplied, alpha = transmittance)
+	float tz = zw > 1e-9 ? zt / zw : 0;   // along the unit ray
+	o.d = float2(tz > 1e-3 ? camU.w * dl / tz : 0, 1.0 - trans);   // reversed infinite: raw = near / view depth
+	return o;
+}
+
+// depth pass (lead 2026-11-27: our explosions drew over damaged aircraft's smoke and fire): where our smoke is at least
+// noise3.z opaque, write its depth into DCS's scene depth (depth test: only where we are nearer). Everything DCS draws
+// afterwards - smoke, fire, contrails - is then hidden behind our cloud or drawn over it by its own depth, whatever
+// order DCS draws in.
+#ifdef DEPTH_MS
+Texture2DMS<float2> Aux : register(t6);
+#define LOAD_AUX(p) Aux.Load(p, 0)
+#else
+Texture2D<float2> Aux : register(t6);
+#define LOAD_AUX(p) Aux.Load(int3(p, 0))
+#endif
+float ps_depth(VSOut i) : SV_Depth
+{
+	float2 v = LOAD_AUX(int2(i.pos.xy));
+	if (v.y < noise3.z || v.x <= 0) discard;
+	return v.x;
+}
+
+// cloud occlusion probe (lead 2026-11-28): one small patch of our burst's depth in DCS's scene depth, so DCS's clouds
+// can tell how much cloud is in front of the burst.
+cbuffer Probe : register(b1) { float4 probe; };   // x: raw depth (reversed infinite: near / view depth)
+float ps_probe(VSOut i) : SV_Depth { return probe.x; }
+
+// probe heal (lead 2026-11-28: "a grey square in the middle of every cloud left over after an explosion"): the probe
+// patch is left without the cloud behind it. Refill it from the pixels around it: pass 1 (ps_heal_gather) works out
+// the fill into a small target, pass 2 (ps_heal_put) writes it back.
+cbuffer Heal : register(b2) { float4 heal; };   // x, y: the window's top-left (screen px), z: its column in the small target, w: window size S
+#ifdef DEPTH_MS
+Texture2DMS<float4> HealScene : register(t10);
+float3 scene_px(int2 p) { return (HealScene.Load(p, 0).rgb + HealScene.Load(p, 1).rgb + HealScene.Load(p, 2).rgb + HealScene.Load(p, 3).rgb) * 0.25; }
+#else
+Texture2D<float4> HealScene : register(t10);
+float3 scene_px(int2 p) { return HealScene.Load(int3(p, 0)).rgb; }
+#endif
+float4 ps_heal_gather(VSOut i) : SV_Target0
+{
+	int S = int(heal.w);
+	int2 l = int2(i.pos.xy) - int2(int(heal.z), 0);      // position in the window
+	int2 o = int2(heal.xy);
+	float u = l.x / float(S - 1), v = l.y / float(S - 1);
+	float3 L = scene_px(o + int2(0, l.y)), R = scene_px(o + int2(S - 1, l.y));
+	float3 T = scene_px(o + int2(l.x, 0)), B = scene_px(o + int2(l.x, S - 1));
+	float3 c = 0.5 * (lerp(L, R, u) + lerp(T, B, v));
+	if (any(!isfinite(c))) c = 0;
+	return float4(c, 1);
+}
+Texture2D<float4> HealFill : register(t11);
+float4 ps_heal_put(VSOut i) : SV_Target0
+{
+	int2 l = int2(i.pos.xy) - int2(heal.xy);
+	return HealFill.Load(int3(int(heal.z) + l.x, l.y, 0));
+}

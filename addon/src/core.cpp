@@ -1,0 +1,2708 @@
+// missile_fx core (mfx_core.dll): our own missile-impact renderer, hot-loaded by mfx_loader.addon64 (ReShade).
+// The camera and model time come from our hook over UDP, real detonations through mfx_events.txt. What it does
+// every frame:
+//   1. Learn DCS's camera constant buffer(s): view rotation + reversed-infinite projection (docs/CAMERA.md),
+//      matched against the hook's camera.
+//   2. Answer the two open questions: does the projection carry TAA/DLSS jitter (m8/m9 varying frame to frame)?
+//      where (if anywhere) does DCS keep the camera world position in that buffer?
+//   3. Choose the scene depth buffer by draw count.
+//   4. Capture frames for the offline test bench: back buffer, scene depth (sample 0, copied at Present AND at
+//      DCS's next clear, to learn which is right), the camera buffer snapshots of that frame, the Lua camera.
+//      Triggers: file bin\missile_fx\capture_now (content = number of consecutive frames, default 2),
+//      Ctrl+Alt+Shift+F12, and one automatic capture once in flight.
+// Outputs in bin\missile_fx\: mfx.log, status.txt (rewritten every ~2 s), captures\<stamp>\.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "core_api.hpp"
+#include <future>
+#include <condition_variable>
+#include <thread>
+#include <chrono>
+#include "mfx_math.hpp"
+#include "impacts_render.hpp"
+
+#include <windows.h>
+#include <psapi.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+using namespace reshade::api;
+
+namespace {
+
+const char* const BUILD = "mfx_core impacts 73 (" __DATE__ " " __TIME__ ")";
+
+constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
+constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
+constexpr int STATS_FRAMES = 240;
+constexpr size_t MAX_CB = 4096;
+constexpr int MAX_CAPTURES = 60;
+constexpr int AUTO_AFTER_FRAMES = 600;     // in-flight frames before the one automatic capture
+
+mfx::Host g_host{};
+std::wstring g_base;
+FILE* g_log = nullptr;
+std::mutex g_mx;
+
+void logf(const char* fmt, ...)
+{
+	if (!g_log) return;
+	SYSTEMTIME st;
+	GetLocalTime(&st);
+	std::fprintf(g_log, "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+	va_list ap;
+	va_start(ap, fmt);
+	std::vfprintf(g_log, fmt, ap);
+	va_end(ap);
+	std::fputc('\n', g_log);
+	std::fflush(g_log);
+}
+
+// ---------------------------------------------------------------- Lua camera over UDP
+// mfx_logic.lua sends one "MFXC1 ..." packet per simulation frame to 127.0.0.1:CAM_PORT (LuaSocket ships with DCS).
+// Drained without blocking; the newest packet wins. The only camera source.
+SOCKET g_udp = INVALID_SOCKET;
+bool g_wsa = false;
+mfx::Cam g_udp_cam{};
+uint32_t g_udp_updates = 0;
+unsigned long long g_udp_seq = 0;
+uint64_t g_udp_last_frame = 0, g_udp_retry_frame = 0;
+bool g_udp_bind_logged = false;
+uint64_t g_frame_for_udp();
+// the mission's sun, from the hook's MFXG1 packets (place, date, time of day)
+struct LiveSun { bool ok = false; double el = 0, az = 0; mfx::Geo g; uint64_t tick = 0; } g_sun;
+// DCS's own sky brightness and colour (median HDR value of the exposure grid's points above the horizon): the smoke's
+// sky light follows DCS's atmosphere at dusk and dawn (lead 2026-11-28: "twilight values ... look overly black now as we
+// don't model the atmosphere the same as DCS does")
+struct LiveSky { bool ok = false; double r = 0, g = 0, b = 0; int n = 0; uint64_t tick = 0; } g_sky;
+void udp_drain()
+{
+	const uint64_t f = g_frame_for_udp();
+	if (g_udp == INVALID_SOCKET && f >= g_udp_retry_frame) {
+		g_udp_retry_frame = f + 120;   // a reloading core may still hold the port for a moment: retry every ~1 s
+		WSADATA w;
+		if (!g_wsa && WSAStartup(MAKEWORD(2, 2), &w) == 0) g_wsa = true;
+		if (g_wsa) {
+			SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			sockaddr_in a{};
+			a.sin_family = AF_INET; a.sin_port = htons(uint16_t(mfx::CAM_PORT)); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			if (s != INVALID_SOCKET && bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0) {
+				u_long nb = 1;
+				ioctlsocket(s, FIONBIO, &nb);
+				g_udp = s;
+				logf("camera: listening for the hook on 127.0.0.1:%d (UDP)", mfx::CAM_PORT);
+			} else {
+				if (s != INVALID_SOCKET) closesocket(s);
+				if (!g_udp_bind_logged) { g_udp_bind_logged = true; logf("camera: cannot bind 127.0.0.1:%d yet (error %d) - retrying", mfx::CAM_PORT, WSAGetLastError()); }
+			}
+		}
+	}
+	if (g_udp == INVALID_SOCKET) return;
+	char buf[512];
+	for (int i = 0; i < 512; i++) {
+		int n = recvfrom(g_udp, buf, int(sizeof buf) - 1, 0, nullptr, nullptr);
+		if (n <= 0) break;
+		buf[n] = 0;
+		if (std::strncmp(buf, "MFXG1 ", 6) == 0) {
+			mfx::Geo g;
+			if (mfx::parse_geo_packet(buf, g)) {
+				const bool first = !g_sun.ok;
+				g_sun.g = g;
+				mfx::sun_position(g, g_sun.el, g_sun.az);
+				g_sun.ok = true;
+				static uint64_t logged = 0;
+				if (first || GetTickCount64() - logged > 60000) {
+					logged = GetTickCount64();
+					logf("sun: elevation %.1f, azimuth %.1f (%.3f, %.3f on %04d-%02d-%02d at %02d:%02d mission time, UTC%+.1f)", g_sun.el, g_sun.az, g.lat, g.lon,
+					     g.year, g.month, g.day, int(std::fmod(g.secs, 86400.0) / 3600), int(std::fmod(g.secs, 3600.0) / 60), g.utc);
+				}
+			}
+			g_sun.tick = GetTickCount64();
+			continue;
+		}
+		mfx::Cam c{};
+		unsigned long long seq = 0;
+		if (!mfx::parse_cam_packet(buf, c, seq)) continue;
+		// newest wins; an older or repeated packet is ignored - unless the sequence restarted (a reloaded hook)
+		if (g_udp_updates && seq <= g_udp_seq && g_udp_seq - seq < 1000) continue;
+		g_udp_seq = seq;
+		c.updates = ++g_udp_updates; g_udp_cam = c; g_udp_last_frame = f;
+	}
+}
+void udp_close()
+{
+	if (g_udp != INVALID_SOCKET) { closesocket(g_udp); g_udp = INVALID_SOCKET; }
+	if (g_wsa) { WSACleanup(); g_wsa = false; }
+}
+const char* g_cam_source = "none";
+
+bool read_cam(mfx::Cam& c)
+{
+	udp_drain();
+	// the last camera stays valid while the hook is quiet (pause, menus): explosions already in the sky keep being drawn,
+	// Callers that need a LIVE hook use g_cam_ok (stale after 30 frames without news)
+	if (g_udp_updates) { c = g_udp_cam; g_cam_source = g_frame_for_udp() - g_udp_last_frame < 60 ? "hook UDP" : "hook UDP (quiet: last camera kept)"; return true; }
+	g_cam_source = g_udp == INVALID_SOCKET ? "none (not listening)" : "none (no packets from the hook yet)";
+	return false;
+}
+
+// ---------------------------------------------------------------- frame state
+mfx::Cam g_cam{};
+bool g_cam_ok = false;
+uint32_t g_cam_last_updates = 0;
+int g_cam_stale = 0;
+uint64_t g_frame = 0;
+uint64_t g_frame_for_udp() { return g_frame; }
+LARGE_INTEGER g_qpf{}, g_qpc_last{};
+float g_aspect = 16.0f / 9.0f;
+uint32_t g_bb_w = 0, g_bb_h = 0;
+
+// learning
+struct CandKey { uint64_t res; uint32_t off; int kind; bool operator<(const CandKey& o) const { return std::tie(res, off, kind) < std::tie(o.res, o.off, o.kind); } };
+struct Cand { uint32_t hits = 0; int lay = -1; int perm = -1; float vfov = 0, near_m = 0; uint64_t size = 0; };
+std::map<CandKey, Cand> g_cands;
+int g_learn_left = LEARN_FRAMES;
+int g_learn_round = 0;
+
+// Watched matrix locations. DCS keeps the main projection and the main view rotation in DIFFERENT buffers, and the
+// projection's buffer is rewritten many times per frame by cockpit-display / mirror passes (seen live 2026-11-24).
+struct CamBuf { uint64_t res; uint32_t off; int kind; int lay, perm; uint32_t hits; uint64_t last_frame; uint32_t writes; };  // kind 0 proj, 1 view
+std::vector<CamBuf> g_cambufs;
+struct MainSnap { bool ok = false; uint64_t res = 0; uint32_t off = 0; std::vector<unsigned char> bytes; };
+MainSnap g_main_proj, g_main_view;   // first main-view projection / Lua-matching view written this frame
+MainSnap g_prev_main_proj, g_prev_main_view;
+uint64_t g_rejected_proj = 0;  // 16:9 projections whose rotation is not the world camera's (mirrors, wide passes)  // the frame just presented (what a capture in reshade_present belongs to)
+
+struct Mapped { unsigned char* p; uint64_t off, size; };
+std::unordered_map<uint64_t, Mapped> g_mapped;
+
+struct Snap { uint64_t res; uint32_t order; std::vector<unsigned char> bytes; };
+std::vector<Snap> g_snaps, g_prev_snaps;   // camera-buffer writes this frame / last frame
+uint32_t g_snap_order = 0;
+
+// statistics over STATS_FRAMES
+struct Stats {
+	int frames = 0, main_found = 0;
+	float off_min[4] = {1e9f, 1e9f, 1e9f, 1e9f}, off_max[4] = {-1e9f, -1e9f, -1e9f, -1e9f};
+	int off_changes[4] = {0, 0, 0, 0};
+	float off_last[4] = {0, 0, 0, 0};
+	bool have_last = false;
+	float vfov = 0, near_m = 0, aspect = 0;
+	struct Pos { uint64_t res = 0; std::vector<uint32_t> f3, d3; std::vector<double> f3e, d3e; } pos[2];  // in proj / view buffer
+	int lua_matches_view = 0, view_found = 0;
+} g_st;
+std::string g_stats_line = "(no stats yet)";
+
+// depth choice
+struct TexInfo { uint32_t w, h, fmt, samples; };  // fmt = DXGI_FORMAT
+bool native_tex2d(uint64_t res, TexInfo& out)
+{
+	auto* r = reinterpret_cast<ID3D11Resource*>(res);
+	if (!r) return false;
+	D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+	r->GetType(&dim);
+	if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return false;
+	D3D11_TEXTURE2D_DESC d{};
+	static_cast<ID3D11Texture2D*>(r)->GetDesc(&d);
+	out = {d.Width, d.Height, uint32_t(d.Format), d.SampleDesc.Count};
+	return true;
+}
+std::unordered_map<uint64_t, uint64_t> g_cmd_ds;            // command list -> bound depth RESOURCE (resolved at bind time)
+std::unordered_map<uint64_t, TexInfo> g_tex_info;           // depth resource -> description (read while it was alive)
+std::unordered_map<uint64_t, uint32_t> g_draws, g_draws_prev;  // depth resource -> draws this / last frame
+// depth resource -> draws into DCS's HDR scene (16-bit float, multisampled target) this / last frame. The scene depth is
+// the busiest of these (lead 2026-11-27: in some views - towards the sun, mostly sky - another depth buffer had the
+// most draws over the whole frame, so the HDR scene's draws were not recognised and the impacts fell back to drawing
+// over everything at Present: flat, hard-edged, ignoring depth)
+std::unordered_map<uint64_t, uint32_t> g_hdr_draws, g_hdr_draws_prev;
+uint64_t g_depth_res = 0;
+std::vector<std::pair<uint64_t, uint32_t>> g_depth_top;    // up to 3 screen-sized depth resources by draws (last frame)
+uint32_t g_depth_draws = 0, g_depth_w = 0, g_depth_h = 0, g_depth_fmt = 0, g_depth_samples = 0;
+int g_inflight_frames = 0;
+
+// ---------------------------------------------------------------- native D3D11 access
+// ReShade is built with MSVC, this DLL with GCC (MinGW), and the two return a struct from a C++ method differently
+// (MSVC: hidden result pointer in RDX; GCC: in RAX). Calling ANY ReShade API method that RETURNS a struct
+// (resource, resource_desc, resource_view, ...) passes garbage: sc->get_current_back_buffer() made ReShade write to
+// address 0 and crashed DCS on 2026-11-24. Only call methods returning scalars or pointers (get_native, get_api,
+// get_device, get_hwnd, get_immediate_command_list) and do everything else on the native D3D11 objects: in D3D11,
+// ReShade's resource/view handles ARE the native ID3D11* pointers. build.sh refuses the forbidden calls.
+
+// Back buffer 0 of the presenting swap chain (D3D11: always the current one). AddRef'd: caller releases.
+ID3D11Texture2D* native_back_buffer(swapchain* sc)
+{
+	auto* s = reinterpret_cast<IDXGISwapChain*>(sc->get_native());
+	ID3D11Texture2D* t = nullptr;
+	if (!s || FAILED(s->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t)))) return nullptr;
+	return t;
+}
+
+// Resource behind a depth-stencil view (no reference kept: used as an identity and only while DCS holds it).
+uint64_t native_dsv_resource(uint64_t dsv)
+{
+	if (!dsv) return 0;
+	ID3D11Resource* r = nullptr;
+	reinterpret_cast<ID3D11DepthStencilView*>(dsv)->GetResource(&r);
+	if (r) r->Release();
+	return reinterpret_cast<uint64_t>(r);
+}
+
+bool native_cbuffer(uint64_t res, uint64_t* size)
+{
+	auto* r = reinterpret_cast<ID3D11Resource*>(res);
+	if (!r) return false;
+	D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+	r->GetType(&dim);
+	if (dim != D3D11_RESOURCE_DIMENSION_BUFFER) return false;
+	D3D11_BUFFER_DESC d{};
+	static_cast<ID3D11Buffer*>(r)->GetDesc(&d);
+	*size = d.ByteWidth;
+	return (d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) != 0;
+}
+
+// ---------------------------------------------------------------- D3D11 capture machinery
+ID3D11Device* g_dev = nullptr;
+ID3D11ComputeShader* g_cs_ms = nullptr;   // Texture2DMS<float> sample 0 -> RWTexture2D<float>
+ID3D11ComputeShader* g_cs4_ms = nullptr;  // float4 variants (HDR colour readback for exposure calibration)
+ID3D11ComputeShader* g_cs4_ss = nullptr;
+ID3D11ComputeShader* g_cs_ss = nullptr;   // Texture2D<float> -> RWTexture2D<float>
+bool g_cs_tried = false;
+
+const char* const CS_SRC = R"(
+#ifndef T
+#define T float
+#endif
+#ifdef MS
+Texture2DMS<T> src : register(t0);
+#else
+Texture2D<T> src : register(t0);
+#endif
+RWTexture2D<T> dst : register(u0);
+cbuffer C : register(b0) { uint2 size; uint2 pad; };
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	if (any(id.xy >= size)) return;
+#ifdef MS
+	dst[id.xy] = src.Load(int2(id.xy), 0);
+#else
+	dst[id.xy] = src.Load(int3(id.xy, 0));
+#endif
+}
+)";
+
+template <class T> void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+bool build_shaders()
+{
+	if (g_cs_tried) return g_cs_ms && g_cs_ss;
+	g_cs_tried = true;
+	if (!g_dev) return false;
+	HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+	auto compile = dc ? reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(dc, "D3DCompile"))) : nullptr;
+	if (!compile) { logf("capture: d3dcompiler_47.dll / D3DCompile not available"); return false; }
+	for (int v = 0; v < 4; v++) {
+		const bool ms = v & 1, f4 = v >= 2;
+		const D3D_SHADER_MACRO defs[4][3] = {{{nullptr, nullptr}}, {{"MS", "1"}, {nullptr, nullptr}},
+		                                      {{"T", "float4"}, {nullptr, nullptr}}, {{"MS", "1"}, {"T", "float4"}, {nullptr, nullptr}}};
+		ID3DBlob *code = nullptr, *err = nullptr;
+		HRESULT hr = compile(CS_SRC, std::strlen(CS_SRC), "mfx_readback_cs", defs[v], nullptr, "main", "cs_5_0", 0, 0, &code, &err);
+		if (FAILED(hr)) {
+			logf("capture: depth shader compile failed: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
+			rel(err); rel(code);
+			return false;
+		}
+		ID3D11ComputeShader** slot = f4 ? (ms ? &g_cs4_ms : &g_cs4_ss) : (ms ? &g_cs_ms : &g_cs_ss);
+		g_dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, slot);
+		rel(code); rel(err);
+	}
+	return g_cs_ms && g_cs_ss && g_cs4_ms && g_cs4_ss;
+}
+
+// Read a colour texture (sample 0 when multisampled) as float4 rows. Saves and restores CS slot 0 state.
+bool read_color4(ID3D11DeviceContext* ctx, ID3D11Texture2D* src, std::vector<float>& out, uint32_t& w, uint32_t& h, DXGI_FORMAT& fmt)
+{
+	if (!src || !build_shaders()) return false;
+	D3D11_TEXTURE2D_DESC sd0;
+	src->GetDesc(&sd0);
+	w = sd0.Width; h = sd0.Height; fmt = sd0.Format;
+	const bool ms = sd0.SampleDesc.Count > 1;
+	ID3D11ShaderResourceView* srv = nullptr;
+	ID3D11Texture2D *outt = nullptr, *stage = nullptr;
+	ID3D11UnorderedAccessView* uav = nullptr;
+	ID3D11Buffer* cb = nullptr;
+	bool ok = false;
+	do {
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+		sd.Format = sd0.Format;
+		if (sd0.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS) sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		sd.ViewDimension = ms ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+		if (!ms) sd.Texture2D.MipLevels = 1;
+		ID3D11Texture2D* readable = nullptr;
+		if (FAILED(g_dev->CreateShaderResourceView(src, &sd, &srv))) {
+			// not shader-readable (swap chain buffers often are not): copy into a texture that is
+			if (ms) break;
+			D3D11_TEXTURE2D_DESC cd = sd0;
+			cd.BindFlags = D3D11_BIND_SHADER_RESOURCE; cd.Usage = D3D11_USAGE_DEFAULT; cd.CPUAccessFlags = 0; cd.MiscFlags = 0; cd.MipLevels = 1; cd.ArraySize = 1;
+			if (FAILED(g_dev->CreateTexture2D(&cd, nullptr, &readable))) break;
+			ctx->CopySubresourceRegion(readable, 0, 0, 0, 0, src, 0, nullptr);
+			HRESULT hr2 = g_dev->CreateShaderResourceView(readable, &sd, &srv);
+			readable->Release();
+			if (FAILED(hr2)) break;
+		}
+		D3D11_TEXTURE2D_DESC td{};
+		td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+		if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &outt))) break;
+		td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &stage))) break;
+		if (FAILED(g_dev->CreateUnorderedAccessView(outt, nullptr, &uav))) break;
+		const uint32_t cbd[4] = {w, h, 0, 0};
+		D3D11_BUFFER_DESC bd{16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+		D3D11_SUBRESOURCE_DATA init{cbd, 0, 0};
+		if (FAILED(g_dev->CreateBuffer(&bd, &init, &cb))) break;
+		ID3D11ComputeShader* old_cs = nullptr;
+		ID3D11ClassInstance* old_ci[256];
+		UINT old_nci = 256;
+		ID3D11ShaderResourceView* old_srv = nullptr;
+		ID3D11UnorderedAccessView* old_uav = nullptr;
+		ID3D11Buffer* old_cb = nullptr;
+		ctx->CSGetShader(&old_cs, old_ci, &old_nci);
+		ctx->CSGetShaderResources(0, 1, &old_srv);
+		ctx->CSGetUnorderedAccessViews(0, 1, &old_uav);
+		ctx->CSGetConstantBuffers(0, 1, &old_cb);
+		ctx->CSSetShader(ms ? g_cs4_ms : g_cs4_ss, nullptr, 0);
+		ctx->CSSetShaderResources(0, 1, &srv);
+		ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+		ctx->CSSetConstantBuffers(0, 1, &cb);
+		ctx->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+		ctx->CSSetShader(old_cs, old_ci, old_nci);
+		ctx->CSSetShaderResources(0, 1, &old_srv);
+		const UINT keep = UINT(-1);
+		ctx->CSSetUnorderedAccessViews(0, 1, &old_uav, &keep);
+		ctx->CSSetConstantBuffers(0, 1, &old_cb);
+		rel(old_cs); rel(old_srv); rel(old_uav); rel(old_cb);
+		for (UINT i = 0; i < old_nci && i < 256; i++) rel(old_ci[i]);
+		ctx->CopyResource(stage, outt);
+		D3D11_MAPPED_SUBRESOURCE m;
+		if (FAILED(ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m))) break;
+		out.resize(size_t(w) * h * 4);
+		for (uint32_t y = 0; y < h; y++)
+			std::memcpy(&out[size_t(y) * w * 4], static_cast<const unsigned char*>(m.pData) + size_t(y) * m.RowPitch, size_t(w) * 16);
+		ctx->Unmap(stage, 0);
+		ok = true;
+	} while (false);
+	rel(srv); rel(outt); rel(stage); rel(uav); rel(cb);
+	return ok;
+}
+
+DXGI_FORMAT depth_srv_format(DXGI_FORMAT f)
+{
+	switch (f) {
+	case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+	case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+	case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+	case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_UNORM;
+	default: return DXGI_FORMAT_UNKNOWN;
+	}
+}
+
+DXGI_FORMAT typeless_of(DXGI_FORMAT f)
+{
+	switch (f) {
+	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32G8X24_TYPELESS;
+	case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24G8_TYPELESS;
+	case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_TYPELESS;
+	case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_TYPELESS;
+	default: return f;
+	}
+}
+
+// Copy of a depth texture we can read (same size/format/samples, shader-resource bind only).
+struct DepthCopy {
+	ID3D11Texture2D* tex = nullptr;
+	D3D11_TEXTURE2D_DESC desc{};
+	bool filled = false;
+	bool ensure(ID3D11Texture2D* src)
+	{
+		D3D11_TEXTURE2D_DESC d;
+		src->GetDesc(&d);
+		d.Format = typeless_of(d.Format);
+		d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		d.Usage = D3D11_USAGE_DEFAULT;
+		d.CPUAccessFlags = 0;
+		d.MiscFlags = 0;
+		d.MipLevels = 1;
+		if (tex && std::memcmp(&d, &desc, sizeof d) == 0) return true;
+		rel(tex);
+		desc = d;
+		return SUCCEEDED(g_dev->CreateTexture2D(&desc, nullptr, &tex));
+	}
+	void release() { rel(tex); filled = false; }
+};
+DepthCopy g_depth_at_present, g_depth_at_clear;
+DepthCopy g_depth_copies[3];
+
+struct Capture {
+	std::wstring dir;
+	int frames_left = 0;
+	int seq = 0;            // frame index within this capture
+	bool want_clear_copy = false;  // copy the scene depth at DCS's next clear of it
+	int clear_for = -1;            // captured frame whose clear-time depth is pending
+	uint64_t clear_armed_frame = 0;
+	bool active = false;
+	std::string reason;
+} g_cap;
+int g_captures_done = 0;
+bool g_auto_done = false;
+bool g_hotkey_down = false;
+
+bool write_file(const std::wstring& p, const void* data, size_t n)
+{
+	FILE* f = _wfopen(p.c_str(), L"wb");
+	if (!f) return false;
+	const bool ok = std::fwrite(data, 1, n, f) == n;
+	std::fclose(f);
+	return ok;
+}
+
+// Read a depth copy (sample 0) as float32 rows via the compute shader. Saves and restores CS slot 0 state.
+bool read_depth(ID3D11DeviceContext* ctx, DepthCopy& dc, std::vector<float>& out, uint32_t& w, uint32_t& h)
+{
+	if (!dc.tex || !dc.filled || !build_shaders()) return false;
+	w = dc.desc.Width; h = dc.desc.Height;
+	const bool ms = dc.desc.SampleDesc.Count > 1;
+	const DXGI_FORMAT vf = depth_srv_format(dc.desc.Format);
+	if (vf == DXGI_FORMAT_UNKNOWN) { logf("capture: unsupported depth format %d", int(dc.desc.Format)); return false; }
+	D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+	sd.Format = vf;
+	sd.ViewDimension = ms ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+	if (!ms) sd.Texture2D.MipLevels = 1;
+	ID3D11ShaderResourceView* srv = nullptr;
+	ID3D11Texture2D *outt = nullptr, *stage = nullptr;
+	ID3D11UnorderedAccessView* uav = nullptr;
+	ID3D11Buffer* cb = nullptr;
+	bool ok = false;
+	do {
+		if (FAILED(g_dev->CreateShaderResourceView(dc.tex, &sd, &srv))) break;
+		D3D11_TEXTURE2D_DESC td{};
+		td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R32_FLOAT;
+		td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+		if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &outt))) break;
+		td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &stage))) break;
+		if (FAILED(g_dev->CreateUnorderedAccessView(outt, nullptr, &uav))) break;
+		const uint32_t cbd[4] = {w, h, 0, 0};
+		D3D11_BUFFER_DESC bd{16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+		D3D11_SUBRESOURCE_DATA init{cbd, 0, 0};
+		if (FAILED(g_dev->CreateBuffer(&bd, &init, &cb))) break;
+
+		ID3D11ComputeShader* old_cs = nullptr;
+		ID3D11ClassInstance* old_ci[256];
+		UINT old_nci = 256;
+		ID3D11ShaderResourceView* old_srv = nullptr;
+		ID3D11UnorderedAccessView* old_uav = nullptr;
+		ID3D11Buffer* old_cb = nullptr;
+		ctx->CSGetShader(&old_cs, old_ci, &old_nci);
+		ctx->CSGetShaderResources(0, 1, &old_srv);
+		ctx->CSGetUnorderedAccessViews(0, 1, &old_uav);
+		ctx->CSGetConstantBuffers(0, 1, &old_cb);
+
+		ctx->CSSetShader(ms ? g_cs_ms : g_cs_ss, nullptr, 0);
+		ctx->CSSetShaderResources(0, 1, &srv);
+		ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+		ctx->CSSetConstantBuffers(0, 1, &cb);
+		ctx->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+
+		ctx->CSSetShader(old_cs, old_ci, old_nci);
+		ctx->CSSetShaderResources(0, 1, &old_srv);
+		const UINT keep = UINT(-1);
+		ctx->CSSetUnorderedAccessViews(0, 1, &old_uav, &keep);
+		ctx->CSSetConstantBuffers(0, 1, &old_cb);
+		rel(old_cs); rel(old_srv); rel(old_uav); rel(old_cb);
+		for (UINT i = 0; i < old_nci && i < 256; i++) rel(old_ci[i]);
+
+		ctx->CopyResource(stage, outt);
+		D3D11_MAPPED_SUBRESOURCE m;
+		if (FAILED(ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m))) break;
+		out.resize(size_t(w) * h);
+		for (uint32_t y = 0; y < h; y++)
+			std::memcpy(&out[size_t(y) * w], static_cast<const unsigned char*>(m.pData) + size_t(y) * m.RowPitch, size_t(w) * 4);
+		ctx->Unmap(stage, 0);
+		ok = true;
+	} while (false);
+	rel(srv); rel(outt); rel(stage); rel(uav); rel(cb);
+	return ok;
+}
+
+bool read_color(ID3D11DeviceContext* ctx, ID3D11Texture2D* bb, std::vector<unsigned char>& out, D3D11_TEXTURE2D_DESC& d)
+{
+	bb->GetDesc(&d);
+	ID3D11Texture2D *resolved = nullptr, *stage = nullptr;
+	ID3D11Texture2D* src = bb;
+	bool ok = false;
+	do {
+		D3D11_TEXTURE2D_DESC t = d;
+		t.MipLevels = 1; t.ArraySize = 1; t.MiscFlags = 0;
+		if (d.SampleDesc.Count > 1) {
+			t.SampleDesc.Count = 1; t.SampleDesc.Quality = 0; t.Usage = D3D11_USAGE_DEFAULT; t.BindFlags = 0; t.CPUAccessFlags = 0;
+			if (FAILED(g_dev->CreateTexture2D(&t, nullptr, &resolved))) break;
+			ctx->ResolveSubresource(resolved, 0, bb, 0, d.Format);
+			src = resolved;
+		}
+		t.SampleDesc.Count = 1; t.SampleDesc.Quality = 0;
+		t.Usage = D3D11_USAGE_STAGING; t.BindFlags = 0; t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		if (FAILED(g_dev->CreateTexture2D(&t, nullptr, &stage))) break;
+		ctx->CopySubresourceRegion(stage, 0, 0, 0, 0, src, 0, nullptr);
+		D3D11_MAPPED_SUBRESOURCE m;
+		if (FAILED(ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m))) break;
+		const size_t row = size_t(d.Width) * 4;  // all expected back buffer formats are 32-bit
+		out.resize(row * d.Height);
+		for (uint32_t y = 0; y < d.Height; y++)
+			std::memcpy(&out[y * row], static_cast<const unsigned char*>(m.pData) + size_t(y) * m.RowPitch, row);
+		ctx->Unmap(stage, 0);
+		ok = true;
+	} while (false);
+	rel(resolved); rel(stage);
+	return ok;
+}
+
+std::string json_cam(const mfx::Cam& c)
+{
+	char b[512];
+	std::snprintf(b, sizeof b,
+	              "{\"pos\": [%.4f, %.4f, %.4f], \"fwd\": [%.7f, %.7f, %.7f], \"up\": [%.7f, %.7f, %.7f], "
+	              "\"right\": [%.7f, %.7f, %.7f], \"t\": %.5f, \"updates\": %u}",
+	              c.pos[0], c.pos[1], c.pos[2], c.fwd[0], c.fwd[1], c.fwd[2], c.up[0], c.up[1], c.up[2],
+	              c.right[0], c.right[1], c.right[2], c.t, c.updates);
+	return b;
+}
+
+void capture_depth_copy(ID3D11DeviceContext* ctx, DepthCopy& dc, uint64_t res = 0)
+{
+	dc.filled = false;
+	if (!res) res = g_depth_res;
+	if (!res) return;
+	auto* src = reinterpret_cast<ID3D11Resource*>(res);
+	ID3D11Texture2D* t = nullptr;
+	if (FAILED(src->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t)))) return;
+	if (dc.ensure(t)) { ctx->CopyResource(dc.tex, t); dc.filled = true; }
+	t->Release();
+}
+
+void write_depth(ID3D11DeviceContext* ctx, DepthCopy& dc, const wchar_t* name)
+{
+	std::vector<float> d;
+	uint32_t w = 0, h = 0;
+	if (read_depth(ctx, dc, d, w, h)) write_file(g_cap.dir + name, d.data(), d.size() * 4);
+	else logf("capture: %ls not written", name);
+}
+
+// Called at Present for each captured frame.
+void capture_frame(command_queue* queue, swapchain* sc, bool late = false)
+{
+	// in reshade_present this frame's per-frame data has already been rotated into the prev_ slots by c_present
+	const std::vector<Snap>& snapv = late ? g_prev_snaps : g_snaps;
+	const MainSnap& mproj = late ? g_prev_main_proj : g_main_proj;
+	const MainSnap& mview = late ? g_prev_main_view : g_main_view;
+	auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(queue->get_immediate_command_list()->get_native());
+	wchar_t fn[64];
+
+	const int k = g_cap.seq;
+	ID3D11Texture2D* bb = native_back_buffer(sc);
+	std::vector<unsigned char> color;
+	D3D11_TEXTURE2D_DESC cd{};
+	const bool color_ok = bb && read_color(ctx, bb, color, cd);
+	rel(bb);
+	if (color_ok) { swprintf(fn, 64, L"f%d_color.raw", k); write_file(g_cap.dir + fn, color.data(), color.size()); }
+
+	// the three most-drawn screen-sized depth buffers (cockpit and world are separate in DCS)
+	std::string depths;
+	for (size_t i = 0; i < g_depth_top.size() && i < 3; i++) {
+		capture_depth_copy(ctx, g_depth_copies[i], g_depth_top[i].first);
+		swprintf(fn, 64, L"f%d_depth%u.f32", k, unsigned(i));
+		write_depth(ctx, g_depth_copies[i], fn);
+		const auto& dd = g_depth_copies[i].desc;
+		char b[256];
+		std::snprintf(b, sizeof b, "%s{\"file\": \"f%d_depth%u.f32\", \"res\": \"%llx\", \"draws\": %u, \"width\": %u, \"height\": %u, \"dxgi_format\": %d, \"samples\": %u}",
+		              i ? ", " : "", k, unsigned(i), (unsigned long long)g_depth_top[i].first, g_depth_top[i].second, dd.Width, dd.Height, int(dd.Format), dd.SampleDesc.Count);
+		depths += b;
+	}
+	std::string mains;
+	const MainSnap* ms[2] = {&mproj, &mview};
+	for (int i = 0; i < 2; i++) {
+		if (!ms[i]->ok) continue;
+		swprintf(fn, 64, L"f%d_main_%ls.bin", k, i ? L"view" : L"proj");
+		write_file(g_cap.dir + fn, ms[i]->bytes.data(), ms[i]->bytes.size());
+		char b[200];
+		std::snprintf(b, sizeof b, "%s\"main_%s\": {\"file\": \"f%d_main_%s.bin\", \"res\": \"%llx\", \"off\": %u}",
+		              mains.empty() ? "" : ", ", i ? "view" : "proj", k, i ? "view" : "proj", (unsigned long long)ms[i]->res, ms[i]->off);
+		mains += b;
+	}
+
+	std::string snaps;
+	for (size_t i = 0; i < snapv.size(); i++) {
+		swprintf(fn, 64, L"f%d_cbuf%u.bin", k, unsigned(i));
+		write_file(g_cap.dir + fn, snapv[i].bytes.data(), snapv[i].bytes.size());
+		char b[160];
+		std::snprintf(b, sizeof b, "%s{\"file\": \"f%d_cbuf%u.bin\", \"res\": \"%llx\", \"order\": %u, \"size\": %u}",
+		              i ? ", " : "", k, unsigned(i), (unsigned long long)snapv[i].res, snapv[i].order, unsigned(snapv[i].bytes.size()));
+		snaps += b;
+	}
+	std::string cams;
+	for (size_t i = 0; i < g_cambufs.size(); i++) {
+		char b[200];
+		std::snprintf(b, sizeof b, "%s{\"res\": \"%llx\", \"off\": %u, \"kind\": \"%s\", \"lay\": %d, \"perm\": %d}",
+		              i ? ", " : "", (unsigned long long)g_cambufs[i].res, g_cambufs[i].off, g_cambufs[i].kind ? "view" : "proj",
+		              g_cambufs[i].lay, g_cambufs[i].perm);
+		cams += b;
+	}
+	char head[1024];
+	std::snprintf(head, sizeof head,
+	              "{\n \"build\": \"%s\", \"reason\": \"%s\", \"frame\": %llu, \"seq\": %d,\n"
+	              " \"color\": {\"file\": \"f%d_color.raw\", \"ok\": %s, \"width\": %u, \"height\": %u, \"dxgi_format\": %d},\n"
+	              " \"lua_cam_ok\": %s,\n",
+	              BUILD, g_cap.reason.c_str(), (unsigned long long)g_frame, k, k, color_ok ? "true" : "false", cd.Width, cd.Height,
+	              int(cd.Format), g_cam_ok ? "true" : "false");
+	const std::string meta = std::string(head) + " \"lua_cam\": " + json_cam(g_cam) + ",\n \"depths\": [" + depths + "],\n " +
+	                         (mains.empty() ? std::string() : mains + ",\n ") + "\"camera_buffers\": [" + cams +
+	                         "],\n \"cbuf_snapshots\": [" + snaps + "]\n}\n";
+	swprintf(fn, 64, L"f%d_meta.json", k);
+	write_file(g_cap.dir + fn, meta.data(), meta.size());
+	logf("capture %ls frame %d (%s): color %s, %u camera-buffer snapshots, main proj %s, main view %s", g_cap.dir.c_str(), k,
+	     late ? "after all add-ons" : "at present", color_ok ? "ok" : "FAILED", unsigned(snapv.size()), mproj.ok ? "yes" : "no", mview.ok ? "yes" : "no");
+
+	g_cap.seq++;
+	g_cap.frames_left--;
+	g_cap.clear_armed_frame = g_frame;
+}
+
+// ---------------------------------------------------------------- capture after every add-on has drawn
+// Add-ons' present callbacks run in load order, so a capture taken in c_present can miss what a later add-on draws
+// (seen 2026-11-24: 3 captures with a burst 60-140 m in view, no cloud).
+// reshade_present fires after all present callbacks. The core registers it itself (under the loader's module, so
+// no loader change) and unregisters it in shutdown, before the loader frees this DLL.
+using RegFn = void (*)(void* module, reshade::addon_event ev, void* callback);
+RegFn g_reg = nullptr, g_unreg = nullptr;
+void* g_loader_mod = nullptr;
+bool g_rp_registered = false;
+bool g_rp_seen = false;
+command_queue* g_last_queue = nullptr;
+swapchain* g_last_sc = nullptr;
+void capture_frame(command_queue* queue, swapchain* sc, bool late);
+
+// ---------------------------------------------------------------- missile impacts
+// slot_col: each puff's lit colour by its stable slot (lead 2026-11-27 "hitching": relighting whole shots every 4th
+// frame - and in full whenever an ageing cloud dropped puffs - put 15-50 ms spikes on single frames)
+struct ActiveShot { mfx::Shot sim; double t0; std::vector<mfx::V3> cols; uint64_t lit_frame = 0; bool classic = false;
+                    std::vector<mfx::V3> slot_col; std::vector<uint8_t> slot_ok; uint64_t id = 0; };
+uint64_t g_shot_ids = 0;
+// relighting runs on a worker thread (lead 2026-11-28: lighting was 3.5-4.5 ms of our ~5 ms frame with six bursts
+// live). The job owns copies of the puffs, the shadow envelopes and the light; its colours land in each shot's slot
+// cache a frame or two later (lighting changes slowly). A new burst is still lit at once on the frame thread.
+struct LightResult { uint64_t id; std::vector<std::pair<uint32_t, mfx::V3>> cols; };
+struct LightItem { uint64_t id; std::vector<mfx::Blob> blobs, occ; mfx::Light light; };
+// one long-lived worker (a thread per job stalled the frame thread: 4-18 ms, impacts 43 first try)
+struct LightWorker {
+	std::thread th;
+	std::mutex mx;
+	std::condition_variable cv;
+	std::vector<LightItem> in;            // the job waiting to run (moved in by the frame thread)
+	std::vector<LightResult> out;         // the finished job's colours
+	bool has_in = false, busy = false, has_out = false, quit = false;
+	void start()
+	{
+		if (th.joinable()) return;
+		quit = false;
+		th = std::thread([this] {
+			for (;;) {
+				std::vector<LightItem> job;
+				{
+					std::unique_lock<std::mutex> lk(mx);
+					cv.wait(lk, [this] { return has_in || quit; });
+					if (quit) return;
+					job.swap(in); has_in = false;
+				}
+				std::vector<LightResult> res;
+				res.reserve(job.size());
+				for (auto& it : job) {
+					mfx::light_blobs(it.blobs, it.light, 1, 0, &it.occ);
+					LightResult r{it.id, {}};
+					r.cols.reserve(it.blobs.size());
+					for (auto& b : it.blobs) r.cols.push_back({b.slot, b.col});
+					res.push_back(std::move(r));
+				}
+				std::lock_guard<std::mutex> lk(mx);
+				out.swap(res); has_out = true; busy = false;
+			}
+		});
+	}
+	void stop()
+	{
+		if (!th.joinable()) return;
+		{ std::lock_guard<std::mutex> lk(mx); quit = true; }
+		cv.notify_one();
+		th.join();
+		in.clear(); out.clear(); has_in = has_out = busy = false;
+	}
+	// DCS crashed on exit (2026-11-28, dcs.log-20261128-115736: abort in this DLL's static destructors): at process exit
+	// Windows kills every thread, then unloads the DLLs WITHOUT our shutdown having run, so the std::thread here was
+	// still joinable and its destructor called std::terminate. Hot reloads go through stop() and never get here; at
+	// exit the thread is already gone and joining under the loader lock could hang, so let go of it
+	~LightWorker() { if (th.joinable()) th.detach(); }
+	// frame thread: never waits for the lighting itself (the lock only guards a few swaps)
+	bool take(std::vector<LightResult>& r) { std::lock_guard<std::mutex> lk(mx); if (!has_out) return false; r.swap(out); has_out = false; return true; }
+	bool idle() { std::lock_guard<std::mutex> lk(mx); return !busy && !has_out; }
+	void submit(std::vector<LightItem>&& j) { { std::lock_guard<std::mutex> lk(mx); in = std::move(j); has_in = true; busy = true; } cv.notify_one(); }
+};
+LightWorker g_lw;
+size_t g_light_async_puffs = 0;   // puffs in the job last submitted (for the heavy-frame log)
+double g_light_take_ms = 0, g_light_submit_ms = 0;
+size_t g_light_rr = 0;   // round-robin start for the per-frame relighting budget
+mfx::ImpactsRenderer g_ir;
+mfx::Json g_icfg, g_icfg_classic;       // impacts.json (current look) and impacts_classic.json (for comparison)
+bool g_icfg_ok = false, g_icfg_classic_ok = false;
+FILETIME g_icfg_time{}, g_icfg_classic_time{};
+
+std::vector<ActiveShot> g_shots;
+// a burst's physics (every piece's whole flight, 1-6 ms) runs on a worker thread, so the frame a burst starts on does
+// not stall (lead 2026-11-27: "it lags on explosions"); it joins g_shots a frame or two later, aged from its real start
+struct PendingShot { std::future<mfx::Shot> f; double t0; bool classic; };
+std::vector<PendingShot> g_pending;
+int g_spawned_this_frame = 0;
+void spawn_shot(const mfx::ShotIn& in, const mfx::Json& cfg, double t0, bool classic)
+{
+	g_spawned_this_frame++;
+	mfx::Json c = cfg;   // the worker owns its copy: a live config reload cannot change it under it
+	g_pending.push_back({std::async(std::launch::async, [in, c]() { return mfx::simulate(in, c); }), t0, classic});
+}
+void harvest_shots()   // finished workers -> live shots (called every frame, under the lock)
+{
+	for (size_t i = 0; i < g_pending.size();) {
+		if (g_pending[i].f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+			g_shots.push_back({g_pending[i].f.get(), g_pending[i].t0, {}, 0, g_pending[i].classic});
+			g_shots.back().id = ++g_shot_ids;
+			g_pending.erase(g_pending.begin() + std::ptrdiff_t(i));
+		} else {
+			i++;
+		}
+	}
+}
+std::string shot_label(const mfx::Json& cfg, const std::string& weapon)
+{
+	std::string key;
+	const mfx::Json* m = nullptr;
+	if (!mfx::missile_entry(cfg, weapon, key, m)) return "unknown missile";
+	return key + ", " + ((*m)["type"].type == mfx::Json::Str ? (*m)["type"].str : std::string("blast_frag"));
+}
+uint64_t g_shot_seed = 0;
+bool g_imp_off = false, g_imp_debug = false;
+double g_imp_ms = 0;
+double g_win_frame_ms = 0, g_win_cpu_ms = 0;   // worst frame interval / our worst CPU time since the last perf line
+// DCS's memory (private bytes, GB): logged so a leak - ours or anyone's - shows as a climb over a session
+// (lead 2026-11-27: growing lag spikes, then DCS died)
+double process_private_gb()
+{
+	PROCESS_MEMORY_COUNTERS_EX pm{};
+	pm.cb = sizeof pm;
+	if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof pm)) return -1;
+	return double(pm.PrivateUsage) / (1024.0 * 1024.0 * 1024.0);
+}
+size_t g_imp_tubes = 0, g_imp_blobs = 0, g_imp_entries = 0, g_imp_max_tile = 0, g_imp_busy = 0, g_imp_culled = 0;
+double g_imp_vfov = 0;
+size_t g_imp_offscreen = 0;
+std::string g_imp_last = "none";
+const int IMPACT_TILE = 32;
+
+void impacts_load_one(const wchar_t* name, mfx::Json& dst, bool& ok, FILETIME& ft)
+{
+	const std::wstring p = g_base + name;
+	WIN32_FILE_ATTRIBUTE_DATA fa;
+	if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa)) return;
+	if (std::memcmp(&fa.ftLastWriteTime, &ft, sizeof ft) == 0) return;
+	ft = fa.ftLastWriteTime;
+	std::string txt;
+	if (FILE* f = _wfopen(p.c_str(), L"rb")) {
+		char buf[4096];
+		size_t n;
+		while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) txt.append(buf, n);
+		std::fclose(f);
+	}
+	mfx::Json j;
+	if (mfx::JsonParser::parse(txt, j) && j["warhead_types"].type == mfx::Json::Obj) {
+		dst = std::move(j);
+		ok = true;
+		logf("impacts: %ls loaded (%u missiles, %u warhead types)", name, unsigned(dst["missiles"].obj.size()), unsigned(dst["warhead_types"].obj.size()));
+	} else {
+		logf("impacts: %ls did not parse - keeping the previous config", name);
+	}
+}
+
+// the live sun goes into the settings every reload check (~2/s): everything that lights smoke builds its Light from
+// them (the frame thread, the lighting worker's copies, a new burst's copy). Without a live sun (no packets for 10 s, a
+// multiplayer client without the data): the configured fixed sun
+void apply_live_sun(mfx::Json& cfg)
+{
+	if (cfg.type != mfx::Json::Obj) return;
+	mfx::Json& L = cfg.obj["light"];
+	if (L.type != mfx::Json::Obj) return;
+	if (!g_sun.ok || GetTickCount64() - g_sun.tick > 10000 || (L.obj.count("use_live_sun") && !L.obj["use_live_sun"].b)) { L.obj.erase("live_sun"); return; }
+	mfx::Json ls;
+	ls.type = mfx::Json::Obj;
+	auto num = [](double x) { mfx::Json n; n.type = mfx::Json::Num; n.num = x; return n; };
+	ls.obj["elevation"] = num(g_sun.el);
+	ls.obj["azimuth"] = num(g_sun.az);
+	if (g_sky.ok && GetTickCount64() - g_sky.tick < 5000) {
+		// into our units: a white surface under our sky term gives sky x 0.9 x hdr_gain in DCS's HDR scene; make that
+		// sky_from_dcs_gain x DCS's measured sky
+		const double k = L["sky_from_dcs_gain"].d(1.0) / (0.9 * std::max(cfg["hdr_gain"].d(1.0), 1e-3));
+		mfx::Json a; a.type = mfx::Json::Arr;
+		a.arr = {num(g_sky.r * k), num(g_sky.g * k), num(g_sky.b * k)};
+		ls.obj["sky"] = a;
+	}
+	L.obj["live_sun"] = ls;
+}
+void impacts_load_config()
+{
+	impacts_load_one(L"impacts.json", g_icfg, g_icfg_ok, g_icfg_time);
+	impacts_load_one(L"impacts_classic.json", g_icfg_classic, g_icfg_classic_ok, g_icfg_classic_time);
+	apply_live_sun(g_icfg);
+	apply_live_sun(g_icfg_classic);
+}
+
+// this frame's camera: DCS's own rotation (128 bytes before the main projection, rows right/up/forward) and projection,
+// the Lua camera's world position (in step with the frame: docs/CAMERA.md section 0)
+bool frame_camera(mfx::CamView& cv, const MainSnap& mp)
+{
+	if (!mp.ok || !g_cam_ok || mp.off < 128 || mp.bytes.size() < mp.off + 64) return false;
+	const float* P = reinterpret_cast<const float*>(mp.bytes.data() + mp.off);
+	const float* R = reinterpret_cast<const float*>(mp.bytes.data() + mp.off - 128);
+	cv.right = mfx::V3(R[0], R[1], R[2]);
+	cv.up = mfx::V3(R[4], R[5], R[6]);
+	cv.fwd = mfx::V3(R[8], R[9], R[10]);
+	if (std::fabs(mfx::len(cv.fwd) - 1) > 0.02 || std::fabs(mfx::len(cv.up) - 1) > 0.02 || std::fabs(mfx::len(cv.right) - 1) > 0.02) return false;
+	cv.tan_v = 1.0 / P[5];
+	cv.tan_h = 1.0 / P[0];
+	cv.near_m = std::fabs(std::fabs(P[14]) - 1) < 1e-3 ? std::fabs(P[11]) : std::fabs(P[14]);
+	cv.pos = mfx::V3(g_cam.pos[0], g_cam.pos[1], g_cam.pos[2]);
+	cv.W = int(g_bb_w);
+	cv.H = int(g_bb_h);
+	return cv.W > 0 && cv.H > 0;
+}
+
+// test detonation in front of the camera: "WEAPON KG SPEED RANGE" (defaults: an AIM-54, 723 m/s, 450 m ahead)
+// spec: "[classic] WEAPON KG SPEED RANGE" (classic = impacts_classic.json, the look before 2026-11-24 'less sooty')
+void impacts_trigger(const char* spec, bool classic = false)
+{
+	if (spec && std::strncmp(spec, "classic", 7) == 0) { classic = true; spec += 7; while (*spec == ' ') spec++; }
+	const bool cfg_ok = classic ? g_icfg_classic_ok : g_icfg_ok;
+	const mfx::Json& cfg = classic ? g_icfg_classic : g_icfg;
+	if (!cfg_ok || !g_cam_ok) { logf("impacts: test detonation ignored (config %d, Lua camera %d)", int(cfg_ok), int(g_cam_ok)); return; }
+	char weapon[64] = "AIM_54A_Mk47";
+	double kg = 60.8, speed = 723.0, range = 450.0;
+	if (spec && *spec) std::sscanf(spec, "%63s %lf %lf %lf", weapon, &kg, &speed, &range);
+	mfx::V3 pos(g_cam.pos[0], g_cam.pos[1], g_cam.pos[2]), fwd(g_cam.fwd[0], g_cam.fwd[1], g_cam.fwd[2]), right(g_cam.right[0], 0, g_cam.right[2]);
+	right = mfx::norm(right);
+	const double el = -10.0 * 0.017453292519943295;
+	mfx::ShotIn in;
+	in.pos = pos + fwd * range;
+	in.vel = right * (speed * std::cos(el)) + mfx::V3(0, speed * std::sin(el), 0);
+	in.kg = kg;
+	in.weapon = weapon;
+	// optional words after the numbers: "flight=S" seconds since launch (a test burst otherwise has none: no runaway
+	// motor), "runaway" = the runaway motor always when it can happen, "norunaway" = never
+	if (spec) {
+		if (const char* f = std::strstr(spec, "flight=")) in.flight_s = std::atof(f + 7);
+		if (std::strstr(spec, "norunaway")) in.runaway = 0;
+		else if (std::strstr(spec, "runaway")) in.runaway = 1;
+	}
+	LARGE_INTEGER q;
+	QueryPerformanceCounter(&q);
+	in.seed = uint64_t(q.QuadPart) ^ (++g_shot_seed * 0x9E3779B97F4A7C15ull);
+	spawn_shot(in, cfg, g_cam.t, classic);
+	char b[260];
+	std::snprintf(b, sizeof b, "%s%s %.1f kg, %.0f m/s, %.0f m ahead, %.1f s since launch%s (%s)", classic ? "CLASSIC " : "", weapon, kg, speed, range,
+	              in.flight_s, in.runaway == 1 ? ", runaway motor forced" : "", shot_label(cfg, weapon).c_str());
+	g_imp_last = b;
+	logf("impacts: test detonation %s", b);
+}
+
+// ---------------------------------------------------------------- real detonations from the Lua hook (no DCS restart)
+// mfx_logic.lua (reloaded live by the hook) appends one line per missile air burst to mfx_events.txt beside itself:
+//   "seq model_t x y z vx vy vz kg a2a weapon"   (DCS world metres, y up; model_t = DCS.getModelTime())
+// The core reads new complete lines every frame and starts a shot aged from model_t, so a late read only skips the
+// first frame or two, never shifts the shot. Lua routes a burst here only while mfx_core_alive.txt is fresh (rewritten
+// every ~1 s of wall-clock time while the renderer can draw; deleted at unload); a disabled/unloaded/broken core goes
+// stale and the hook sends nothing (DCS's own explosions). The hook's MFX.enabled = false switches it off by hand (live).
+std::wstring g_lua_dir;           // Saved Games\DCS.openbeta\Scripts\MissileFX\ (where mfx_logic.lua lives)
+uint64_t g_ev_off = 0;
+bool g_ev_init = false, g_ir_ready = false;
+size_t g_ev_count = 0;
+bool lua_dir_find()
+{
+	if (!g_lua_dir.empty()) return true;
+	static int tries = 0;
+	if (tries++ % 50) return false;   // ~every 50 calls while not found
+	wchar_t up[MAX_PATH];
+	DWORD n = GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH);
+	if (!n || n >= MAX_PATH) return false;
+	for (const wchar_t* v : {L"DCS.openbeta", L"DCS"}) {
+		std::wstring d = std::wstring(up) + L"\\Saved Games\\" + v + L"\\Scripts\\MissileFX\\";
+		if (GetFileAttributesW((d + L"mfx_logic.lua").c_str()) != INVALID_FILE_ATTRIBUTES) {
+			g_lua_dir = d;
+			logf("impacts: Lua hook folder %ls (events in, heartbeat out)", d.c_str());
+			return true;
+		}
+	}
+	if (tries == 1) logf("impacts: no Saved Games\\DCS*\\Scripts\\MissileFX\\mfx_logic.lua yet - no real detonations until the hook is installed");
+	return false;
+}
+
+void impacts_spawn_event(const char* line)
+{
+	unsigned long long seq = 0;
+	double t = 0;
+	mfx::ShotIn in;
+	if (!mfx::parse_event_line(line, in, t, seq)) { logf("impacts: unreadable event line '%.80s'", line); return; }
+	const char* weapon = in.weapon.c_str();
+	const double kg = in.kg;
+	if (!g_icfg_ok || !g_cam_ok) { logf("impacts: DCS detonation %s dropped (config %d, Lua camera %d)", weapon, int(g_icfg_ok), int(g_cam_ok)); return; }
+	const double late = g_cam.t - t;
+	if (late > 3.0 || late < -1.0) { logf("impacts: DCS detonation %s skipped: %.2f s from now (stale or another mission)", weapon, late); return; }
+	in.seed = (seq + 1) * 0x9E3779B97F4A7C15ull ^ uint64_t(std::llround(t * 1000.0)) ^ (++g_shot_seed << 32);
+	spawn_shot(in, g_icfg, t, false);
+	g_ev_count++;
+	char b[220];
+	std::snprintf(b, sizeof b, "DCS %s %.1f kg, %.0f m/s (%s)", weapon, kg, mfx::len(in.vel), shot_label(g_icfg, in.weapon).c_str());
+	g_imp_last = b;
+	logf("impacts: %s, read %.0f ms after the burst, %u shots live", b, late * 1000.0, unsigned(g_shots.size() + g_pending.size()));
+}
+
+void impacts_poll_events()
+{
+	if (!lua_dir_find()) return;
+	const std::wstring p = g_lua_dir + L"mfx_events.txt";
+	WIN32_FILE_ATTRIBUTE_DATA fa;
+	if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa)) { g_ev_init = true; g_ev_off = 0; return; }
+	const uint64_t size = (uint64_t(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+	if (!g_ev_init) { g_ev_init = true; g_ev_off = size; return; }   // lines from before this core loaded are history
+	if (size < g_ev_off) g_ev_off = 0;                                // the file was recreated
+	if (size == g_ev_off) return;
+	FILE* f = _wfopen(p.c_str(), L"rb");
+	if (!f) return;
+	std::string buf;
+	if (_fseeki64(f, int64_t(g_ev_off), SEEK_SET) == 0) {
+		buf.resize(size_t(std::min<uint64_t>(size - g_ev_off, 1 << 20)));
+		buf.resize(std::fread(buf.data(), 1, buf.size(), f));
+	}
+	std::fclose(f);
+	size_t start = 0, nl;
+	while ((nl = buf.find('\n', start)) != std::string::npos) {   // complete lines only: Lua may be mid-write
+		std::string line = buf.substr(start, nl - start);
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		if (!line.empty()) impacts_spawn_event(line.c_str());
+		start = nl + 1;
+	}
+	g_ev_off += start;
+	if (g_ev_off > 65536 && g_ev_off == size) {   // keep it small; Lua recreates it. Re-check: Lua may have just appended
+		WIN32_FILE_ATTRIBUTE_DATA fb;
+		if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fb) && ((uint64_t(fb.nFileSizeHigh) << 32) | fb.nFileSizeLow) == size &&
+		    DeleteFileW(p.c_str()))
+			g_ev_off = 0;
+	}
+}
+
+// called every frame; acts about once a second of wall-clock time (a slow frame rate must not let it go stale)
+void impacts_heartbeat()
+{
+	static uint64_t last = 0;
+	const uint64_t now = GetTickCount64();
+	if (now - last < 1000) return;
+	last = now;
+	if (!lua_dir_find()) return;
+	const std::wstring p = g_lua_dir + L"mfx_core_alive.txt";
+	if (!(g_icfg_ok && g_ir_ready && !g_imp_off)) { DeleteFileW(p.c_str()); return; }   // we cannot draw: DCS's own explosions
+	// can draw right now: the Lua camera is live and DCS's main view was found this or last frame. A short gap
+	// (loading, a view change) only skips a beat; Lua's 10 s window rides it out
+	if (!(g_cam_ok && (g_main_proj.ok || g_prev_main_proj.ok))) return;
+	if (FILE* f = _wfopen(p.c_str(), L"w")) { std::fprintf(f, "%s\n", BUILD); std::fclose(f); }
+}
+void impacts_heartbeat_stop() { if (!g_lua_dir.empty()) DeleteFileW((g_lua_dir + L"mfx_core_alive.txt").c_str()); }
+
+// stage: 1 = just before DCS's 2D overlay (under the HUD / UI), 2 = at Present (fallback). Returns true if it drew.
+uint64_t g_ov_rt = 0, g_ov_ds = 0, g_bb_res = 0;
+uint32_t g_ov_fmt = 0, g_ov_samples = 0;
+uint64_t g_hdr_res = 0;        // DCS's 16-bit float, multisampled HDR scene target (bound with the scene depth)
+int g_calib_pending = 0;       // calibration captures still to take (raw HDR scene + finished picture, same frame)
+int g_calib_done = 0;
+// ---------------------------------------------------------------- live exposure measurement
+// DCS's final picture = sRGB(ACESfit(exposure * HDR scene)) (measured 2026-11-24). Every 8 frames, at the overlay point,
+// a 16x16 grid of HDR-scene and final-picture pixels is sampled on the GPU; the readback (3 frames later, no stall)
+// gives one exposure estimate per usable channel sample; the median, smoothed in log space, is DCS's current exposure.
+const char* const EXPO_CS = R"(
+Texture2DMS<float4> hdr : register(t0);
+Texture2D<float4> ldr : register(t1);
+RWTexture2D<float4> dst : register(u0);
+cbuffer C : register(b0) { uint2 size; uint2 grid; };
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	uint2 p = (id.xy * size + size / 2) / grid;
+	uint i = id.y * grid.x + id.x;
+	dst[uint2(i, 0)] = hdr.Load(int2(p), 0);
+	dst[uint2(i, 1)] = ldr.Load(int3(p, 0));
+}
+)";
+ID3D11ComputeShader* g_cs_expo = nullptr;
+ID3D11Texture2D *g_expo_bb = nullptr, *g_expo_out = nullptr, *g_expo_stage[3] = {};
+ID3D11UnorderedAccessView* g_expo_uav = nullptr;
+ID3D11ShaderResourceView *g_expo_bb_srv = nullptr, *g_expo_hdr_srv = nullptr;
+ID3D11Buffer* g_expo_cb = nullptr;
+uint64_t g_expo_hdr_for = 0;
+bool g_expo_pending[3] = {};
+mfx::CamView g_expo_cv[3];        // the camera each pending measurement was taken with (which grid points are sky)
+bool g_expo_cv_ok[3] = {};
+int g_expo_next = 0;
+double g_exposure = 0;       // 0 = not measured yet
+int g_expo_samples = 0;
+bool g_expo_failed = false;
+
+void expo_release()
+{
+	rel(g_cs_expo); rel(g_expo_bb); rel(g_expo_out); for (auto& t : g_expo_stage) rel(t);
+	rel(g_expo_uav); rel(g_expo_bb_srv); rel(g_expo_hdr_srv); rel(g_expo_cb);
+	g_expo_hdr_for = 0;
+	for (auto& p : g_expo_pending) p = false;
+}
+
+double srgb_inv1(double c) { c = std::clamp(c, 0.0, 1.0); return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); }
+double aces_inv1(double y)
+{
+	y = std::min(y, 0.99);
+	double a = 2.51 - 2.43 * y, b = 0.03 - 0.59 * y, c = -0.14 * y;
+	return (-b + std::sqrt(b * b - 4 * a * c)) / (2 * a);
+}
+
+void expo_read_ready(ID3D11DeviceContext* ctx)
+{
+	for (int i = 0; i < 3; i++) {
+		if (!g_expo_pending[i]) continue;
+		D3D11_MAPPED_SUBRESOURCE m;
+		if (ctx->Map(g_expo_stage[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) continue;
+		const float* h = static_cast<const float*>(m.pData);
+		const float* l = reinterpret_cast<const float*>(static_cast<const unsigned char*>(m.pData) + m.RowPitch);
+		std::vector<double> ks;
+		for (int k = 0; k < 256; k++)
+			for (int c = 0; c < 3; c++) {
+				double hv = h[k * 4 + c], lv = l[k * 4 + c];
+				if (hv > 1e-6 && lv > 0.06 && lv < 0.9) ks.push_back(aces_inv1(srgb_inv1(lv)) / hv);
+			}
+		if (g_expo_cv_ok[i] && g_expo_cv[i].W > 0 && g_expo_cv[i].H > 0) {   // DCS's sky: the grid points looking above the horizon
+			const mfx::CamView& cv = g_expo_cv[i];
+			std::vector<double> sr, sg, sb;
+			for (int k = 0; k < 256; k++) {
+				const int px = ((k % 16) * cv.W + cv.W / 2) / 16, py = ((k / 16) * cv.H + cv.H / 2) / 16;
+				const double nx = 2.0 * (px + 0.5) / cv.W - 1.0, ny = 1.0 - 2.0 * (py + 0.5) / cv.H;
+				const mfx::V3 ray = mfx::norm(cv.fwd + cv.right * (nx * cv.tan_h) + cv.up * (ny * cv.tan_v));
+				const double r = h[k * 4], g = h[k * 4 + 1], b = h[k * 4 + 2];
+				if (ray.y > 0.05 && std::isfinite(r + g + b) && r >= 0 && g >= 0 && b >= 0) { sr.push_back(r); sg.push_back(g); sb.push_back(b); }
+			}
+			if (sr.size() >= 12) {
+				auto med = [](std::vector<double>& v) { std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+				const double r = med(sr), g = med(sg), b = med(sb);
+				const double w = g_sky.ok ? 0.06 : 1.0;   // every 8 frames: ~2 s to settle, so a turn of the head does not flicker the smoke
+				g_sky.r += (r - g_sky.r) * w; g_sky.g += (g - g_sky.g) * w; g_sky.b += (b - g_sky.b) * w;
+				g_sky.n = int(sr.size()); g_sky.ok = true; g_sky.tick = GetTickCount64();
+			}
+		}
+		ctx->Unmap(g_expo_stage[i], 0);
+		g_expo_pending[i] = false;
+		g_expo_samples = int(ks.size());
+		if (ks.size() >= 30) {
+			std::nth_element(ks.begin(), ks.begin() + ks.size() / 2, ks.end());
+			double med = ks[ks.size() / 2];
+			g_exposure = g_exposure <= 0 ? med : std::exp(std::log(g_exposure) * 0.75 + std::log(med) * 0.25);
+		}
+	}
+}
+
+void expo_measure(ID3D11DeviceContext* ctx)
+{
+	if (g_expo_failed || !g_dev || !g_hdr_res) return;
+	expo_read_ready(ctx);
+	if (g_frame % 8 != 0) return;
+	int slot = g_expo_next;
+	if (g_expo_pending[slot]) return;   // GPU not done with that slot yet
+	ID3D11Texture2D* bb = native_back_buffer(g_last_sc);
+	ID3D11Texture2D* hdr = nullptr;
+	reinterpret_cast<ID3D11Resource*>(g_hdr_res)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&hdr));
+	bool ok = bb && hdr;
+	D3D11_TEXTURE2D_DESC bd{}, hd{};
+	if (ok) { bb->GetDesc(&bd); hdr->GetDesc(&hd); ok = hd.SampleDesc.Count > 1; }
+	if (ok && !g_cs_expo) {
+		HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+		auto compile = dc ? reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(dc, "D3DCompile"))) : nullptr;
+		ID3DBlob *code = nullptr, *err = nullptr;
+		if (compile && SUCCEEDED(compile(EXPO_CS, std::strlen(EXPO_CS), "mfx_expo_cs", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &err)))
+			g_dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_cs_expo);
+		else { logf("exposure: compute shader failed: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "no compiler"); g_expo_failed = true; }
+		rel(code); rel(err);
+		D3D11_TEXTURE2D_DESC td{};
+		td.Width = 256; td.Height = 2; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+		g_dev->CreateTexture2D(&td, nullptr, &g_expo_out);
+		if (g_expo_out) g_dev->CreateUnorderedAccessView(g_expo_out, nullptr, &g_expo_uav);
+		td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		for (auto& st : g_expo_stage) g_dev->CreateTexture2D(&td, nullptr, &st);
+		D3D11_BUFFER_DESC cbd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+		g_dev->CreateBuffer(&cbd, nullptr, &g_expo_cb);
+	}
+	if (ok && g_cs_expo) {
+		D3D11_TEXTURE2D_DESC cur{};
+		if (g_expo_bb) g_expo_bb->GetDesc(&cur);
+		if (!g_expo_bb || cur.Width != bd.Width || cur.Height != bd.Height || cur.Format != bd.Format) {
+			rel(g_expo_bb_srv); rel(g_expo_bb);
+			D3D11_TEXTURE2D_DESC cd = bd;
+			cd.BindFlags = D3D11_BIND_SHADER_RESOURCE; cd.Usage = D3D11_USAGE_DEFAULT; cd.CPUAccessFlags = 0; cd.MiscFlags = 0; cd.MipLevels = 1; cd.ArraySize = 1;
+			if (SUCCEEDED(g_dev->CreateTexture2D(&cd, nullptr, &g_expo_bb))) g_dev->CreateShaderResourceView(g_expo_bb, nullptr, &g_expo_bb_srv);
+		}
+		if (g_expo_hdr_for != g_hdr_res) {
+			rel(g_expo_hdr_srv);
+			D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+			sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+			g_dev->CreateShaderResourceView(hdr, &sd, &g_expo_hdr_srv);
+			g_expo_hdr_for = g_hdr_res;
+		}
+		if (g_expo_bb_srv && g_expo_hdr_srv && g_expo_uav && g_expo_stage[slot] && g_expo_cb) {
+			ctx->CopyResource(g_expo_bb, bb);
+			const uint32_t cbv[4] = {bd.Width, bd.Height, 16, 16};
+			ctx->UpdateSubresource(g_expo_cb, 0, nullptr, cbv, 0, 0);
+			ID3D11ComputeShader* old_cs = nullptr;
+			ID3D11ClassInstance* old_ci[256];
+			UINT old_nci = 256;
+			ID3D11ShaderResourceView* old_srv[2] = {};
+			ID3D11UnorderedAccessView* old_uav = nullptr;
+			ID3D11Buffer* old_cb = nullptr;
+			ctx->CSGetShader(&old_cs, old_ci, &old_nci);
+			ctx->CSGetShaderResources(0, 2, old_srv);
+			ctx->CSGetUnorderedAccessViews(0, 1, &old_uav);
+			ctx->CSGetConstantBuffers(0, 1, &old_cb);
+			ID3D11ShaderResourceView* srvs[2] = {g_expo_hdr_srv, g_expo_bb_srv};
+			ctx->CSSetShader(g_cs_expo, nullptr, 0);
+			ctx->CSSetShaderResources(0, 2, srvs);
+			ctx->CSSetUnorderedAccessViews(0, 1, &g_expo_uav, nullptr);
+			ctx->CSSetConstantBuffers(0, 1, &g_expo_cb);
+			ctx->Dispatch(1, 1, 1);
+			ctx->CSSetShader(old_cs, old_ci, old_nci);
+			ctx->CSSetShaderResources(0, 2, old_srv);
+			const UINT keep = UINT(-1);
+			ctx->CSSetUnorderedAccessViews(0, 1, &old_uav, &keep);
+			ctx->CSSetConstantBuffers(0, 1, &old_cb);
+			rel(old_cs); rel(old_srv[0]); rel(old_srv[1]); rel(old_uav); rel(old_cb);
+			for (UINT i = 0; i < old_nci && i < 256; i++) rel(old_ci[i]);
+			ctx->CopyResource(g_expo_stage[slot], g_expo_out);
+			g_expo_pending[slot] = true;
+			g_expo_cv_ok[slot] = frame_camera(g_expo_cv[slot], g_main_proj);
+			g_expo_cv[slot].W = int(hd.Width); g_expo_cv[slot].H = int(hd.Height);
+			g_expo_next = (slot + 1) % 3;
+		}
+	}
+	rel(bb); rel(hdr);
+}
+
+bool g_drawn_this_frame = false;
+int g_hdr_nodepth_draws = 0;   // this frame: full-screen draws into the HDR scene with no depth bound
+int g_hdr_sd_binds = 0;        // this frame: binds of the HDR scene WITH the scene depth (trace: #1 = 5 draws, #2 = transparents)
+int g_hdr_sd_draws = 0;        // this frame: draws into the HDR scene with the scene depth bound
+// this frame's HDR-scene draws, as "v<vertices>" / "i<indices>" (x<instances>), "*" where we drew (logged once a second
+// while bursts are live)
+std::string g_sd_list, g_sd_list_prev;
+// the point where DCS adds its volumetric clouds to the picture, this frame and last frame
+bool g_hdr_scene_seen = false, g_comp_seen_prev = false;
+int g_comp_draws = 0, g_comp_draws_prev = 0;
+std::vector<std::string> g_sd_tok, g_sd_tok_prev;   // the same draws as tokens, for the hdr_n draw point
+int g_sd_target = -1;                               // this frame: draw before scene-depth draw #g_sd_target
+uint32_t g_cur_count = 0, g_cur_inst = 0;
+bool g_cur_indexed = false;
+int g_draw_stage_used = 0;
+uint64_t g_hdr_ok_frame = 0;   // last frame drawn into DCS's HDR scene
+// cloud occlusion probes (defined with the dispatch hook, below)
+struct ProbeRec { uint64_t id; int x, y; float raw; };
+extern std::vector<ProbeRec> g_probe_next;
+extern std::unordered_map<uint64_t, float> g_shot_T;
+bool cloud_occlusion_wanted();
+
+bool impacts_frame(int stage)
+{
+	if (g_shots.empty() || g_imp_off || !g_icfg_ok || !g_dev || !g_last_queue || !g_last_sc) return false;
+	mfx::CamView cv;
+	// overlay stage: this frame's own main view (already written) and a fresh Lua camera; Present: the frame just done
+	if (stage != 2 && !read_cam(g_cam)) return false;
+	if (!frame_camera(cv, stage != 2 ? g_main_proj : g_prev_main_proj)) return false;
+	LARGE_INTEGER t0, t1;
+	QueryPerformanceCounter(&t0);
+	// done, or from before a mission restart (model time went back: the shot would replay at its old place later)
+	g_shots.erase(std::remove_if(g_shots.begin(), g_shots.end(), [](const ActiveShot& s) { return g_cam.t - s.t0 > s.sim.life_max || g_cam.t - s.t0 < -1.0; }), g_shots.end());
+	mfx::Prims all;
+	const mfx::Light light_new(g_icfg), light_classic(g_icfg_classic_ok ? g_icfg_classic : g_icfg);
+	size_t offscreen = 0;
+	// lighting changes slowly: whole shots are relit on the worker (fresh smoke every 4th frame, older smoke every 8th /
+	// 16th, at most light_budget_blobs puffs per job, one job at a time), each puff's colour reused by its stable slot in
+	// between. Only a new burst, and any puff without a colour yet, is lit here on the frame thread.
+	const size_t budget = size_t(g_icfg["light_budget_blobs"].d(800));
+	size_t spent = 0;
+	const size_t nshots = g_shots.size();
+	std::vector<mfx::Prims> per(nshots);
+	std::vector<char> vis(nshots, 0);
+	for (size_t si = 0; si < nshots; si++) {
+		auto& s = g_shots[si];
+		const mfx::Json& cfg = s.classic ? g_icfg_classic : g_icfg;
+		// off-screen shots cost nothing: no primitives, lighting or binning (their colours are kept)
+		if (!mfx::shot_on_screen(s.sim, g_cam.t - s.t0, cv)) { offscreen++; continue; }
+		per[si] = mfx::primitives(s.sim, g_cam.t - s.t0, cfg, 0);
+		vis[si] = 1;
+	}
+	LARGE_INTEGER tp; QueryPerformanceCounter(&tp);
+	auto store = [](ActiveShot& s, uint32_t slot, const mfx::V3& c) {
+		if (slot == 0xffffffffu) return;
+		if (slot >= s.slot_col.size()) { s.slot_col.resize(slot + 1); s.slot_ok.resize(slot + 1, 0); }
+		s.slot_col[slot] = c; s.slot_ok[slot] = 1;
+	};
+	// colours from the worker's last job
+	LARGE_INTEGER q0, q1; QueryPerformanceCounter(&q0);
+	g_lw.start();
+	{
+		std::vector<LightResult> res;
+		if (g_lw.take(res))
+			for (auto& r : res)
+				for (auto& s : g_shots)
+					if (s.id == r.id) { for (auto& [slot, c] : r.cols) store(s, slot, c); break; }
+	}
+	const bool worker_free = g_lw.idle();
+	QueryPerformanceCounter(&q1);
+	g_light_take_ms = 1000.0 * double(q1.QuadPart - q0.QuadPart) / double(g_qpf.QuadPart);
+	std::vector<LightItem> job;
+	size_t queued = 0;
+	for (size_t k = 0; k < nshots; k++) {
+		const size_t si = (g_light_rr + k) % nshots;
+		if (!vis[si]) continue;
+		auto& s = g_shots[si];
+		auto& P = per[si];
+		const mfx::Light& light = s.classic ? light_classic : light_new;
+		if (s.lit_frame == 0) {   // a new burst: lit now, so it never shows unlit
+			mfx::light_blobs(P.blobs, light, 1, 0, &P.occ);
+			for (auto& b : P.blobs) store(s, b.slot, b.col);
+			s.lit_frame = g_frame;
+			spent += P.blobs.size();
+		} else {
+			std::vector<mfx::Blob> fresh;   // puffs without a colour yet (normally none: slots are stable)
+			for (auto& b : P.blobs) if (b.slot >= s.slot_ok.size() || !s.slot_ok[b.slot]) fresh.push_back(b);
+			if (!fresh.empty()) {
+				mfx::light_blobs(fresh, light, 1, 0, &P.occ);
+				for (auto& b : fresh) store(s, b.slot, b.col);
+				spent += fresh.size();
+			}
+			const double age = g_cam.t - s.t0;
+			const uint64_t every = age < 2.0 ? 4 : (age < 10.0 ? 8 : 16);
+			if (worker_free && g_frame - s.lit_frame >= every && (queued == 0 || queued + P.blobs.size() <= budget)) {
+				job.push_back({s.id, P.blobs, P.occ, light});
+				queued += P.blobs.size();
+				s.lit_frame = g_frame;
+			}
+		}
+		for (auto& b : P.blobs) if (b.slot < s.slot_ok.size() && s.slot_ok[b.slot]) b.col = s.slot_col[b.slot];
+	}
+	if (!job.empty()) {
+		g_light_async_puffs = queued;
+		QueryPerformanceCounter(&q0);
+		g_lw.submit(std::move(job));
+		QueryPerformanceCounter(&q1);
+		g_light_submit_ms = 1000.0 * double(q1.QuadPart - q0.QuadPart) / double(g_qpf.QuadPart);
+	} else {
+		g_light_submit_ms = 0;
+	}
+	if (nshots) g_light_rr = (g_light_rr + 1) % nshots;
+	LARGE_INTEGER tl; QueryPerformanceCounter(&tl);
+	// cloud occlusion: each burst's probe for the next frame (at its smoke's density-weighted centre), and its smoke dimmed
+	// by the cloud in front of it (opacity scaled by about T: density by -ln(1 - T (1 - e^-k)) / k, glow by T)
+	const bool occl_on = cloud_occlusion_wanted();
+	std::vector<ProbeRec> probes_next;
+	for (size_t si = 0; si < nshots; si++) {
+		if (!vis[si]) continue;
+		if (occl_on) {
+			mfx::V3 c(0, 0, 0);
+			double w = 0;
+			for (auto& b : per[si].blobs) { c = c + b.c * b.rho; w += b.rho; }
+			if (w > 0) {
+				const mfx::V3 d = c * (1.0 / w) - cv.pos;
+				const double z = mfx::dot(d, cv.fwd);
+				if (z > 1.0) {
+					const double sx = cv.W * 0.5 + mfx::dot(d, cv.right) / z * (cv.W * 0.5 / cv.tan_h);
+					const double sy = cv.H * 0.5 - mfx::dot(d, cv.up) / z * (cv.H * 0.5 / cv.tan_v);
+					const int sz = int(g_icfg["cloud_probe_px"].d(8)), al = 4;   // on a 4 px grid
+					const int px = int(std::floor((sx - sz * 0.5) / al)) * al, py = int(std::floor((sy - sz * 0.5) / al)) * al;
+					if (px >= 0 && py >= 0 && px + sz <= cv.W && py + sz <= cv.H) probes_next.push_back({g_shots[si].id, px, py, float(cv.near_m / z)});
+				}
+			}
+			auto it = g_shot_T.find(g_shots[si].id);
+			if (it != g_shot_T.end() && it->second < 0.999f) {
+				const double T = std::clamp(double(it->second), 0.0, 1.0), k = 2.0;
+				const double rs = T <= 0 ? 0.0 : -std::log(1.0 - T * (1.0 - std::exp(-k))) / k;
+				for (auto& t : per[si].tubes) { t.rho *= rs; t.em = t.em * T; }
+				for (auto& b : per[si].blobs) { b.rho *= rs; b.em = b.em * T; }
+			}
+		}
+		all.tubes.insert(all.tubes.end(), per[si].tubes.begin(), per[si].tubes.end());
+		all.blobs.insert(all.blobs.end(), per[si].blobs.begin(), per[si].blobs.end());
+	}
+	g_probe_next.swap(probes_next);
+	if (!occl_on) g_shot_T.clear();
+	else if (g_shot_T.size() > 64) {   // drop bursts that are gone
+		for (auto it = g_shot_T.begin(); it != g_shot_T.end();) {
+			bool live = false;
+			for (auto& sh : g_shots) live |= sh.id == it->first;
+			it = live ? std::next(it) : g_shot_T.erase(it);
+		}
+	}
+	mfx::footprint(all, cv.pos, 2.0 * cv.tan_v / cv.H, g_icfg["min_pixel_footprint"].d(0.8));
+	static mfx::Binned B;
+	mfx::bin(all, cv, IMPACT_TILE, B);
+	auto log = [](const char* m) { logf("%s", m); };
+	LARGE_INTEGER tb; QueryPerformanceCounter(&tb);
+	const bool shader_ok = g_ir.ensure(g_dev, g_base + L"impacts.hlsl", log);
+	LARGE_INTEGER te; QueryPerformanceCounter(&te);
+	if (shader_ok && !B.list.empty()) {
+		auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(g_last_queue->get_immediate_command_list()->get_native());
+		ID3D11Texture2D* target = nullptr;
+		if (stage == 3 || stage == 4) {
+			ID3D11Resource* r = reinterpret_cast<ID3D11Resource*>(stage == 3 ? g_ov_rt : g_hdr_res);
+			r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&target));
+		} else {
+			target = native_back_buffer(g_last_sc);
+		}
+		if (target) {
+			const bool hdr = stage == 3 || stage == 4;
+			const float gain = hdr ? float(g_icfg["hdr_gain"].d(1.0)) : 1.0f;
+			// exposure-matched HDR output (stage 3 only): measured exposure, or the configured default until measured
+			float ecur = 0, eref = 0, ggain = 1.0f;
+			if (hdr && g_icfg["exposure_match"].b) {
+				ecur = float(g_exposure > 0 ? g_exposure : g_icfg["exposure_default"].d(4.5));
+				// fire is self-lit: at least its designed brightness in a bright scene (DCS exposing low), and brighter in
+				// a dark one (lead 2026-11-27: fire "not very bright" in broad daylight - DCS exposed at ~1.6 there while
+				// we pinned glows to 4.5, a third of their designed brightness)
+				eref = std::min(ecur, float(g_icfg["exposure_reference"].d(4.5)));
+				ggain = float(g_icfg["glow_hdr_gain"].d(1.0));
+			}
+			// write_depth (lead 2026-11-27: we covered damaged aircraft's smoke and fire): only into DCS's HDR scene
+			const float dwa = hdr && g_icfg["write_depth"].b ? float(g_icfg["write_depth_opacity"].d(0.5)) : 0.0f;
+			g_ir.draw(ctx, target, reinterpret_cast<ID3D11Resource*>(g_depth_res), cv, B, IMPACT_TILE, (g_imp_debug ? 1u : 0u), log, gain, ecur, eref, ggain, dwa);
+			target->Release();
+		}
+	}
+	QueryPerformanceCounter(&t1);
+	g_imp_ms = 1000.0 * double(t1.QuadPart - t0.QuadPart) / double(g_qpf.QuadPart);
+	g_win_cpu_ms = std::max(g_win_cpu_ms, g_imp_ms);
+	static uint64_t heavy_logged_ms = 0;
+	if (g_imp_ms > 4.0 && GetTickCount64() - heavy_logged_ms >= 1000) {   // a heavy frame of ours (at most one line a second)
+		heavy_logged_ms = GetTickCount64();
+		auto ms = [](const LARGE_INTEGER& a, const LARGE_INTEGER& b) { return 1000.0 * double(b.QuadPart - a.QuadPart) / double(g_qpf.QuadPart); };
+		double youngest = 1e9;
+		for (auto& sh : g_shots) youngest = std::min(youngest, g_cam.t - sh.t0);
+		logf("heavy frame: %.2f ms = shapes %.2f + lighting %.2f (%u puffs lit here, %u on the worker; take %.2f, submit %.2f) + tiles %.2f + shader check %.2f + draw %.2f; %u shots, youngest %.2f s, stage %d",
+		     g_imp_ms, ms(t0, tp), ms(tp, tl), unsigned(spent), unsigned(g_light_async_puffs), g_light_take_ms, g_light_submit_ms, ms(tl, tb), ms(tb, te), ms(te, t1), unsigned(nshots), youngest, stage);
+	}
+	g_imp_tubes = B.tubes.size(); g_imp_blobs = B.blobs.size(); g_imp_entries = B.list.size();
+	g_imp_max_tile = B.max_per_tile; g_imp_busy = B.busy_tiles; g_imp_culled = B.culled; g_imp_offscreen = offscreen;
+	g_imp_vfov = 2.0 * std::atan(cv.tan_v) * 57.29578;
+	g_draw_stage_used = stage;
+	if (stage == 3 || stage == 4) g_hdr_ok_frame = g_frame;
+	return true;
+}
+
+// ---------------------------------------------------------------- drawing under DCS's HUD / 2D overlay
+// Frame order (docs/CAMERA.md section 3): 3D scene -> HDR forward passes -> bloom -> tonemap -> copy to the
+// back buffer -> ~65 draws onto the back buffer with DCS's UI depth (text, info bar, HUD symbology). We draw just before
+// the first of those overlay draws. Hooks registered under the loader's module (no loader change, no restart).
+// optional local developer tools, built in only when their header is on the include path (not part of this project)
+#if __has_include("mfx_dev_tools.hpp")
+#include "mfx_dev_tools.hpp"
+#define MFX_DEV_TOOLS 1
+#endif
+
+bool g_ov_registered = false;
+void ov_bind(command_list* cmd, uint32_t count, const resource_view* rtvs, resource_view dsv)
+{
+	if (!g_last_queue || cmd != g_last_queue->get_immediate_command_list()) return;
+	uint64_t rt = 0;
+	uint32_t fmt = 0, smp = 0;
+	if (count > 0 && rtvs && rtvs[0].handle) {
+		ID3D11Resource* r = nullptr;
+		reinterpret_cast<ID3D11View*>(rtvs[0].handle)->GetResource(&r);
+		if (r) {
+			rt = reinterpret_cast<uint64_t>(r);
+			ID3D11Texture2D* t = nullptr;
+			if (SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t)))) {
+				D3D11_TEXTURE2D_DESC d; t->GetDesc(&d); fmt = d.Format; smp = d.SampleDesc.Count; t->Release();
+			}
+			r->Release();
+		}
+	}
+	std::lock_guard<std::mutex> lk(g_mx);
+	g_ov_rt = rt; g_ov_fmt = fmt; g_ov_samples = smp;
+	if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && smp > 1 && dsv.handle && native_dsv_resource(dsv.handle) == g_depth_res) { g_hdr_res = rt; g_hdr_sd_binds++; }
+	g_ov_ds = native_dsv_resource(dsv.handle);
+}
+void calib_capture(ID3D11DeviceContext* ctx);
+bool g_calib_this_frame = false;
+bool g_expo_measured_this_frame = false;
+// cloud occlusion: which of DCS's resources belong to its clouds (the last three frames)
+uint64_t g_cloud_in[3][8] = {};   // [0] this frame, [1] last frame, [2] the one before
+int g_n_cloud_in[3] = {};
+bool is_cloud_in(uint64_t r)
+{
+	if (!r) return false;
+	for (int f = 0; f < 3; f++) for (int i = 0; i < g_n_cloud_in[f]; i++) if (g_cloud_in[f][i] == r) return true;
+	return false;
+}
+// cloud occlusion (lead 2026-11-28): DCS's scene depth is backed up while our probes are in it, and restored
+ID3D11Texture2D* g_depth_backup = nullptr;
+D3D11_TEXTURE2D_DESC g_depth_backup_desc{};
+bool g_restore_pending = false;
+uint64_t g_early_frame = ~0ull;      // frame whose probes have been handled (written or not)
+uint64_t g_cloud_near = 0, g_cloud_near_frame = ~0ull;   // where DCS's cloud amount for the probes is read, and when
+int g_occl_fail_logged = 0;
+bool backup_depth(ID3D11DeviceContext* ctx)
+{
+	ID3D11Texture2D* t = nullptr;
+	if (!g_depth_res || FAILED(reinterpret_cast<ID3D11Resource*>(g_depth_res)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t)))) return false;
+	D3D11_TEXTURE2D_DESC d;
+	t->GetDesc(&d);
+	if (!g_depth_backup || std::memcmp(&d, &g_depth_backup_desc, sizeof d) != 0) {
+		if (g_depth_backup) { g_depth_backup->Release(); g_depth_backup = nullptr; }
+		D3D11_TEXTURE2D_DESC b = d;
+		b.BindFlags = 0; b.CPUAccessFlags = 0; b.MiscFlags = 0; b.Usage = D3D11_USAGE_DEFAULT;
+		if (FAILED(g_dev->CreateTexture2D(&b, nullptr, &g_depth_backup))) {
+			b.BindFlags = d.BindFlags & (D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);   // some drivers want a depth bind for MSAA depth copies
+			if (FAILED(g_dev->CreateTexture2D(&b, nullptr, &g_depth_backup))) { g_depth_backup = nullptr; t->Release(); return false; }
+		}
+		g_depth_backup_desc = d;
+	}
+	ctx->CopyResource(g_depth_backup, t);
+	t->Release();
+	return true;
+}
+void restore_depth(ID3D11DeviceContext* ctx)
+{
+	if (!g_restore_pending) return;
+	g_restore_pending = false;
+	if (g_depth_backup && g_depth_res) ctx->CopyResource(reinterpret_cast<ID3D11Resource*>(g_depth_res), g_depth_backup);
+}
+// per-burst probes (lead 2026-11-28): a small patch of each burst's depth tells DCS's clouds where the burst is; how much
+// cloud DCS finds in front of it is read back a few frames later and the whole burst is dimmed by it.
+std::vector<ProbeRec> g_probe_next, g_probe_drawn;   // computed by impacts_frame (for the next frame) / written this frame
+uint64_t g_probe_frame = ~0ull;
+std::unordered_map<uint64_t, float> g_shot_T;          // burst id -> transmittance of the cloud in front (1 = clear)
+struct ProbeReadback { ID3D11Texture2D* tex = nullptr; D3D11_TEXTURE2D_DESC desc{}; uint64_t frame = 0; std::vector<uint64_t> ids; bool pending = false; };
+ProbeReadback g_rb[4];
+int g_rb_i = 0;
+const int PROBE_MAX = 16;
+float half_to_float(uint16_t h)
+{
+	const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+	float v;
+	if (e == 0) v = std::ldexp(float(m), -24);
+	else if (e == 31) v = m ? NAN : INFINITY;
+	else v = std::ldexp(float(m | 1024), int(e) - 25);
+	return s ? -v : v;
+}
+// copy DCS's cloud amount at each probe, for reading a few frames later
+void probe_copy(ID3D11DeviceContext* ctx)
+{
+	if (g_probe_frame != g_frame || g_cloud_near_frame != g_frame || !g_cloud_near || g_probe_drawn.empty()) return;
+	ID3D11Texture2D* src = nullptr;
+	if (FAILED(reinterpret_cast<ID3D11Resource*>(g_cloud_near)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&src)))) return;
+	D3D11_TEXTURE2D_DESC sd;
+	src->GetDesc(&sd);
+	ProbeReadback& rb = g_rb[g_rb_i];
+	if (rb.pending || sd.SampleDesc.Count != 1 || sd.ArraySize < 1 || sd.Width == 0) { src->Release(); return; }   // still waiting for that slot
+	D3D11_TEXTURE2D_DESC d{UINT(PROBE_MAX * 2), UINT(2 * std::min<UINT>(sd.ArraySize, 4)), 1, 1, sd.Format, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+	if (!rb.tex || std::memcmp(&d, &rb.desc, sizeof d) != 0) {
+		if (rb.tex) { rb.tex->Release(); rb.tex = nullptr; }
+		if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &rb.tex))) { rb.tex = nullptr; src->Release(); return; }
+		rb.desc = d;
+	}
+	const UINT fx = std::max<UINT>(1, g_depth_w / sd.Width), fy = std::max<UINT>(1, g_depth_h / sd.Height);   // 4 at 1920x1080 -> 480x270
+	rb.ids.clear();
+	for (size_t i = 0; i < g_probe_drawn.size() && int(i) < PROBE_MAX; i++) {
+		const ProbeRec& p = g_probe_drawn[i];
+		const UINT qx = std::min<UINT>(UINT(p.x) / fx, sd.Width - 2), qy = std::min<UINT>(UINT(p.y) / fy, sd.Height - 2);
+		for (UINT sl = 0; sl < std::min<UINT>(sd.ArraySize, 4); sl++) {
+			D3D11_BOX box{qx, qy, 0, qx + 2, qy + 2, 1};
+			ctx->CopySubresourceRegion(rb.tex, 0, UINT(i * 2), sl * 2, 0, src, D3D11CalcSubresource(0, sl, sd.MipLevels), &box);
+		}
+		rb.ids.push_back(p.id);
+	}
+	src->Release();
+	rb.frame = g_frame; rb.pending = true;
+	g_rb_i = (g_rb_i + 1) % 4;
+}
+// a few frames later, without waiting: each burst's cloud transmittance, eased in
+void probe_read(ID3D11DeviceContext* ctx)
+{
+	for (auto& rb : g_rb) {
+		if (!rb.pending || !rb.tex || g_frame < rb.frame + 3) continue;
+		D3D11_MAPPED_SUBRESOURCE m;
+		if (ctx->Map(rb.tex, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) continue;
+		const bool f16 = rb.desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || rb.desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS;
+		const UINT rows = rb.desc.Height;
+		const float ease = float(g_icfg["cloud_probe_ease"].d(0.35));
+		for (size_t i = 0; i < rb.ids.size(); i++) {
+			double op = 0; int n = 0;
+			for (UINT y = 0; y < rows; y++)
+				for (UINT x = 0; x < 2; x++) {
+					const unsigned char* px = static_cast<const unsigned char*>(m.pData) + size_t(y) * m.RowPitch + (i * 2 + x) * (f16 ? 8 : 16);
+					float a;
+					if (f16) { uint16_t h; std::memcpy(&h, px + 6, 2); a = half_to_float(h); } else std::memcpy(&a, px + 12, 4);
+					if (std::isfinite(a)) { op += std::clamp(a, 0.0f, 1.0f); n++; }
+				}
+			if (!n) continue;
+			const float T = float(1.0 - op / n);
+			auto it = g_shot_T.find(rb.ids[i]);
+			if (it == g_shot_T.end()) g_shot_T[rb.ids[i]] = T;   // first reading: at once
+			else it->second += (T - it->second) * ease;
+		}
+		ctx->Unmap(rb.tex, 0);
+		rb.pending = false;
+	}
+}
+bool cloud_occlusion_wanted();
+bool impacts_frame(int stage);
+bool cloud_occlusion_wanted()
+{
+	if (g_shots.empty() || !g_icfg_ok || !g_comp_seen_prev || !g_hdr_res || !g_depth_res || g_imp_off) return false;
+	if (g_icfg["cloud_occlusion"].type == mfx::Json::Null ? false : !g_icfg["cloud_occlusion"].b) return false;   // default on
+	return g_icfg["draw_stage"].type == mfx::Json::Str && g_icfg["draw_stage"].str == "hdr_after_clouds";
+}
+// cloud occlusion: the probes go in, and the scene depth is restored, at the right moments of DCS's frame
+bool ov_dispatch(command_list* cmd, uint32_t, uint32_t, uint32_t)
+{
+	const bool occl = cloud_occlusion_wanted() || g_restore_pending;
+	if (!occl || !g_last_queue || cmd != g_last_queue->get_immediate_command_list()) return false;
+	std::lock_guard<std::mutex> lk(g_mx);
+	auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+	if (occl) {
+		if (g_restore_pending) restore_depth(ctx);   // the probes have done their work: DCS's depth back as it was
+		else if (g_early_frame != g_frame && cloud_occlusion_wanted()) {
+			// the moment for the probes
+			ID3D11ShaderResourceView* v[2] = {};
+			ctx->CSGetShaderResources(0, 2, v);
+			bool reads_depth = false;
+			for (int i = 0; i < 2; i++) {
+				if (!v[i]) continue;
+				ID3D11Resource* r = nullptr;
+				v[i]->GetResource(&r);
+				if (r && reinterpret_cast<uint64_t>(r) == g_depth_res) reads_depth = true;
+				if (r) r->Release();
+				v[i]->Release();
+			}
+			bool writes_in = false;
+			if (reads_depth) {
+				ID3D11UnorderedAccessView* u[4] = {};
+				ctx->CSGetUnorderedAccessViews(0, 4, u);
+				for (int i = 0; i < 4; i++) {
+					if (!u[i]) continue;
+					ID3D11Resource* r = nullptr;
+					u[i]->GetResource(&r);
+					if (r && is_cloud_in(reinterpret_cast<uint64_t>(r))) writes_in = true;
+					if (r) r->Release();
+					u[i]->Release();
+				}
+			}
+			if (writes_in) {
+				g_early_frame = g_frame;   // once per frame, drawn or not
+				std::vector<mfx::ImpactsRenderer::Probe> P;
+				const int sz = int(g_icfg["cloud_probe_px"].d(8));
+				for (auto& p : g_probe_next)
+					if (int(P.size()) < PROBE_MAX) P.push_back({p.x, p.y, sz, p.raw});
+				if (!P.empty()) {
+					if (backup_depth(ctx)) {
+						g_restore_pending = true;
+						if (g_ir.probes(ctx, reinterpret_cast<ID3D11Resource*>(g_depth_res), int(g_depth_w), int(g_depth_h), P)) {
+							g_probe_drawn = g_probe_next; g_probe_frame = g_frame;
+						} else restore_depth(ctx);   // nothing written: nothing to undo
+					} else if (g_occl_fail_logged++ < 3) logf("cloud occlusion: could not back up DCS's scene depth - no probes");
+				}
+			}
+		}
+		// where DCS's cloud amount for the probes can be read
+		{
+			ID3D11ShaderResourceView* v[8] = {};
+			ctx->CSGetShaderResources(0, 8, v);
+			bool reads_in = false;
+			for (int i = 0; i < 8; i++) {
+				if (!v[i]) continue;
+				ID3D11Resource* r = nullptr;
+				v[i]->GetResource(&r);
+				if (r && is_cloud_in(reinterpret_cast<uint64_t>(r))) reads_in = true;
+				if (r) r->Release();
+				v[i]->Release();
+			}
+			if (reads_in) {
+				ID3D11UnorderedAccessView* out = nullptr;
+				ctx->CSGetUnorderedAccessViews(0, 1, &out);
+				if (out) {
+					ID3D11Resource* r = nullptr;
+					out->GetResource(&r);
+					if (r && !is_cloud_in(reinterpret_cast<uint64_t>(r))) { g_cloud_near = reinterpret_cast<uint64_t>(r); g_cloud_near_frame = g_frame; }
+					if (r) r->Release();
+					out->Release();
+				}
+			}
+		}
+	}
+	return false;
+}
+
+void ov_before_draw(command_list* cmd)
+{
+	if (!g_last_queue || cmd != g_last_queue->get_immediate_command_list()) return;
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (g_ov_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && g_ov_samples > 1 && g_ov_ds) {
+		g_hdr_draws[g_ov_ds]++;
+		if (g_ov_ds == g_depth_res) g_hdr_ok_frame = g_frame;   // the proper draw point exists this frame (shots or not)
+	}
+
+	if (g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds) {   // (every frame, shots or not: next frame's draw point needs it)
+		if (g_ov_ds == g_depth_res) {
+			g_hdr_scene_seen = true;
+		} else if (g_hdr_scene_seen) {
+			if (g_comp_draws == 0) {
+				restore_depth(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));   // (before DCS's clouds go into the picture)
+				probe_copy(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));      // DCS's cloud amount at our probes
+			}
+			if (g_comp_draws == 0) {   // DCS's cloud resources this frame
+				auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+				ID3D11ShaderResourceView* v[32] = {};
+				ctx->PSGetShaderResources(0, 32, v);
+				g_n_cloud_in[0] = 0;
+				for (int i = 0; i < 32; i++) {
+					if (!v[i]) continue;
+					ID3D11Resource* r = nullptr;
+					v[i]->GetResource(&r);
+					if (r && reinterpret_cast<uint64_t>(r) != g_depth_res && g_n_cloud_in[0] < 8) g_cloud_in[0][g_n_cloud_in[0]++] = reinterpret_cast<uint64_t>(r);
+					if (r) r->Release();
+					v[i]->Release();
+				}
+			}
+			g_comp_draws++;
+		}
+	}
+#ifdef MFX_DEV_TOOLS
+	dev_tools_before_draw(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));
+#endif
+	// at the overlay point (tonemapped scene in the back buffer, before DCS's 2D overlay): exposure + calibration
+	if (!g_calib_this_frame && g_ov_rt && g_ov_rt == g_bb_res && g_ov_ds && g_ov_ds != g_depth_res && g_hdr_res &&
+	    g_icfg["exposure_match"].b && !g_expo_measured_this_frame) {
+		g_expo_measured_this_frame = true;
+		expo_measure(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));
+	}
+	if (g_calib_pending > 0 && !g_calib_this_frame && g_ov_rt && g_ov_rt == g_bb_res && g_ov_ds && g_ov_ds != g_depth_res && g_hdr_res) {
+		g_calib_this_frame = true;
+		calib_capture(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));
+	}
+	if (!g_shots.empty() && g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds == g_depth_res && g_ov_ds != 0 && g_sd_list.size() < 1500) {
+		char b[40];
+		std::snprintf(b, sizeof b, "%s%c%u%s", g_sd_list.empty() ? "" : " ", g_cur_indexed ? 'i' : 'v', g_cur_count,
+		              g_cur_inst > 1 ? ("x" + std::to_string(g_cur_inst)).c_str() : "");
+		g_sd_list += b;
+		g_sd_tok.push_back(std::string(1, g_cur_indexed ? 'i' : 'v') + std::to_string(g_cur_count));
+	}
+	if (g_drawn_this_frame || g_shots.empty() || g_ov_rt == 0) return;
+	const std::string stage = g_icfg["draw_stage"].type == mfx::Json::Str ? g_icfg["draw_stage"].str : "overlay";
+	if (stage == "hdr_after_clouds" && g_comp_seen_prev) {
+		// lead 2026-11-28: drawn before DCS's clouds, our smoke had hard edges against them and switched between in front
+		// of and behind the same cloud as the camera turned. Draw right after the clouds are in the picture, at the first
+		// draw of any kind (often nothing else is drawn into the scene after them) and before contrails and missile smoke.
+		const bool comp_draw = g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds && g_ov_ds != g_depth_res;
+		if (g_hdr_res && g_comp_draws > 0 && g_comp_draws >= g_comp_draws_prev && !comp_draw) {
+			auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+			restore_depth(ctx);   // (normally done already)
+			// refill the probe patches, which DCS's clouds leave without the cloud behind them (before our smoke goes over)
+			if (g_probe_frame == g_frame && !g_probe_drawn.empty() && (g_icfg["cloud_probe_heal"].type == mfx::Json::Null || g_icfg["cloud_probe_heal"].b)) {
+				const int psz = int(g_icfg["cloud_probe_px"].d(8)), m = 2, S = psz + 2 * m + 2;
+				std::vector<mfx::ImpactsRenderer::HealWin> Wn;
+				for (auto& p : g_probe_drawn) {
+					const int x = p.x - m - 1, y = p.y - m - 1;
+					if (x >= 0 && y >= 0 && x + S <= int(g_depth_w) && y + S <= int(g_depth_h) && int(Wn.size()) < PROBE_MAX) Wn.push_back({x, y});
+				}
+				ID3D11Texture2D* hdr = nullptr;
+				reinterpret_cast<ID3D11Resource*>(g_hdr_res)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&hdr));
+				if (hdr) {
+					g_ir.heal_probes(ctx, hdr, S, Wn, [](const char* m2) { logf("%s", m2); });
+					hdr->Release();
+				}
+			}
+			if (!g_drawn_this_frame) {   // into the HDR scene, here (stage 3 needs it bound with the scene depth; else stage 4 binds it)
+				const bool scene_bound = g_ov_rt == g_hdr_res && g_ov_ds == g_depth_res && g_ov_ds != 0;
+				g_drawn_this_frame = impacts_frame(scene_bound ? 3 : 4);
+			}
+			return;
+		}
+		if (g_ov_rt == g_bb_res && g_ov_ds != 0 && g_ov_ds != g_depth_res) g_drawn_this_frame = impacts_frame(1);   // never reached it
+		return;
+	}
+	if (stage == "hdr_n" || stage == "hdr_after_clouds") {   // (hdr_after_clouds without volumetric clouds: as hdr_n)
+		// draw before the hdr_draw_index-th draw into the HDR scene with the scene depth
+		if (g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds == g_depth_res && g_ov_ds != 0) {
+			if (g_sd_target < 0) {
+				// or right after the draw named by hdr_after_draw, found in the previous frame
+				g_sd_target = int(g_icfg["hdr_draw_index"].d(0));
+				const std::string sig = g_icfg["hdr_after_draw"].type == mfx::Json::Str ? g_icfg["hdr_after_draw"].str : "";
+				bool found = false;
+				for (size_t k = 0; !sig.empty() && k < g_sd_tok_prev.size(); k++)
+					if (g_sd_tok_prev[k] == sig) { g_sd_target = int(k) + 1; found = true; break; }
+				static uint64_t warned = 0;
+				if (!sig.empty() && !found && !g_sd_tok_prev.empty() && GetTickCount64() - warned > 10000) {
+					warned = GetTickCount64();
+					logf("impacts: hdr_after_draw '%s' not seen last frame - drawing before #%d", sig.c_str(), g_sd_target);
+				}
+			}
+			if (g_hdr_sd_draws >= g_sd_target) {
+				g_drawn_this_frame = impacts_frame(3);
+				if (g_drawn_this_frame) { const size_t k = g_sd_list.rfind(' '); g_sd_list.insert(k == std::string::npos ? 0 : k + 1, "*"); }
+			}
+			g_hdr_sd_draws++;
+			return;
+		}
+		// the scene was finished before our turn: draw into it now - once as many scene draws as last frame have happened,
+		// so a stray draw cannot pull us in early
+		if (g_hdr_res && g_hdr_sd_draws > 0 && g_sd_target >= g_hdr_sd_draws && g_hdr_sd_draws >= int(g_sd_tok_prev.size())) {
+			g_drawn_this_frame = impacts_frame(4);
+			if (g_drawn_this_frame) g_sd_list += " *end";
+			return;
+		}
+		if (g_ov_rt == g_bb_res && g_ov_ds != 0 && g_ov_ds != g_depth_res) g_drawn_this_frame = impacts_frame(1);
+		return;
+	}
+	if (stage == "hdr_mid") {
+		// before the first draw of the hdr_mid_bind-th binding of the HDR scene with the scene depth (older draw point)
+		if (g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds == g_depth_res && g_hdr_sd_binds >= int(g_icfg["hdr_mid_bind"].d(2))) {
+			g_drawn_this_frame = impacts_frame(3);
+			return;
+		}
+		if (g_ov_rt == g_bb_res && g_ov_ds != 0 && g_ov_ds != g_depth_res) g_drawn_this_frame = impacts_frame(1);
+		return;
+	}
+	if (stage == "hdr_late") {
+		// after hdr_late_after full-screen draws into the HDR scene (older draw point); if the frame never gets there, the
+		// overlay point below draws us instead
+		const int after = int(g_icfg["hdr_late_after"].d(2));
+		if (g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds == 0) {   // one of those full-screen draws: after `after` of them, before the next
+			if (g_hdr_nodepth_draws >= after) g_drawn_this_frame = impacts_frame(4);
+			g_hdr_nodepth_draws++;
+			return;
+		}
+		if (g_hdr_res && g_ov_rt != g_hdr_res && g_hdr_nodepth_draws >= after) {
+			g_drawn_this_frame = impacts_frame(4);
+			return;
+		}
+		if (g_ov_rt == g_bb_res && g_ov_ds != 0 && g_ov_ds != g_depth_res) g_drawn_this_frame = impacts_frame(1);
+		return;
+	}
+	if (stage == "hdr") {
+		// first draw into a 16-bit float HDR target against the scene depth (trace event 99: forward passes, before the
+		// cockpit glass / HUD). Colours are LDR display values scaled by hdr_gain until calibrated against DCS's tonemap.
+		if (g_ov_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && g_ov_ds == g_depth_res && g_ov_ds != 0)
+			g_drawn_this_frame = impacts_frame(3);
+		return;
+	}
+	if (stage != "overlay" || g_ov_rt != g_bb_res || g_ov_ds == 0 || g_ov_ds == g_depth_res) return;
+	g_drawn_this_frame = impacts_frame(1);
+}
+bool ov_draw(command_list* c, uint32_t n, uint32_t inst, uint32_t, uint32_t) { g_cur_count = n; g_cur_inst = inst; g_cur_indexed = false; ov_before_draw(c); return false; }
+bool ov_draw_indexed(command_list* c, uint32_t n, uint32_t inst, uint32_t, int32_t, uint32_t) { g_cur_count = n; g_cur_inst = inst; g_cur_indexed = true; ov_before_draw(c); return false; }
+
+void calib_capture(ID3D11DeviceContext* ctx)
+{
+	if (!g_dev) return;
+	CreateDirectoryW((g_base + L"calib").c_str(), nullptr);
+	SYSTEMTIME st;
+	GetLocalTime(&st);
+	wchar_t stem[96];
+	swprintf(stem, 96, L"calib\\%02d%02d%02d_%03d_", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+	ID3D11Texture2D *hdr = nullptr, *bb = native_back_buffer(g_last_sc);
+	reinterpret_cast<ID3D11Resource*>(g_hdr_res)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&hdr));
+	std::vector<float> fh, fl;
+	uint32_t hw = 0, hh = 0, lw = 0, lh = 0;
+	DXGI_FORMAT hf = DXGI_FORMAT_UNKNOWN, lf = DXGI_FORMAT_UNKNOWN;
+	bool ok_h = hdr && read_color4(ctx, hdr, fh, hw, hh, hf);
+	bool ok_l = bb && read_color4(ctx, bb, fl, lw, lh, lf);
+	if (ok_h) write_file(g_base + stem + L"hdr.f32x4", fh.data(), fh.size() * 4);
+	if (ok_l) write_file(g_base + stem + L"ldr.f32x4", fl.data(), fl.size() * 4);
+	char meta[600];
+	std::snprintf(meta, sizeof meta, "{\"hdr\": {\"ok\": %s, \"w\": %u, \"h\": %u, \"dxgi_format\": %d}, \"ldr\": {\"ok\": %s, \"w\": %u, \"h\": %u, \"dxgi_format\": %d}, "
+	              "\"lua_t\": %.4f, \"frame\": %llu, \"impacts_active\": %u, \"draw_stage\": %d}\n",
+	              ok_h ? "true" : "false", hw, hh, int(hf), ok_l ? "true" : "false", lw, lh, int(lf), g_cam.t, (unsigned long long)g_frame,
+	              unsigned(g_shots.size()), g_draw_stage_used);
+	write_file(g_base + stem + L"meta.json", meta, std::strlen(meta));
+	rel(hdr); rel(bb);
+	g_calib_pending--;
+	g_calib_done++;
+	logf("calib: capture %ls (hdr %s %ux%u fmt %d, ldr %s fmt %d)", stem, ok_h ? "ok" : "FAILED", hw, hh, int(hf), ok_l ? "ok" : "FAILED", int(lf));
+}
+
+void on_reshade_present(effect_runtime*)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	g_rp_seen = true;
+	// fallback only when the proper draw point has not worked for ~2 s (a renderer without that pass): a single missed
+	// frame skips drawing instead of flashing the impacts over everything
+	if (!g_drawn_this_frame && g_frame - g_hdr_ok_frame > 240 && impacts_frame(2)) {   // before a capture, so captures show our impacts
+		static uint64_t last_log = 0;
+		const uint64_t now = GetTickCount64();
+		if (now - last_log > 5000) {   // it draws over everything (no depth, no tone curve): it should never be needed
+			last_log = now;
+			logf("impacts: FALLBACK - drew at Present over everything (the HDR scene was not recognised this frame: scene depth %llx)",
+			     (unsigned long long)g_depth_res);
+		}
+	}
+#ifdef MFX_DEV_TOOLS
+	if (g_last_sc) dev_tools_present(g_last_sc);
+#endif
+	if (g_cap.active && g_cap.frames_left > 0 && g_dev && g_last_queue && g_last_sc) capture_frame(g_last_queue, g_last_sc, true);
+	if (g_restore_pending && g_last_queue) restore_depth(reinterpret_cast<ID3D11DeviceContext*>(g_last_queue->get_immediate_command_list()->get_native()));
+	if (g_last_queue) probe_read(reinterpret_cast<ID3D11DeviceContext*>(g_last_queue->get_immediate_command_list()->get_native()));
+	g_drawn_this_frame = false;   // next frame starts fresh
+	g_hdr_nodepth_draws = 0;
+	g_hdr_sd_binds = 0;
+	g_hdr_sd_draws = 0;
+	g_sd_list_prev.swap(g_sd_list);
+	g_sd_list.clear();
+	g_comp_seen_prev = g_comp_draws > 0;
+	g_comp_draws_prev = g_comp_draws;
+	g_comp_draws = 0;
+	if (g_n_cloud_in[0]) {   // keep the last three frames'
+		std::memcpy(g_cloud_in[2], g_cloud_in[1], sizeof g_cloud_in[0]); g_n_cloud_in[2] = g_n_cloud_in[1];
+		std::memcpy(g_cloud_in[1], g_cloud_in[0], sizeof g_cloud_in[0]); g_n_cloud_in[1] = g_n_cloud_in[0]; g_n_cloud_in[0] = 0;
+	}
+	g_hdr_scene_seen = false;
+	g_sd_tok_prev.swap(g_sd_tok);
+	g_sd_tok.clear();
+	g_sd_target = -1;
+	{
+		static uint64_t last = 0;
+		if (!g_shots.empty() && GetTickCount64() - last >= 1000) {
+			last = GetTickCount64();
+			std::string dl;   // the depths DCS's HDR scene drew with last frame (night uses other buffers than day)
+			for (auto& [res, n] : g_hdr_draws_prev) {
+				char b[120];
+				auto it = g_tex_info.find(res);
+				if (it != g_tex_info.end())
+					std::snprintf(b, sizeof b, " %llx=%u(%ux%u fmt %u x%u)", (unsigned long long)res, n, it->second.w, it->second.h, it->second.fmt, it->second.samples);
+				else
+					std::snprintf(b, sizeof b, " %llx=%u(unknown)", (unsigned long long)res, n);
+				dl += b;
+			}
+			logf("hdr scene draws: %s | hdr depths:%s | chosen %llx", g_sd_list_prev.c_str(), dl.c_str(), (unsigned long long)g_depth_res);
+		}
+	}
+	g_calib_this_frame = false;
+	g_expo_measured_this_frame = false;
+}
+
+// ---------------------------------------------------------------- frame trace (where does DCS draw its HUD?)
+// For one frame: every render-target / depth binding (with each colour target's size and format), how many draws
+// ran under it, and clears. Registered under the loader's module only while tracing (the loader's own bind thunk
+// forwards just the depth view, and changing that needs a DCS restart). Trigger: file bin\missile_fx\trace_frame.
+struct TraceEv { char kind; uint64_t rt0, ds; uint32_t w, h, fmt, samples, n_rt, draws; };
+std::vector<TraceEv> g_trace;
+int g_trace_state = 0;   // 0 idle, 1 armed (start at next present), 2 recording
+bool g_trace_registered = false;
+void trace_write();
+
+void t_bind(command_list*, uint32_t count, const resource_view* rtvs, resource_view dsv)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (g_trace_state != 2 || g_trace.size() > 20000) return;
+	TraceEv e{'B', 0, native_dsv_resource(dsv.handle), 0, 0, 0, 0, count, 0};
+	if (count > 0 && rtvs && rtvs[0].handle) {
+		ID3D11Resource* r = nullptr;
+		reinterpret_cast<ID3D11View*>(rtvs[0].handle)->GetResource(&r);
+		if (r) {
+			e.rt0 = reinterpret_cast<uint64_t>(r);
+			ID3D11Texture2D* t = nullptr;
+			if (SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t)))) {
+				D3D11_TEXTURE2D_DESC d; t->GetDesc(&d); e.w = d.Width; e.h = d.Height; e.fmt = d.Format; e.samples = d.SampleDesc.Count; t->Release();
+			}
+			r->Release();
+		}
+	}
+	g_trace.push_back(e);
+}
+void t_draw_count()
+{
+	if (g_trace_state != 2 || g_trace.empty()) return;
+	g_trace.back().draws++;
+}
+bool t_draw(command_list*, uint32_t, uint32_t, uint32_t, uint32_t) { std::lock_guard<std::mutex> lk(g_mx); t_draw_count(); return false; }
+bool t_draw_indexed(command_list*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { std::lock_guard<std::mutex> lk(g_mx); t_draw_count(); return false; }
+bool t_clear_rt(command_list*, resource_view rtv, const float*, uint32_t, const rect*)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (g_trace_state != 2) return false;
+	ID3D11Resource* r = nullptr;
+	if (rtv.handle) reinterpret_cast<ID3D11View*>(rtv.handle)->GetResource(&r);
+	g_trace.push_back({'C', reinterpret_cast<uint64_t>(r), 0, 0, 0, 0, 0, 0, 0});
+	if (r) r->Release();
+	return false;
+}
+
+void trace_register(bool on);
+
+void register_late_present()
+{
+	HMODULE rs = reshade::internal::get_reshade_module_handle();
+	g_loader_mod = GetModuleHandleW(L"mfx_loader.addon64");
+	if (!rs || !g_loader_mod) { logf("late present: ReShade or loader module not found - capturing at present"); return; }
+	g_reg = reinterpret_cast<RegFn>(reinterpret_cast<void*>(GetProcAddress(rs, "ReShadeRegisterEventForAddon")));
+	g_unreg = reinterpret_cast<RegFn>(reinterpret_cast<void*>(GetProcAddress(rs, "ReShadeUnregisterEventForAddon")));
+	if (!g_reg || !g_unreg) { logf("late present: register exports missing - capturing at present"); return; }
+	g_reg(g_loader_mod, reshade::addon_event::reshade_present, reinterpret_cast<void*>(&on_reshade_present));
+	g_rp_registered = true;
+	g_reg(g_loader_mod, reshade::addon_event::bind_render_targets_and_depth_stencil, reinterpret_cast<void*>(&ov_bind));
+	g_reg(g_loader_mod, reshade::addon_event::draw, reinterpret_cast<void*>(&ov_draw));
+	g_reg(g_loader_mod, reshade::addon_event::draw_indexed, reinterpret_cast<void*>(&ov_draw_indexed));
+	g_reg(g_loader_mod, reshade::addon_event::dispatch, reinterpret_cast<void*>(&ov_dispatch));
+	g_ov_registered = true;
+	logf("late present: registered reshade_present (captures after every add-on has drawn)");
+}
+
+void trace_register(bool on)
+{
+	if (!g_reg || !g_unreg || !g_loader_mod || on == g_trace_registered) return;
+	auto f = on ? g_reg : g_unreg;
+	f(g_loader_mod, reshade::addon_event::bind_render_targets_and_depth_stencil, reinterpret_cast<void*>(&t_bind));
+	f(g_loader_mod, reshade::addon_event::draw, reinterpret_cast<void*>(&t_draw));
+	f(g_loader_mod, reshade::addon_event::draw_indexed, reinterpret_cast<void*>(&t_draw_indexed));
+	f(g_loader_mod, reshade::addon_event::clear_render_target_view, reinterpret_cast<void*>(&t_clear_rt));
+	g_trace_registered = on;
+}
+
+void trace_write()
+{
+	SYSTEMTIME st;
+	GetLocalTime(&st);
+	wchar_t name[64];
+	swprintf(name, 64, L"trace_%02d%02d%02d.txt", st.wHour, st.wMinute, st.wSecond);
+	std::string out = "# one frame: B = render targets bound (rt0 resource, size, DXGI format, samples, #RTs, depth resource) "
+	                  "and the draws under it; C = clear of a render target. Back buffer and scene depth for reference.\n";
+	char b[256];
+	std::snprintf(b, sizeof b, "back buffer %ux%u, scene depth %llx, main view vfov from DCS\n", g_bb_w, g_bb_h, (unsigned long long)g_depth_res);
+	out += b;
+	for (size_t i = 0; i < g_trace.size(); i++) {
+		auto& e = g_trace[i];
+		if (e.kind == 'B')
+			std::snprintf(b, sizeof b, "%5u B rt0 %llx %4ux%-4u fmt %2u x%u nRT %u  ds %llx%s  draws %u\n", unsigned(i), (unsigned long long)e.rt0, e.w, e.h,
+			              e.fmt, e.samples, e.n_rt, (unsigned long long)e.ds, e.ds == g_depth_res ? " (SCENE DEPTH)" : "", e.draws);
+		else
+			std::snprintf(b, sizeof b, "%5u C rt %llx\n", unsigned(i), (unsigned long long)e.rt0);
+		out += b;
+	}
+	write_file(g_base + name, out.data(), out.size());
+	logf("trace: %u events written to %ls", unsigned(g_trace.size()), name);
+}
+
+void unregister_late_present()
+{
+	trace_register(false);
+	if (g_ov_registered && g_unreg) {
+		g_unreg(g_loader_mod, reshade::addon_event::bind_render_targets_and_depth_stencil, reinterpret_cast<void*>(&ov_bind));
+		g_unreg(g_loader_mod, reshade::addon_event::draw, reinterpret_cast<void*>(&ov_draw));
+		g_unreg(g_loader_mod, reshade::addon_event::draw_indexed, reinterpret_cast<void*>(&ov_draw_indexed));
+		g_unreg(g_loader_mod, reshade::addon_event::dispatch, reinterpret_cast<void*>(&ov_dispatch));
+		g_ov_registered = false;
+	}
+	if (g_rp_registered && g_unreg) g_unreg(g_loader_mod, reshade::addon_event::reshade_present, reinterpret_cast<void*>(&on_reshade_present));
+	g_rp_registered = false;
+}
+
+void start_capture(int frames, const char* reason)
+{
+	if (g_cap.active || g_captures_done >= MAX_CAPTURES || !g_dev) return;
+	SYSTEMTIME st;
+	GetLocalTime(&st);
+	wchar_t name[64];
+	swprintf(name, 64, L"captures\\%04d%02d%02d_%02d%02d%02d_%d\\", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, g_captures_done);
+	CreateDirectoryW((g_base + L"captures").c_str(), nullptr);
+	g_cap.dir = g_base + name;
+	CreateDirectoryW(g_cap.dir.c_str(), nullptr);
+	g_cap.frames_left = std::clamp(frames, 1, 8);
+	g_cap.seq = 0;
+	g_cap.want_clear_copy = false;
+	g_cap.clear_for = -1;
+	g_cap.clear_armed_frame = g_frame;   // reused as "capture armed at" for the late-present fallback
+	g_cap.active = true;
+	g_cap.reason = reason;
+	g_captures_done++;
+	logf("capture started (%s): %d frame(s) -> %ls", reason, g_cap.frames_left, g_cap.dir.c_str());
+}
+
+// ---------------------------------------------------------------- learning / watching camera buffers
+void scan_learn(uint64_t res, const unsigned char* data, uint64_t base_off, uint64_t n)
+{
+	if (n < 64 || !g_cam_ok) return;
+	for (uint64_t o = 0; o + 64 <= n; o += 16) {
+		const float* m = reinterpret_cast<const float*>(data + o);
+		mfx::ProjInfo pi;
+		if (mfx::test_proj(m, g_aspect, pi)) {
+			Cand& c = g_cands[{res, uint32_t(base_off + o), 0}];
+			c.hits++; c.lay = pi.lay; c.vfov = 2 * std::atan(pi.tan_half_v) * 57.29578f; c.near_m = pi.near_m;
+		}
+		mfx::ViewInfo vi;
+		if (mfx::test_view(m, g_cam, vi)) {
+			Cand& c = g_cands[{res, uint32_t(base_off + o), 1}];
+			c.hits++; c.lay = vi.lay; c.perm = vi.perm;
+		}
+	}
+}
+
+bool watched(uint64_t res)
+{
+	for (auto& c : g_cambufs) if (c.res == res) return true;
+	return false;
+}
+
+void on_buffer_bytes(uint64_t res, const unsigned char* src, uint64_t off, uint64_t n)
+{
+	if (!src || n == 0) return;
+	const bool learning = g_learn_left > 0 && g_cam_ok;
+	if (!learning && !watched(res)) return;
+	n = std::min<uint64_t>(n, MAX_CB);
+	std::vector<unsigned char> local(src, src + n);  // one sequential read of (possibly write-combined) memory
+	if (learning) scan_learn(res, local.data(), off, n);
+	bool any = false;
+	for (auto& cb : g_cambufs) {
+		if (cb.res != res) continue;
+		any = true;
+		cb.last_frame = g_frame;
+		cb.writes++;
+		if (cb.off < off || cb.off + 64 > off + n) continue;  // this write does not cover the matrix
+		const uint32_t rel_off = uint32_t(cb.off - off);
+		const float* m = reinterpret_cast<const float*>(local.data() + rel_off);
+		MainSnap& ms = cb.kind ? g_main_view : g_main_proj;
+		if (ms.ok) continue;
+		mfx::ProjInfo pi;
+		mfx::ViewInfo vi;
+		bool match = cb.kind ? (g_cam_ok && mfx::test_view(m, g_cam, vi, 0.99f)) : mfx::test_proj(m, g_aspect, pi);
+		// DCS writes several 16:9 projections per frame: the main view, and (seen banked in the cockpit, 2026-11-24) a
+		// ~127 deg pass with its own rotation that was sometimes written FIRST. The main view's rotation (128 bytes
+		// before its projection, rows right/up/forward) equals the Lua world camera exactly: require that.
+		if (match && cb.kind == 0) {
+			if (rel_off < 128 || !g_cam_ok) match = false;
+			else {
+				const float* R = reinterpret_cast<const float*>(local.data() + rel_off - 128);
+				const double* ref[3] = {g_cam.right, g_cam.up, g_cam.fwd};
+				for (int r = 0; r < 3 && match; r++)
+					match = R[4 * r] * ref[r][0] + R[4 * r + 1] * ref[r][1] + R[4 * r + 2] * ref[r][2] > 0.995;
+				if (!match) g_rejected_proj++;
+			}
+		}
+		if (match) { ms.ok = true; ms.res = res; ms.off = rel_off; ms.bytes = local; }
+	}
+	if (any && g_snaps.size() < 16) g_snaps.push_back({res, g_snap_order++, std::move(local)});
+}
+
+void finish_learning()
+{
+	// projections (screen aspect) and Lua-matching views (identity permutation) are chosen independently
+	std::vector<CamBuf> projs, views;
+	for (auto& [k, c] : g_cands) {
+		if (k.kind == 1 && c.perm != 0) continue;
+		(k.kind ? views : projs).push_back({k.res, k.off, k.kind, c.lay, c.perm, c.hits, g_frame, 0});
+	}
+	auto by_hits = [](const CamBuf& a, const CamBuf& b) { return a.hits > b.hits; };
+	std::sort(projs.begin(), projs.end(), by_hits);
+	std::sort(views.begin(), views.end(), by_hits);
+
+	logf("learning round %d: %u candidates (%u projections, %u Lua-matching views)", g_learn_round, unsigned(g_cands.size()),
+	     unsigned(projs.size()), unsigned(views.size()));
+	std::vector<std::pair<uint32_t, std::string>> lines;
+	for (auto& [k, c] : g_cands) {
+		char b[200];
+		if (k.kind == 0) std::snprintf(b, sizeof b, "  proj %llx+%u lay %d: %u hits, vfov %.2f near %.4f", (unsigned long long)k.res, k.off, c.lay, c.hits, c.vfov, c.near_m);
+		else std::snprintf(b, sizeof b, "  view %llx+%u lay %d perm %d: %u hits", (unsigned long long)k.res, k.off, c.lay, c.perm, c.hits);
+		lines.push_back({c.hits, b});
+	}
+	std::sort(lines.begin(), lines.end(), [](auto& a, auto& b) { return a.first > b.first; });
+	for (size_t i = 0; i < lines.size() && i < 24; i++) logf("%s", lines[i].second.c_str());
+
+	g_cambufs.clear();
+	// the main view's projection is enough: DCS keeps the view rotation 128 bytes before it in the same buffer
+	// (rows right, up, forward - docs/CAMERA.md section 0). Requiring a Lua-matching view as well made learning fail
+	// in external views (2026-11-24 AIM-54 captures had no camera buffer).
+	if (!projs.empty()) {
+		for (auto* list : {&projs, &views}) {
+			const uint32_t best = (*list)[0].hits;
+			for (size_t i = 0; i < list->size() && i < 6; i++)
+				if ((*list)[i].hits * 4 >= best) g_cambufs.push_back((*list)[i]);
+		}
+		for (auto& c : g_cambufs)
+			logf("watching %s %llx+%u (lay %d perm %d, %u hits)", c.kind ? "view" : "proj", (unsigned long long)c.res, c.off, c.lay, c.perm, c.hits);
+	} else {
+		if (g_learn_round % 60 == 0) logf("no camera buffer found this round - relearning in %d frames (logged every 60th round)", RELEARN_AFTER);
+	}
+	g_cands.clear();
+	g_st = Stats{};
+}
+
+// per-frame analysis of the camera-buffer snapshots: jitter terms, position candidates
+void analyse_frame()
+{
+	g_st.frames++;
+	mfx::ViewInfo vi;
+	if (g_main_view.ok) {
+		g_st.view_found++;
+		if (g_cam_ok && mfx::test_view(reinterpret_cast<const float*>(g_main_view.bytes.data() + g_main_view.off), g_cam, vi, 0.9999f))
+			g_st.lua_matches_view++;
+	}
+	mfx::ProjInfo pi;
+	if (!g_main_proj.ok || !mfx::test_proj(reinterpret_cast<const float*>(g_main_proj.bytes.data() + g_main_proj.off), g_aspect, pi)) return;
+	g_st.main_found++;
+	g_st.vfov = 2 * std::atan(pi.tan_half_v) * 57.29578f;
+	g_st.near_m = pi.near_m;
+	g_st.aspect = pi.aspect;
+	for (int i = 0; i < 4; i++) {
+		g_st.off_min[i] = std::min(g_st.off_min[i], pi.off[i]);
+		g_st.off_max[i] = std::max(g_st.off_max[i], pi.off[i]);
+		if (g_st.have_last && pi.off[i] != g_st.off_last[i]) g_st.off_changes[i]++;
+		g_st.off_last[i] = pi.off[i];
+	}
+	g_st.have_last = true;
+
+	if (!g_cam_ok) return;
+	const MainSnap* src[2] = {&g_main_proj, &g_main_view};
+	for (int b = 0; b < 2; b++) {
+		if (!src[b]->ok) continue;
+		auto& P = g_st.pos[b];
+		const std::vector<unsigned char>& by = src[b]->bytes;
+		const size_t n = by.size();
+		if (P.res != src[b]->res || P.f3.size() != n / 4) {
+			P.res = src[b]->res;
+			P.f3.assign(n / 4, 0); P.f3e.assign(n / 4, 0);
+			P.d3.assign(n / 8, 0); P.d3e.assign(n / 8, 0);
+		}
+		for (size_t o = 0; o + 12 <= n; o += 4) {
+			const double e = mfx::match_pos_f3(by.data() + o, g_cam, 10.0);
+			if (e >= 0) { P.f3[o / 4]++; P.f3e[o / 4] += e; }
+		}
+		for (size_t o = 0; o + 24 <= n; o += 8) {
+			const double e = mfx::match_pos_d3(by.data() + o, g_cam, 10.0);
+			if (e >= 0) { P.d3[o / 8]++; P.d3e[o / 8] += e; }
+		}
+	}
+}
+
+void report_stats()
+{
+	char b[1024];
+	int nb = std::snprintf(b, sizeof b,
+	                       "stats %d frames: main projection found %d, vfov %.2f near %.4f aspect %.4f; main view found %d, ==Lua(0.9999) %d; "
+	                       "off-centre terms m2/m6/m8/m9 min..max (changes): ",
+	                       g_st.frames, g_st.main_found, g_st.vfov, g_st.near_m, g_st.aspect, g_st.view_found, g_st.lua_matches_view);
+	for (int i = 0; i < 4 && nb < int(sizeof b); i++)
+		nb += std::snprintf(b + nb, sizeof b - nb, "%.3g..%.3g (%d) ", g_st.off_min[i], g_st.off_max[i], g_st.off_changes[i]);
+	std::string pos;
+	const uint32_t need = uint32_t(std::max(g_st.main_found, g_st.view_found)) / 2;
+	for (int b = 0; b < 2; b++) {
+		const auto& P = g_st.pos[b];
+		const char* where = b ? "view buf" : "proj buf";
+		for (size_t i = 0; i < P.f3.size(); i++)
+			if (P.f3[i] > need && P.f3[i] > 0) {
+				char p[128];
+				std::snprintf(p, sizeof p, "%s f3@+%u (%u hits, mean err %.2f m) ", where, unsigned(i * 4), P.f3[i], P.f3e[i] / P.f3[i]);
+				pos += p;
+			}
+		for (size_t i = 0; i < P.d3.size(); i++)
+			if (P.d3[i] > need && P.d3[i] > 0) {
+				char p[128];
+				std::snprintf(p, sizeof p, "%s d3@+%u (%u hits, mean err %.2f m) ", where, unsigned(i * 8), P.d3[i], P.d3e[i] / P.d3[i]);
+				pos += p;
+			}
+	}
+	g_stats_line = std::string(b) + "; camera position in buffer: " + (pos.empty() ? "none within 10 m" : pos);
+	logf("%s", g_stats_line.c_str());
+	g_st = Stats{};
+}
+
+uint64_t g_frames_at_last = 0;
+double g_fps = 0;
+
+void write_status()
+{
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	if (g_qpc_last.QuadPart) g_fps = double(g_frame - g_frames_at_last) * g_qpf.QuadPart / double(now.QuadPart - g_qpc_last.QuadPart);
+	g_qpc_last = now;
+	g_frames_at_last = g_frame;
+	std::string s;
+	char b[1024];
+	std::snprintf(b, sizeof b, "build: %s\nframe: %llu  fps: %.1f\nback buffer: %ux%u\nlua camera: %s (updates %u, t %.2f)\nlearning: %s (round %d)\n",
+	              BUILD, (unsigned long long)g_frame, g_fps, g_bb_w, g_bb_h, g_cam_ok ? "live" : "NOT AVAILABLE", g_cam.updates, g_cam.t,
+	              g_learn_left > 0 ? "in progress" : "done", g_learn_round);
+	s += b;
+	for (auto& c : g_cambufs) {
+		std::snprintf(b, sizeof b, "watching %s %llx+%u: writes %u, last write frame %llu\n", c.kind ? "view" : "proj",
+		              (unsigned long long)c.res, c.off, c.writes, (unsigned long long)c.last_frame);
+		s += b;
+	}
+	std::snprintf(b, sizeof b, "scene depth: %llx %ux%u fmt %u samples %u, %u draws last frame, in-flight frames %d\ncaptures: %d (auto %s)\n",
+	              (unsigned long long)g_depth_res, g_depth_w, g_depth_h, g_depth_fmt, g_depth_samples, g_depth_draws, g_inflight_frames,
+	              g_captures_done, g_auto_done ? "done" : "pending");
+	s += b;
+	s += g_stats_line + "\n";
+	std::snprintf(b, sizeof b, "impacts: config %s, %u active shot(s), CPU %.2f ms, GPU %.2f ms, vfov %.1f, %u tubes %u blobs (%u culled), %u tile entries, %u busy tiles, max %u per tile, depth %s%s%s\nlast test detonation: %s\n",
+	              g_icfg_ok ? "loaded" : "MISSING", unsigned(g_shots.size()), g_imp_ms, g_ir.gpu_ms, g_imp_vfov, unsigned(g_imp_tubes), unsigned(g_imp_blobs),
+	              unsigned(g_imp_culled), unsigned(g_imp_entries), unsigned(g_imp_busy), unsigned(g_imp_max_tile),
+	              g_ir.depth_path.empty() ? "-" : g_ir.depth_path.c_str(), g_imp_off ? ", OFF (impacts_off)" : "",
+	              g_imp_debug ? ", DEBUG tiles" : "", g_imp_last.c_str());
+	s += b;
+	std::snprintf(b, sizeof b, "DCS exposure (measured): %.3f from %d samples%s\n", g_exposure, g_expo_samples, g_expo_failed ? " (FAILED)" : "");
+	s += b;
+	if (g_sun.ok) std::snprintf(b, sizeof b, "sun (from the mission): elevation %.1f, azimuth %.1f%s\n", g_sun.el, g_sun.az, GetTickCount64() - g_sun.tick > 10000 ? " (stale: fixed sun in use)" : "");
+	else std::snprintf(b, sizeof b, "sun: no mission data from the hook - the configured fixed sun\n");
+	s += b;
+	std::snprintf(b, sizeof b, "sky (measured in DCS's picture): %.4f %.4f %.4f from %d points%s\n", g_sky.r, g_sky.g, g_sky.b, g_sky.n,
+	              g_sky.ok && GetTickCount64() - g_sky.tick < 5000 ? "" : " (none recently)");
+	s += b;
+	std::snprintf(b, sizeof b, "camera: %s (%u UDP packets); our depth written last draw: %s\n", g_cam_source, unsigned(g_udp_updates), g_ir.depth_written ? "yes" : "no");
+	s += b;
+	std::snprintf(b, sizeof b, "impacts draw stage last frame: %s\n", g_draw_stage_used == 1 ? "before DCS's 2D overlay" : (g_draw_stage_used == 2 ? "at Present (over everything)" : (g_draw_stage_used == 3 ? "into DCS's HDR scene (before cockpit glass / HUD)" : (g_draw_stage_used == 4 ? "into DCS's HDR scene after its clouds" : "-"))));
+	s += b;
+	std::snprintf(b, sizeof b, "16:9 projections rejected (rotation is not the world camera's): %llu\n", (unsigned long long)g_rejected_proj);
+	s += b;
+	{   // cloud occlusion: active?, probes written in the last frame that had any, each burst's cloud in front
+		std::string tl;
+		for (auto& [id, T] : g_shot_T) { char t[32]; std::snprintf(t, sizeof t, " #%llu=%.2f", (unsigned long long)id, T); tl += t; }
+		std::snprintf(b, sizeof b, "cloud occlusion: %s, %u probes in frame %llu; transmittance of the cloud in front of each burst (1 = clear):",
+		              cloud_occlusion_wanted() ? "active" : "inactive (off, no bursts, or no DCS volumetric clouds)", unsigned(g_probe_drawn.size()),
+		              (unsigned long long)(g_probe_frame == ~0ull ? 0 : g_probe_frame));
+		s += b; s += tl.empty() ? " -" : tl; s += "\n";
+	}
+	write_file(g_base + L"status.txt", s.data(), s.size());
+}
+
+// uses only data cached at bind time: never calls into a view/resource DCS may have released since
+void choose_depth()
+{
+	uint64_t best = 0;
+	uint32_t best_n = 0;
+	for (auto& [res, n] : g_draws_prev) {
+		if (n <= best_n) continue;
+		auto it = g_tex_info.find(res);
+		if (it == g_tex_info.end() || it->second.w != g_bb_w || it->second.h != g_bb_h) continue;
+		best = res; best_n = n;
+	}
+	{   // the HDR scene's own depth wins whenever there is one; of several, the one most used over the whole frame
+		// (some cloud presets: mfx_math.hpp pick_hdr_depth)
+		uint32_t fn = 0;
+		const uint64_t hb = mfx::pick_hdr_depth(g_hdr_draws_prev, g_draws_prev, [](uint64_t res) {
+			auto it = g_tex_info.find(res);
+			return it != g_tex_info.end() && it->second.w == g_bb_w && it->second.h == g_bb_h;
+		}, 3, &fn);
+		if (hb) {
+			best = hb;
+			best_n = std::max<uint32_t>(fn, 20);   // its whole-frame draws (passes the check below)
+		}
+	}
+	g_depth_top.clear();
+	for (auto& [res, n] : g_draws_prev) {
+		auto it = g_tex_info.find(res);
+		if (n >= 5 && it != g_tex_info.end() && it->second.w == g_bb_w && it->second.h == g_bb_h) g_depth_top.push_back({res, n});
+	}
+	std::sort(g_depth_top.begin(), g_depth_top.end(), [](auto& a, auto& b) { return a.second > b.second; });
+	if (g_depth_top.size() > 3) g_depth_top.resize(3);
+	if (best_n < 20) { g_depth_draws = best_n; return; }
+	const TexInfo& d = g_tex_info[best];
+	if (best != g_depth_res)
+		logf("scene depth: %llx (%ux%u fmt %u samples %u, %u draws)", (unsigned long long)best, d.w, d.h, d.fmt, d.samples, best_n);
+	g_depth_res = best; g_depth_draws = best_n;
+	g_depth_w = d.w; g_depth_h = d.h; g_depth_fmt = d.fmt; g_depth_samples = d.samples;
+}
+
+// ---------------------------------------------------------------- core API
+bool c_init(const mfx::Host* h)
+{
+	g_host = *h;
+	g_base = h->base_dir;
+	g_log = _wfopen((g_base + L"mfx.log").c_str(), L"a");
+	QueryPerformanceFrequency(&g_qpf);
+	logf("---- %s loaded; device %p swapchain %p", BUILD, static_cast<void*>(h->device), static_cast<void*>(h->swapchain));
+	g_dev = nullptr;          // adopted from the presenting swapchain at the first Present
+	g_host.device = nullptr;
+	register_late_present();
+	return true;
+}
+
+void c_shutdown()
+{
+	g_pending.clear();   // waits for any burst still being simulated: no worker may outlive this DLL
+	g_lw.stop();   // joins the lighting worker
+#ifdef MFX_DEV_TOOLS
+	dev_tools_shutdown();
+#endif
+	unregister_late_present();  // before taking the lock: the callback takes it too
+	std::lock_guard<std::mutex> lk(g_mx);
+	g_depth_at_present.release();
+	g_depth_at_clear.release();
+	for (auto& d : g_depth_copies) d.release();
+	rel(g_cs_ms); rel(g_cs_ss); rel(g_cs4_ms); rel(g_cs4_ss);
+	g_cs_tried = false;
+	g_ir.release();
+	g_ir_ready = false;
+	impacts_heartbeat_stop();
+	udp_close();
+	expo_release();
+	logf("---- core shutting down");
+	if (g_log) std::fclose(g_log);
+	g_log = nullptr;
+	g_dev = nullptr;
+}
+
+// DCS creates more than one device at start (a 1024x720 startup window, then the game). An add-on that binds
+// the FIRST can lose the game for the whole session. We never pick a device here: the device
+// is always the one behind the swapchain that is presenting (c_present).
+void c_init_device(device* d)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	logf("device created (api %d) %p", int(d->get_api()), reinterpret_cast<void*>(d->get_native()));
+}
+
+void drop_device_resources()
+{
+	g_depth_at_present.release();
+	g_depth_at_clear.release();
+	for (auto& d : g_depth_copies) d.release();
+	rel(g_cs_ms); rel(g_cs_ss); rel(g_cs4_ms); rel(g_cs4_ss);
+	g_cs_tried = false;
+	g_cap = Capture{};
+	g_ir.release();
+	g_ir_ready = false;
+	expo_release();
+	g_shots.clear();
+	g_depth_top.clear();
+	g_depth_res = 0;
+}
+
+void c_destroy_device(device* d)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (g_dev && reinterpret_cast<ID3D11Device*>(d->get_native()) == g_dev) {
+		drop_device_resources();
+		g_dev = nullptr;
+		g_host.device = nullptr;
+		logf("presenting device destroyed");
+	}
+}
+
+void c_init_swapchain(swapchain*, bool) {}
+void c_destroy_swapchain(swapchain*, bool) {}
+
+
+void c_map(device*, resource r, uint64_t off, uint64_t size, map_access, void** data)
+{
+	if (!data || !*data) return;
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (!(g_learn_left > 0 && g_cam_ok) && !watched(r.handle)) return;
+	uint64_t total = 0;
+	if (!native_cbuffer(r.handle, &total)) return;
+	if (g_mapped.size() > 1024) g_mapped.clear();
+	if (off >= total) return;
+	const uint64_t n = std::min<uint64_t>((size == UINT64_MAX || size == 0) ? total - off : size, total - off);
+	g_mapped[r.handle] = {static_cast<unsigned char*>(*data), off, n};
+}
+
+void c_unmap(device*, resource r)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	auto it = g_mapped.find(r.handle);
+	if (it == g_mapped.end()) return;
+	const Mapped m = it->second;
+	g_mapped.erase(it);
+	on_buffer_bytes(r.handle, m.p, m.off, m.size);
+}
+
+void c_update(const void* data, resource r, uint64_t off, uint64_t size)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (!(g_learn_left > 0 && g_cam_ok) && !watched(r.handle)) return;
+	uint64_t total = 0;
+	if (!native_cbuffer(r.handle, &total)) return;
+	if (off >= total || !data) return;
+	size = std::min<uint64_t>((size == UINT64_MAX || size == 0) ? total - off : size, total - off);
+	on_buffer_bytes(r.handle, static_cast<const unsigned char*>(data), off, size);
+}
+
+void c_bind(command_list* cmd, resource_view dsv)
+{
+	uint64_t res = 0;
+	if (dsv.handle) {
+		res = native_dsv_resource(dsv.handle);  // the view is alive: DCS is binding it right now
+		std::lock_guard<std::mutex> lk(g_mx);
+		// re-read at every bind, while the view is alive: a texture DCS frees (mission change, day -> night) can come back
+		// at the same address with another size / format, and a stale record filtered out the real scene depth
+		// (lead 2026-11-28, at night: we drew over the finished picture)
+		if (res) {
+			if (g_tex_info.size() > 4096) g_tex_info.clear();
+			TexInfo ti{};
+			if (native_tex2d(res, ti)) g_tex_info[res] = ti;
+		}
+		g_cmd_ds[reinterpret_cast<uint64_t>(cmd)] = res;
+		return;
+	}
+	std::lock_guard<std::mutex> lk(g_mx);
+	g_cmd_ds[reinterpret_cast<uint64_t>(cmd)] = 0;
+}
+
+void c_draw(command_list* cmd)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	auto it = g_cmd_ds.find(reinterpret_cast<uint64_t>(cmd));
+	if (it != g_cmd_ds.end() && it->second) g_draws[it->second]++;
+}
+
+void c_clear_ds(command_list* cmd, resource_view dsv)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	if (!g_cap.want_clear_copy || !g_dev || !g_depth_res) return;
+	if (native_dsv_resource(dsv.handle) != g_depth_res) return;
+	auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+	capture_depth_copy(ctx, g_depth_at_clear);
+	g_cap.want_clear_copy = false;
+}
+
+void c_present(command_queue* queue, swapchain* sc)
+{
+	std::lock_guard<std::mutex> lk(g_mx);
+	{   // the time since the previous Present: the worst one per perf line shows real hitches
+		static LARGE_INTEGER prev{};
+		LARGE_INTEGER q;
+		QueryPerformanceCounter(&q);
+		if (prev.QuadPart && g_qpf.QuadPart) {
+			const double ms = 1000.0 * double(q.QuadPart - prev.QuadPart) / double(g_qpf.QuadPart);
+			g_win_frame_ms = std::max(g_win_frame_ms, ms);
+			if (ms > 100.0 && g_cam_ok)   // a hitch: what did we do in that frame?
+				logf("slow frame: %.0f ms (our CPU %.2f ms; bursts started %d, capture %s, %u live, %u being simulated; DCS memory %.1f GB)", ms, g_imp_ms,
+				     g_spawned_this_frame, g_cap.active ? "yes" : "no", unsigned(g_shots.size()), unsigned(g_pending.size()), process_private_gb());
+		}
+		prev = q;
+		g_spawned_this_frame = 0;
+	}
+	harvest_shots();
+	g_frame++;
+	device* dev = sc->get_device();
+	if (dev->get_api() != device_api::d3d11) return;
+	auto* native = reinterpret_cast<ID3D11Device*>(dev->get_native());
+	if (native != g_dev) {
+		if (g_dev) logf("presenting device changed %p -> %p: dropping our resources", static_cast<void*>(g_dev), static_cast<void*>(native));
+		drop_device_resources();
+		g_dev = native;
+	}
+	g_host.device = dev;
+	ID3D11Texture2D* bb = native_back_buffer(sc);
+	if (!bb) return;
+	D3D11_TEXTURE2D_DESC bd{};
+	bb->GetDesc(&bd);
+	bb->Release();
+	if (bd.Width < 320 || bd.Height < 200) return;  // not the game's swap chain
+	g_bb_w = bd.Width; g_bb_h = bd.Height;
+	if (g_bb_h) g_aspect = float(g_bb_w) / float(g_bb_h);
+
+	g_last_queue = queue;
+	g_last_sc = sc;
+	if (ID3D11Texture2D* bbt = native_back_buffer(sc)) { g_bb_res = reinterpret_cast<uint64_t>(static_cast<ID3D11Resource*>(bbt)); bbt->Release(); }
+	g_cam_ok = read_cam(g_cam);
+	if (g_cam_ok) {
+		g_cam_stale = g_cam.updates == g_cam_last_updates ? g_cam_stale + 1 : 0;
+		g_cam_last_updates = g_cam.updates;
+		if (g_cam_stale > 30) g_cam_ok = false;  // hook not updating (menus, pause)
+	}
+
+	// learning bookkeeping
+	if (g_learn_left > 0) {
+		if (g_cam_ok && --g_learn_left == 0) finish_learning();
+	} else {
+		bool alive = false;
+		for (auto& c : g_cambufs) alive |= g_frame - c.last_frame < RELEARN_AFTER;
+		if (!alive) {
+			if (g_learn_round % 60 == 0) logf("camera buffer(s) not written for %d frames - relearning (logged every 60th round)", RELEARN_AFTER);
+			g_cambufs.clear();
+			g_learn_left = LEARN_FRAMES;
+			g_learn_round++;
+		} else {
+			analyse_frame();
+			if (g_st.frames >= STATS_FRAMES) report_stats();
+		}
+	}
+
+	// depth choice from last frame's draws
+	g_draws_prev.swap(g_draws);
+	g_draws.clear();
+	g_hdr_draws_prev.swap(g_hdr_draws);
+	g_hdr_draws.clear();
+	choose_depth();
+	const bool inflight = g_cam_ok && !g_cambufs.empty() && g_depth_draws >= 200;
+	g_inflight_frames = inflight ? g_inflight_frames + 1 : 0;
+
+	// capture triggers
+	if (g_frame % 30 == 0) {
+		const std::wstring flag = g_base + L"capture_now";
+		if (GetFileAttributesW(flag.c_str()) != INVALID_FILE_ATTRIBUTES) {
+			int n = 2;
+			if (FILE* f = _wfopen(flag.c_str(), L"r")) { if (std::fscanf(f, "%d", &n) != 1) n = 2; std::fclose(f); }
+			DeleteFileW(flag.c_str());
+			start_capture(n, "capture_now file");
+		}
+	}
+	if (g_trace_state == 2) {           // one full frame recorded
+		g_trace_state = 0;
+		trace_register(false);
+		trace_write();
+	} else if (g_trace_state == 1) {
+		g_trace.clear();
+		g_trace_state = 2;
+	}
+	if (g_frame % 30 == 0) {
+		if (GetFileAttributesW((g_base + L"trace_frame").c_str()) != INVALID_FILE_ATTRIBUTES && g_trace_state == 0) {
+			DeleteFileW((g_base + L"trace_frame").c_str());
+			trace_register(true);
+			g_trace_state = 1;
+			logf("trace: armed for the next frame");
+		}
+		if (GetFileAttributesW((g_base + L"calib_now").c_str()) != INVALID_FILE_ATTRIBUTES) {
+			int n = 1;
+			if (FILE* f = _wfopen((g_base + L"calib_now").c_str(), L"r")) { if (std::fscanf(f, "%d", &n) != 1) n = 1; std::fclose(f); }
+			DeleteFileW((g_base + L"calib_now").c_str());
+			g_calib_pending = std::clamp(n, 1, 4);
+			logf("calib: %d capture(s) armed", g_calib_pending);
+		}
+		impacts_load_config();
+		if (g_dev && g_icfg_ok) g_ir_ready = g_ir.ensure(g_dev, g_base + L"impacts.hlsl", [](const char* m) { logf("%s", m); });  // compile early: errors show before a trigger
+		g_imp_off = GetFileAttributesW((g_base + L"impacts_off").c_str()) != INVALID_FILE_ATTRIBUTES;
+		g_imp_debug = GetFileAttributesW((g_base + L"impacts_debug").c_str()) != INVALID_FILE_ATTRIBUTES;
+#ifdef MFX_DEV_TOOLS
+		dev_tools_poll();
+#endif
+		const std::wstring det = g_base + L"detonate_now";
+		if (GetFileAttributesW(det.c_str()) != INVALID_FILE_ATTRIBUTES) {
+			char spec[256] = {0};
+			if (FILE* f = _wfopen(det.c_str(), L"r")) { if (!std::fgets(spec, sizeof spec, f)) spec[0] = 0; std::fclose(f); }
+			DeleteFileW(det.c_str());
+			impacts_trigger(spec);
+		}
+	}
+	impacts_poll_events();                     // real detonations: every frame, so the flash is not missed
+	impacts_heartbeat();
+	// Ctrl+Alt+Shift + F1..F9: a size ladder of test detonations, smallest to biggest (lead 2026-11-24 "give me
+	// different size explosions on different control alt shift fn hotkeys"); F10 classic look, F11 SA-2 with its runaway
+	// motor (lead 2026-11-28; was a second AIM-54, the same as F6), F12 capture.
+	// "WEAPON KG SPEED RANGE": real warhead mass, typical burst speed, farther out for bigger bursts
+	static const char* const LADDER[11] = {
+		"AIM_9X 9.4 750 250",         // F1  AIM-9X, small continuous-rod
+		"P_73 7.4 650 250",           // F2  R-73, small continuous-rod
+		"AIM_120C 22 900 300",        // F3  AIM-120C, blast-frag
+		"P_27 39 800 350",            // F4  R-27, continuous-rod
+		"AIM_7M 39 750 350",          // F5  AIM-7M, blast-frag
+		"AIM_54A_Mk47 60.8 723 450",  // F6  AIM-54, big continuous-rod
+		"SA3M9M 59 700 450",          // F7  SA-6, HE-frag
+		"SA9M38 70 850 500",          // F8  SA-11, HE-frag
+		"SA5B55 133 1200 650",        // F9  SA-10, HE-frag
+		"classic",                    // F10 the look before 2026-11-24 'less sooty' (AIM-54)
+		"SA2V755 196 700 600 flight=12 runaway",   // F11 SA-2, its motor still burning: the runaway motor, always
+	};
+	static bool fdown[11] = {};
+	const bool mods = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+	                  (GetAsyncKeyState(VK_SHIFT) & 0x8000) && GetForegroundWindow() == static_cast<HWND>(sc->get_hwnd());
+	for (int k = 0; k < 11; k++) {
+		const bool dn = mods && (GetAsyncKeyState(VK_F1 + k) & 0x8000);
+		if (dn && !fdown[k]) impacts_trigger(LADDER[k]);
+		fdown[k] = dn;
+	}
+	const bool hk = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+	                (GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState(VK_F12) & 0x8000) &&
+	                GetForegroundWindow() == static_cast<HWND>(sc->get_hwnd());
+	if (hk && !g_hotkey_down) start_capture(2, "hotkey");
+	g_hotkey_down = hk;
+	// (no automatic capture any more: it wrote ~30 MB in one frame - a half-second hitch on everyone's first flight)
+
+	if (g_cap.active && g_dev) {
+		auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(queue->get_immediate_command_list()->get_native());
+		// depth of the previous captured frame as it stood when DCS cleared it (copied in c_clear_ds)
+		if (g_cap.clear_for >= 0 && g_depth_at_clear.filled) {
+			wchar_t fn[64];
+			swprintf(fn, 64, L"f%d_depth_at_clear.f32", g_cap.clear_for);
+			write_depth(ctx, g_depth_at_clear, fn);
+			g_depth_at_clear.filled = false;
+			g_cap.clear_for = -1;
+		} else if (g_cap.clear_for >= 0 && g_frame > g_cap.clear_armed_frame + 2) {
+			logf("capture: DCS did not clear the scene depth within 2 frames - no at_clear depth for frame %d", g_cap.clear_for);
+			g_cap.clear_for = -1;
+			g_cap.want_clear_copy = false;
+		}
+		g_last_queue = queue;
+		g_last_sc = sc;
+		// with reshade_present available the capture happens there (after every add-on drew); fall back here if
+		// it has not fired for this capture within 3 frames
+		const bool late = g_rp_registered && g_rp_seen;
+		if (g_cap.frames_left > 0 && (!late || g_frame > g_cap.clear_armed_frame + 3)) {
+			if (late) logf("capture: reshade_present did not capture within 3 frames - capturing at present");
+			capture_frame(queue, sc);
+		}
+		// finished only when every requested frame was taken (the late path takes them in on_reshade_present)
+		else if (g_cap.frames_left == 0 && g_cap.clear_for < 0) { g_cap.active = false; logf("capture complete: %ls", g_cap.dir.c_str()); }
+	}
+
+	g_prev_snaps.swap(g_snaps);
+	g_snaps.clear();
+	std::swap(g_prev_main_proj, g_main_proj);
+	std::swap(g_prev_main_view, g_main_view);
+	g_main_proj.ok = false;
+	g_main_view.ok = false;
+	g_snap_order = 0;
+	if (g_frame % 120 == 0 || (!g_shots.empty() && g_frame % 60 == 0)) write_status();
+	{   // DCS's memory once a minute of wall clock, whatever we are doing
+		static uint64_t last = 0;
+		const uint64_t now = GetTickCount64();
+		if (now - last > 60000) { last = now; logf("memory: DCS %.2f GB private", process_private_gb()); }
+	}
+	if (g_shots.empty() && g_frame % 60 == 0) { g_win_frame_ms = 0; g_win_cpu_ms = 0; }   // the worst-frame window covers only time with shots live
+	if (!g_shots.empty() && g_frame % 60 == 0)
+	{
+		logf("impacts perf: %u shots (%u off screen), CPU %.2f ms, GPU %.2f ms, vfov %.1f, %u tubes %u blobs, %u entries, %u busy tiles, max %u/tile, fps %.0f, "
+		     "worst frame %.1f ms, worst CPU %.2f ms",
+		     unsigned(g_shots.size()), unsigned(g_imp_offscreen), g_imp_ms, g_ir.gpu_ms, g_imp_vfov, unsigned(g_imp_tubes), unsigned(g_imp_blobs), unsigned(g_imp_entries),
+		     unsigned(g_imp_busy), unsigned(g_imp_max_tile), g_fps, g_win_frame_ms, g_win_cpu_ms);
+		g_win_frame_ms = 0; g_win_cpu_ms = 0;
+	}
+}
+
+const mfx::CoreApi g_api = {
+	mfx::CORE_ABI, BUILD, c_init, c_shutdown, c_init_device, c_destroy_device, c_init_swapchain, c_destroy_swapchain,
+	c_map, c_unmap, c_update, c_bind, c_draw, c_clear_ds, c_present,
+};
+
+} // namespace
+
+extern "C" __declspec(dllexport) const mfx::CoreApi* mfx_core_get(uint32_t abi)
+{
+	return abi == mfx::CORE_ABI ? &g_api : nullptr;
+}

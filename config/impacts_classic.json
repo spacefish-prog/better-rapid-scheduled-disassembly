@@ -1,0 +1,471 @@
+{
+ "_doc": [
+  "missile_fx impacts config: the look and physics per warhead type and missile. Read by the renderer, reloaded live.",
+  "Scales: every 'per_kg' quantity is multiplied by (warhead_kg / ref_kg)^(1/3) (cube-root law for blast size);",
+  "air-to-air warheads use 'a2a_kg_factor' x their DCS mass, as the current look does (lead 2026-11-23).",
+  "Ranges [a, b] are drawn uniformly per piece from the shot's seed: every detonation differs slightly.",
+  "Warhead TYPES per missile are best public knowledge; adjust a missile's \"type\" if you know better.",
+  "Continuous-rod look (lead 2026-11-24, reference: China Lake 1972 arena firing, Wikipedia 'Continuous-rod warhead'): a thin FLAT DARK SMOKE DISC perpendicular to the missile axis, a fireball column ALONG the axis, and a thin bright ring (the rod) expanding in the disc's plane, breaking into pieces; in flight all of it is swept forward by the missile's speed. Applies to later-model AIM-9s and the R-73 (lead), and R-27/R-77 (assumed).",
+  "min_pixel_footprint: no primitive is drawn narrower than this many pixels at its distance; when widened, its density and glow are scaled down by the same factor (same total smoke/light per metre, no flicker).",
+  "Stretch (lead 2026-11-24): a supersonic detonation's smoke does not move as a rigid shape: it is built from slices the air stops at different rates (tau_s, log-spaced rear->front); at the instant of detonation they coincide (the arena-test disc), then the front runs ahead and narrows (neck) into a cone along the flight path.",
+  "billow: every smoke/fire blob is a seeded cluster of smaller puffs (no smooth cartoon shapes); lit with self-shadowing toward light.sun_dir_deg (DCS: azimuth from north, elevation).",
+  "chunks.count / wiggle_m_per_s / wiggle_freq are ranges drawn per shot / per piece (lead 2026-11-24: randomise how many trails and how much they wiggle).",
+  "ball (blast-frag / HE-frag, lead 2026-11-24 review): a round fireball that cools white->orange->red then becomes a dark puffy self-shadowed smoke ball, stretched along the path like the rod disc. chunks: each piece gets a random weight: heavy = keeps more missile speed, low drag; light = stopped by the air and falls (inherit / drag ranges, anti-correlated)."
+ ],
+ "ref_kg": 20.0,
+ "a2a_kg_factor": 0.3,
+ "light": {
+  "sun": [
+   1.6,
+   1.41,
+   1.15
+  ],
+  "sky": [
+   0.36,
+   0.46,
+   0.66
+  ],
+  "smoke_albedo": [
+   0.55,
+   0.53,
+   0.5
+  ],
+  "soot_albedo": [
+   0.05,
+   0.05,
+   0.055
+  ],
+  "sun_dir_deg": {
+   "azimuth": 120.0,
+   "elevation": 35.0
+  }
+ },
+ "warhead_types": {
+  "blast_frag": {
+   "sparks": {
+    "count": [
+     40,
+     70
+    ],
+    "speed_ms": [
+     350,
+     900
+    ],
+    "spread_deg": 18,
+    "life_s": [
+     0.25,
+     0.8
+    ],
+    "glow": 4.0,
+    "width_m": 0.2,
+    "drag": 0.012
+   },
+   "chunks": {
+    "count": [
+     2,
+     7
+    ],
+    "inherit": [
+     0.15,
+     0.95
+    ],
+    "eject_ms": [
+     50,
+     260
+    ],
+    "drag": [
+     0.0015,
+     0.03
+    ],
+    "burn_s": [
+     2.0,
+     6.0
+    ],
+    "smoke_s": [
+     6.0,
+     14.0
+    ],
+    "smoke": 0.35,
+    "glow": 2.0,
+    "trail_r0_m": 1.4,
+    "trail_grow_m_per_s": 1.2,
+    "head_width_m": 0.8,
+    "wiggle_m_per_s": [
+     0.3,
+     1.6
+    ],
+    "wiggle_freq": [
+     0.05,
+     0.2
+    ]
+   },
+   "flash": {
+    "radius_m": 4.0,
+    "grow_m": 6.0,
+    "glow": 6.0,
+    "decay_s": 0.07
+   },
+   "ball": {
+    "radius_m": [
+     7,
+     10
+    ],
+    "rise_s": 0.08,
+    "grow_m_per_s": 1.3,
+    "density": 2.5,
+    "life_s": [
+     7,
+     12
+    ],
+    "burn_s": [
+     0.25,
+     0.45
+    ],
+    "glow": 4.0,
+    "lumps": 3,
+    "lump_spread": 0.45,
+    "stretch": {
+     "slices": 6,
+     "tau_s": [
+      0.04,
+      0.45
+     ],
+     "neck": 0.55
+    }
+   }
+  },
+  "continuous_rod": {
+   "sparks": {
+    "count": [
+     24,
+     40
+    ],
+    "speed_ms": [
+     500,
+     1100
+    ],
+    "spread_deg": 6,
+    "life_s": [
+     0.2,
+     0.6
+    ],
+    "glow": 4.0,
+    "width_m": 0.2,
+    "drag": 0.01
+   },
+   "chunks": {
+    "count": [
+     2,
+     4
+    ],
+    "inherit": [
+     0.6,
+     0.92
+    ],
+    "eject_ms": [
+     30,
+     120
+    ],
+    "drag": [
+     0.002,
+     0.005
+    ],
+    "burn_s": [
+     1.5,
+     4.0
+    ],
+    "smoke_s": [
+     5.0,
+     10.0
+    ],
+    "smoke": 0.35,
+    "glow": 2.0,
+    "trail_r0_m": 1.4,
+    "trail_grow_m_per_s": 1.2,
+    "head_width_m": 0.8,
+    "wiggle_m_per_s": [
+     0.3,
+     1.6
+    ],
+    "wiggle_freq": [
+     0.05,
+     0.2
+    ]
+   },
+   "ring": {
+    "pieces": [
+     18,
+     28
+    ],
+    "speed_ms": [
+     900,
+     1300
+    ],
+    "break_radius_m": [
+     6,
+     11
+    ],
+    "spread_deg": 1.5,
+    "glow": 5.0,
+    "width_m": 0.25,
+    "life_s": [
+     0.15,
+     0.4
+    ],
+    "inherit": 0.97
+   },
+   "disc": {
+    "radius_m": [
+     11,
+     16
+    ],
+    "rise_s": 0.15,
+    "grow_m_per_s": 1.4,
+    "thickness_m": 0.9,
+    "density": 3.5,
+    "life_s": [
+     7,
+     12
+    ],
+    "carry_s": 0.35,
+    "blobs": 14,
+    "stretch": {
+     "slices": 7,
+     "tau_s": [
+      0.03,
+      0.5
+     ],
+     "neck": 0.65,
+     "ring_blobs": 10
+    }
+   },
+   "column": {
+    "length_m": [
+     9,
+     14
+    ],
+    "radius_m": 2.2,
+    "glow": 3.0,
+    "burn_s": 0.45,
+    "smoke_s": 6.0,
+    "density": 0.5,
+    "carry_s": 0.35,
+    "stretch": {
+     "slices": 5,
+     "tau_s": [
+      0.05,
+      0.4
+     ]
+    }
+   },
+   "flash": {
+    "radius_m": 4.0,
+    "grow_m": 6.0,
+    "glow": 6.0,
+    "decay_s": 0.07
+   }
+  },
+  "he_frag": {
+   "sparks": {
+    "count": [
+     80,
+     140
+    ],
+    "speed_ms": [
+     400,
+     1200
+    ],
+    "spread_deg": 35,
+    "life_s": [
+     0.3,
+     1.0
+    ],
+    "glow": 4.0,
+    "width_m": 0.2,
+    "drag": 0.01
+   },
+   "chunks": {
+    "count": [
+     3,
+     10
+    ],
+    "inherit": [
+     0.15,
+     0.95
+    ],
+    "eject_ms": [
+     60,
+     320
+    ],
+    "drag": [
+     0.0015,
+     0.03
+    ],
+    "burn_s": [
+     3.0,
+     9.0
+    ],
+    "smoke_s": [
+     8.0,
+     18.0
+    ],
+    "smoke": 0.35,
+    "glow": 2.0,
+    "trail_r0_m": 1.8,
+    "trail_grow_m_per_s": 1.2,
+    "head_width_m": 0.8,
+    "wiggle_m_per_s": [
+     0.3,
+     1.6
+    ],
+    "wiggle_freq": [
+     0.05,
+     0.2
+    ]
+   },
+   "flash": {
+    "radius_m": 6.0,
+    "grow_m": 6.0,
+    "glow": 6.0,
+    "decay_s": 0.07
+   },
+   "ball": {
+    "radius_m": [
+     10,
+     14
+    ],
+    "rise_s": 0.08,
+    "grow_m_per_s": 1.6,
+    "density": 2.5,
+    "life_s": [
+     10,
+     16
+    ],
+    "burn_s": [
+     0.35,
+     0.6
+    ],
+    "glow": 4.0,
+    "lumps": 3,
+    "lump_spread": 0.45,
+    "stretch": {
+     "slices": 6,
+     "tau_s": [
+      0.04,
+      0.45
+     ],
+     "neck": 0.55
+    }
+   }
+  }
+ },
+ "missiles": {
+  "AIM-54": {
+   "match": [
+    "AIM_54"
+   ],
+   "type": "continuous_rod",
+   "a2a": true,
+   "_note": "lead 2026-11-24: the AIM-54 has a continuous-rod warhead; same look as the R-73, larger warhead"
+  },
+  "AIM-120": {
+   "match": [
+    "AIM_120"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "AIM-7": {
+   "match": [
+    "AIM_7"
+   ],
+   "type": "blast_frag",
+   "a2a": true
+  },
+  "AIM-9": {
+   "match": [
+    "AIM_9"
+   ],
+   "type": "continuous_rod",
+   "a2a": true,
+   "_note": "lead 2026-11-24: later-model AIM-9s are continuous-rod; early variants not yet decided"
+  },
+  "R-27": {
+   "match": [
+    "P_27"
+   ],
+   "type": "continuous_rod",
+   "a2a": true
+  },
+  "R-73": {
+   "match": [
+    "P_73",
+    "R_73"
+   ],
+   "type": "continuous_rod",
+   "a2a": true,
+   "_note": "lead 2026-11-24"
+  },
+  "R-77": {
+   "match": [
+    "P_77",
+    "R_77"
+   ],
+   "type": "continuous_rod",
+   "a2a": true
+  },
+  "SA-2": {
+   "match": [
+    "SA2V755",
+    "V_755",
+    "V-755"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-3": {
+   "match": [
+    "SA5V27",
+    "5V27"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-6": {
+   "match": [
+    "SA3M9M",
+    "3M9"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-10": {
+   "match": [
+    "SA5B55",
+    "5V55",
+    "48N6"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  },
+  "SA-11": {
+   "match": [
+    "SA9M38",
+    "9M38"
+   ],
+   "type": "he_frag",
+   "a2a": false
+  }
+ },
+ "exposure_s": 0.0125,
+ "min_pixel_footprint": 0.8,
+ "billow": {
+  "puffs": 8,
+  "spread": 0.6,
+  "size": [
+   0.35,
+   0.65
+  ],
+  "drift_per_s": 0.12
+ }
+}
