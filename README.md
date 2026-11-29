@@ -9,7 +9,7 @@
 | SA-10 | SA-6 | SA-11 |
 |---|---|---|
 | ![SA-10 burst](docs/media/sa10.gif) | ![SA-6 burst](docs/media/sa6.gif) | ![SA-11 burst](docs/media/sa11.gif) |
-| **AIM-54** (continuous rod) | **AIM-120** | **AIM-9X** |
+| **AIM-54** (continuous rod) ;) | **AIM-120** | **AIM-9X** (continuous rod) ;) |
 | ![AIM-54 burst](docs/media/aim54.gif) | ![AIM-120 burst](docs/media/aim120.gif) | ![AIM-9X burst](docs/media/aim9x.gif) |
 
 
