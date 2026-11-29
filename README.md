@@ -47,20 +47,16 @@ Only missiles are affected. Bombs, rockets, shells and ground impacts keep DCS's
 ## Install
 
 1. **Install ReShade "with full add-on support"** for DCS, if you haven't already.
-   - Run the installer and pick the DCS executable you start the game with. With DCS's multithreaded build that is
-     `DCS World\bin-mt\DCS.exe`; with the older single-threaded build it is `DCS World\bin\DCS.exe`.
+   - Run the installer and pick the DCS executable you start the game with. For most people, that's `DCS World\bin-mt\DCS.exe`although you can also run this on legacy `DCS World\bin\DCS.exe`.
    - Choose **DirectX 10/11/12**.
-   - You can skip the effect packages.
-2. **Download** `BRSD-<version>.zip` from the
-   [Releases page](https://github.com/spacefish-prog/better-rapid-scheduled-disassembly/releases) and unzip it anywhere.
-3. **Copy the contents of `ReShade folder\`** (the file `mfx_loader.addon64` and the folder `missile_fx\`) into the
-   folder where ReShade was installed, the one that now holds `dxgi.dll`, for example `DCS World\bin-mt\`.
+   - You can skip the effect packages if you want.
+2. **Download** The latest release from [Releases page](https://github.com/spacefish-prog/better-rapid-scheduled-disassembly/releases) and unzip it anywhere.
+3. **Copy the contents of `ReShade folder\`** into the folder where ReShade was installed for example `DCS World\bin-mt\`.
    - If your `ReShade.ini` has an `AddonPath=` line, copy them into that folder instead.
-4. **Copy the contents of `Saved Games DCS\`** (the folders `Scripts\Hooks\` and `Scripts\MissileFX\`) into your
-   DCS Saved Games folder: `%USERPROFILE%\Saved Games\DCS\`, or `Saved Games\DCS.openbeta\` on older installs. Let
+4. **Copy the contents of `Saved Games DCS\`**  into your DCS Saved Games folder: `%USERPROFILE%\Saved Games\DCS\`, or `Saved Games\DCS.openbeta\` on older installs. Let
    them merge with the existing `Scripts` folder.
-5. **Start DCS.**
-   - In the ReShade overlay (Home key), the **Add-ons** tab should list **mfx_loader**.
+6. **Start DCS.**
+   - In ReShade, the **Add-ons** tab should list **mfx_loader**.
    - In `Saved Games\DCS\Logs\dcs.log` you should see `MISSILE_FX ... loader active`.
 
 ## Quick Testing
