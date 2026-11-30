@@ -9,7 +9,7 @@
 | SA-10 | SA-6 | SA-11 |
 |---|---|---|
 | ![SA-10 burst](docs/media/sa10.gif) | ![SA-6 burst](docs/media/sa6.gif) | ![SA-11 burst](docs/media/sa11.gif) |
-| **AIM-54** (continuous rod) | **AIM-120** | **AIM-9X** |
+| **AIM-54** | **AIM-120** | **AIM-9X** |
 | ![AIM-54 burst](docs/media/aim54.gif) | ![AIM-120 burst](docs/media/aim120.gif) | ![AIM-9X burst](docs/media/aim9x.gif) |
 
 
@@ -24,14 +24,12 @@ warheads look like they throw glowing hot rebar in a ring around themeselves, an
 explosions leave ponderous, burning clouds and showers of shrapnel.
 
 Features:
-- **Physics based volumetric detonations.** Every burst has a flash, a fireball and a smoke cloud. Size, shape and
-  timing account for the warhead's mass and type (continuous-rod, blast, or HE-fragmentation) and the
-  missile's speed and direction. No two bursts look the same because they are
-  dynamically created. 
+- **Physics based volumetric detonations.** Size, shape and timing account for the warhead's mass and type (continuous-rod, blast, or HE-fragmentation)
+  and the missile's speed and direction. No two bursts look the same because they are dynamically created. 
 - **Explosive breakups.** Burning pieces of the missile scatter, tumble, trail smoke, slow down and
   fall. A big SAM throws many of them; an air-to-air missile throws a few.
-- **Runaway motors.** Based on footage of an actual guideline detonation. There is a probability that an SA-2 whose warhead goes off while its motor is still burning can keep flying: the motor
-  booster section carries on through the burst, damaged and unguided.
+- **Runaway motors.** There is a probability that an SA-2 whose warhead goes off while its motor is still burning can keep flying: the motor
+  section carries on unguided burning whatever fuel is left. I modeled this off a real Guideline detonation video, so it's possible apparently.
 - **Smoke clouds.** Clouds stretch along the missile's path, linger for half a minute or more, spread, grey
   with age and drift with the mission's wind.
 - **Lightweight volumetrics.** Performance on mid range consumer hardware is important. A large SAM burst costs well under 1 ms of GPU time at 1080p on an RTX 4070. Your mileage may vary and all that.
@@ -47,20 +45,16 @@ Only missiles are affected. Bombs, rockets, shells and ground impacts keep DCS's
 ## Install
 
 1. **Install ReShade "with full add-on support"** for DCS, if you haven't already.
-   - Run the installer and pick the DCS executable you start the game with. With DCS's multithreaded build that is
-     `DCS World\bin-mt\DCS.exe`; with the older single-threaded build it is `DCS World\bin\DCS.exe`.
+   - Run the installer and pick the DCS.exe you start the game with.
    - Choose **DirectX 10/11/12**.
-   - You can skip the effect packages.
-2. **Download** `BRSD-<version>.zip` from the
-   [Releases page](https://github.com/spacefish-prog/better-rapid-scheduled-disassembly/releases) and unzip it anywhere.
-3. **Copy the contents of `ReShade folder\`** (the file `mfx_loader.addon64` and the folder `missile_fx\`) into the
-   folder where ReShade was installed, the one that now holds `dxgi.dll`, for example `DCS World\bin-mt\`.
+   - You can skip the effect packages if you want.
+2. **Download** The latest release from [Releases page](https://github.com/spacefish-prog/better-rapid-scheduled-disassembly/releases) and unzip it anywhere.
+3. **Copy the contents of `ReShade folder\`** into the folder where ReShade was installed for example `DCS World\bin-mt\` or 'DCS World\bin.
    - If your `ReShade.ini` has an `AddonPath=` line, copy them into that folder instead.
-4. **Copy the contents of `Saved Games DCS\`** (the folders `Scripts\Hooks\` and `Scripts\MissileFX\`) into your
-   DCS Saved Games folder: `%USERPROFILE%\Saved Games\DCS\`, or `Saved Games\DCS.openbeta\` on older installs. Let
+4. **Copy the contents of `Saved Games DCS\`**  into your DCS Saved Games folder: `%USERPROFILE%\Saved Games\DCS\`, or `Saved Games\DCS.openbeta\` on older installs. Let
    them merge with the existing `Scripts` folder.
-5. **Start DCS.**
-   - In the ReShade overlay (Home key), the **Add-ons** tab should list **mfx_loader**.
+6. **Start DCS.**
+   - In ReShade, the **Add-ons** tab should list **mfx_loader**.
    - In `Saved Games\DCS\Logs\dcs.log` you should see `MISSILE_FX ... loader active`.
 
 ## Quick Testing
@@ -102,17 +96,19 @@ In a mission, hold **Ctrl + Alt + Shift** and press:
 
 - **Emergency off:** create an empty file named `impacts_off` in the `missile_fx\` folder. Drawing stops at once.
   Delete the file to switch back on.
-
+## Known issues
+- **Upscaling breaks depth** Explosions always draw in front of everything. Fix in the works for next release, until then disable upscaling and use MSAA.
+  
 ## Known limits
 
-- **DirectX 11 only.** A future move of DCS to Vulkan would need a new version.
+- **Settings haven't been tested.** I got no clue how this will look at your settings. If something looks off, file a report so it can be fixed for everyone!
 - **VR has not been tested.**
-- **Multiplayer:** bursts are only picked up if the server lets clients export objects. Many do. As a client the mod
+- **Multiplayer:** bursts are only picked up if the server lets clients export objects. As a client the mod
   cannot read warhead masses, so it uses typical sizes.
 
 ## Uninstall
 
-Delete these, then restart DCS:
+Delete these:
 - `mfx_loader.addon64` and the `missile_fx\` folder, in your ReShade folder;
 - `Scripts\Hooks\missile_fx_hook.lua` and the `Scripts\MissileFX\` folder, in Saved Games.
 
@@ -142,29 +138,3 @@ The add-on is built against ReShade's add-on API headers (© Patrick Mours, BSD-
 their licence in `LICENSES\`. ReShade itself is installed separately from [reshade.me](https://reshade.me).
 
 ---
-
-## For developers
-
-| Piece | Source | Installed as | Reloads |
-|---|---|---|---|
-| Loader (ReShade add-on, fixed) | `addon/src/loader.cpp` | `mfx_loader.addon64` | DCS start |
-| Renderer | `addon/src/core.cpp`, `addon/src/impacts_*.hpp` | `missile_fx\mfx_core.dll` | live (hot swap) |
-| Shader | `addon/shaders/impacts.hlsl` | `missile_fx\impacts.hlsl` | live |
-| Look and physics | `config/impacts.json` | `missile_fx\impacts.json` | live |
-| Hook loader | `src/missile_fx_hook.lua` | `Scripts\Hooks\missile_fx_hook.lua` | DCS start |
-| Hook logic | `src/missile_fx/mfx_logic.lua` | `Scripts\MissileFX\mfx_logic.lua` | live |
-
-How the hook reaches the renderer:
-- The camera and model time go over UDP to `127.0.0.1:42071`, one packet per frame.
-- Missile bursts go to `Scripts\MissileFX\mfx_events.txt`.
-- The renderer writes a heartbeat file there. Without a fresh heartbeat the hook sends nothing.
-
-How the renderer fits its bursts into DCS's picture (camera, depth, draw order, cloud occlusion) is in `docs/CAMERA.md`.
-
-```
-cd addon && ./build.sh                     # native tests + MinGW cross-build (needs mingw-w64-gcc, clang, and the
-                                           # ReShade headers in addon/third_party/reshade - build.sh prints the clone)
-python3 tests/check.py                     # the real hook under a stubbed DCS (needs luajit)
-python3 -I tools/make_release.py 0.5       # player zip -> build/release/
-./deploy.sh core | lua | status            # dev-box deployment (LAN, ssh)
-```
