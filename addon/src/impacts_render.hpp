@@ -122,7 +122,9 @@ public:
 		}
 		if (ok) {
 			FrameCB f{};
-			f.camF[0] = float(cv.fwd.x); f.camF[1] = float(cv.fwd.y); f.camF[2] = float(cv.fwd.z); f.camF[3] = float(cv.tan_h);
+			// each pixel's ray follows the upscaler's sub-pixel camera shift, so our bursts hold still in its reconstruction
+			const V3 fj = cv.fwd - cv.right * (cv.jx * cv.tan_h) - cv.up * (cv.jy * cv.tan_v);
+			f.camF[0] = float(fj.x); f.camF[1] = float(fj.y); f.camF[2] = float(fj.z); f.camF[3] = float(cv.tan_h);
 			f.camR[0] = float(cv.right.x); f.camR[1] = float(cv.right.y); f.camR[2] = float(cv.right.z); f.camR[3] = float(cv.tan_v);
 			f.camU[0] = float(cv.up.x); f.camU[1] = float(cv.up.y); f.camU[2] = float(cv.up.z); f.camU[3] = float(cv.near_m);
 			f.screen[0] = float(cv.W); f.screen[1] = float(cv.H); f.screen[2] = 1.0f / cv.W; f.screen[3] = 1.0f / cv.H;

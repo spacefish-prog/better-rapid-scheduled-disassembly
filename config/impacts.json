@@ -1004,6 +1004,8 @@
  },
  "draw_stage": "hdr_after_clouds",
  "cloud_occlusion": true,
+ "upscaler_jitter": true,
+ "_upscaler_jitter_note": "with an upscaler (DLSS, FSR, XeSS) DCS shifts its camera by under a pixel every frame; true = our bursts follow that shift so the upscaler sees them hold still, false = they ignore it (live)",
  "cloud_probe_px": 8,
  "cloud_probe_ease": 0.35,
  "cloud_probe_heal": true,

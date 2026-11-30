@@ -18,6 +18,7 @@ struct CamView {          // this frame's camera: DCS's own rotation + projectio
 	V3 pos, fwd, right, up;
 	double tan_h, tan_v, near_m;
 	int W, H;
+	double jx = 0, jy = 0;   // an upscaler's sub-pixel camera shift this frame (normalised screen units; 0 without one)
 };
 
 // smallest eigenvalue of a symmetric 3x3 (closed form) -> the ellipsoid's largest radius 1/sqrt(lambda_min)

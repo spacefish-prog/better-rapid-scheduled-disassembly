@@ -161,6 +161,16 @@ inline double match_pos_d3(const unsigned char* p, const Cam& cam, double tol)
 	return e <= tol ? e : -1.0;
 }
 
+// Whether a depth buffer of w x h can be the scene's for a w_out x h_out picture: the same size, or (an upscaler -
+// DLSS, FSR, XeSS - renders the 3-D scene smaller and scales it up at the end) smaller with the same shape, down to a
+// third of the size (the strongest upscaling modes).
+inline bool scene_size_ok(uint32_t w, uint32_t h, uint32_t w_out, uint32_t h_out)
+{
+	if (!w || !h || !w_out || !h_out || w > w_out || h > h_out || 3 * w < w_out || 3 * h < h_out) return false;
+	const double a = double(w) / h, b = double(w_out) / h_out;
+	return std::fabs(a - b) <= 0.01 * b;
+}
+
 // The HDR scene's depth buffer: among the depths DCS's HDR scene drew with last frame (at least min_hdr draws each, of
 // the right size), the one with the most draws over the WHOLE frame. Counting only the HDR draws is a near-tie under
 // some cloud presets (lead 2026-11-28: the real scene depth 4-5 HDR draws, another depth 6), so

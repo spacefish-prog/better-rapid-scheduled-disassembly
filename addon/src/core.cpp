@@ -40,7 +40,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 73 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 77 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -894,6 +894,11 @@ bool frame_camera(mfx::CamView& cv, const MainSnap& mp)
 	cv.tan_v = 1.0 / P[5];
 	cv.tan_h = 1.0 / P[0];
 	cv.near_m = std::fabs(std::fabs(P[14]) - 1) < 1e-3 ? std::fabs(P[11]) : std::fabs(P[14]);
+	cv.jx = cv.jy = 0;
+	if (std::fabs(std::fabs(P[14]) - 1) < 1e-3 && (g_icfg["upscaler_jitter"].type == mfx::Json::Null || g_icfg["upscaler_jitter"].b)) {
+		cv.jx = P[2] / P[14];   // an upscaler's sub-pixel shift of the picture this frame (0 without one)
+		cv.jy = P[6] / P[14];
+	}
 	cv.pos = mfx::V3(g_cam.pos[0], g_cam.pos[1], g_cam.pos[2]);
 	cv.W = int(g_bb_w);
 	cv.H = int(g_bb_h);
@@ -1050,16 +1055,22 @@ int g_calib_done = 0;
 // a 16x16 grid of HDR-scene and final-picture pixels is sampled on the GPU; the readback (3 frames later, no stall)
 // gives one exposure estimate per usable channel sample; the median, smoothed in log space, is DCS's current exposure.
 const char* const EXPO_CS = R"(
+#ifdef HDR_MS
 Texture2DMS<float4> hdr : register(t0);
+#define LOAD_HDR(p) hdr.Load(p, 0)
+#else
+Texture2D<float4> hdr : register(t0);
+#define LOAD_HDR(p) hdr.Load(int3(p, 0))
+#endif
 Texture2D<float4> ldr : register(t1);
 RWTexture2D<float4> dst : register(u0);
-cbuffer C : register(b0) { uint2 size; uint2 grid; };
+cbuffer C : register(b0) { uint2 size; uint2 grid; uint2 hsize; uint2 pad; };
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
 	uint2 p = (id.xy * size + size / 2) / grid;
 	uint i = id.y * grid.x + id.x;
-	dst[uint2(i, 0)] = hdr.Load(int2(p), 0);
+	dst[uint2(i, 0)] = LOAD_HDR(int2((id.xy * hsize + hsize / 2) / grid));   // the same spot in the scene (smaller with an upscaler)
 	dst[uint2(i, 1)] = ldr.Load(int3(p, 0));
 }
 )";
@@ -1069,6 +1080,7 @@ ID3D11UnorderedAccessView* g_expo_uav = nullptr;
 ID3D11ShaderResourceView *g_expo_bb_srv = nullptr, *g_expo_hdr_srv = nullptr;
 ID3D11Buffer* g_expo_cb = nullptr;
 uint64_t g_expo_hdr_for = 0;
+int g_expo_cs_ms = -1;   // the exposure shader was compiled for a multisampled HDR scene (1) or not (0)
 bool g_expo_pending[3] = {};
 mfx::CamView g_expo_cv[3];        // the camera each pending measurement was taken with (which grid points are sky)
 bool g_expo_cv_ok[3] = {};
@@ -1148,15 +1160,22 @@ void expo_measure(ID3D11DeviceContext* ctx)
 	reinterpret_cast<ID3D11Resource*>(g_hdr_res)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&hdr));
 	bool ok = bb && hdr;
 	D3D11_TEXTURE2D_DESC bd{}, hd{};
-	if (ok) { bb->GetDesc(&bd); hdr->GetDesc(&hd); ok = hd.SampleDesc.Count > 1; }
+	if (ok) { bb->GetDesc(&bd); hdr->GetDesc(&hd); }
+	const int hdr_ms = hd.SampleDesc.Count > 1 ? 1 : 0;
+	if (ok && g_cs_expo && g_expo_cs_ms != hdr_ms) { rel(g_cs_expo); g_expo_hdr_for = 0; }   // MSAA switched: recompile, new view
 	if (ok && !g_cs_expo) {
 		HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
 		auto compile = dc ? reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(dc, "D3DCompile"))) : nullptr;
 		ID3DBlob *code = nullptr, *err = nullptr;
-		if (compile && SUCCEEDED(compile(EXPO_CS, std::strlen(EXPO_CS), "mfx_expo_cs", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &err)))
+		const D3D_SHADER_MACRO ms_defs[] = {{"HDR_MS", "1"}, {nullptr, nullptr}};
+		if (compile && SUCCEEDED(compile(EXPO_CS, std::strlen(EXPO_CS), "mfx_expo_cs", hdr_ms ? ms_defs : nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &err))) {
 			g_dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_cs_expo);
+			g_expo_cs_ms = hdr_ms;
+		}
 		else { logf("exposure: compute shader failed: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "no compiler"); g_expo_failed = true; }
 		rel(code); rel(err);
+	}
+	if (ok && !g_expo_out) {   // the measurement's buffers: once (the shader above is rebuilt when MSAA switches)
 		D3D11_TEXTURE2D_DESC td{};
 		td.Width = 256; td.Height = 2; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 		td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
@@ -1164,7 +1183,7 @@ void expo_measure(ID3D11DeviceContext* ctx)
 		if (g_expo_out) g_dev->CreateUnorderedAccessView(g_expo_out, nullptr, &g_expo_uav);
 		td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 		for (auto& st : g_expo_stage) g_dev->CreateTexture2D(&td, nullptr, &st);
-		D3D11_BUFFER_DESC cbd{16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+		D3D11_BUFFER_DESC cbd{32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
 		g_dev->CreateBuffer(&cbd, nullptr, &g_expo_cb);
 	}
 	if (ok && g_cs_expo) {
@@ -1179,13 +1198,14 @@ void expo_measure(ID3D11DeviceContext* ctx)
 		if (g_expo_hdr_for != g_hdr_res) {
 			rel(g_expo_hdr_srv);
 			D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-			sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+			sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; sd.ViewDimension = hdr_ms ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+			if (!hdr_ms) sd.Texture2D.MipLevels = 1;
 			g_dev->CreateShaderResourceView(hdr, &sd, &g_expo_hdr_srv);
 			g_expo_hdr_for = g_hdr_res;
 		}
 		if (g_expo_bb_srv && g_expo_hdr_srv && g_expo_uav && g_expo_stage[slot] && g_expo_cb) {
 			ctx->CopyResource(g_expo_bb, bb);
-			const uint32_t cbv[4] = {bd.Width, bd.Height, 16, 16};
+			const uint32_t cbv[8] = {bd.Width, bd.Height, 16, 16, hd.Width, hd.Height, 0, 0};
 			ctx->UpdateSubresource(g_expo_cb, 0, nullptr, cbv, 0, 0);
 			ID3D11ComputeShader* old_cs = nullptr;
 			ID3D11ClassInstance* old_ci[256];
@@ -1249,6 +1269,7 @@ bool impacts_frame(int stage)
 	// overlay stage: this frame's own main view (already written) and a fresh Lua camera; Present: the frame just done
 	if (stage != 2 && !read_cam(g_cam)) return false;
 	if (!frame_camera(cv, stage != 2 ? g_main_proj : g_prev_main_proj)) return false;
+	if ((stage == 3 || stage == 4) && g_depth_w && g_depth_h) { cv.W = int(g_depth_w); cv.H = int(g_depth_h); }   // the 3-D scene's size (smaller with an upscaler)
 	LARGE_INTEGER t0, t1;
 	QueryPerformanceCounter(&t0);
 	// done, or from before a mission restart (model time went back: the shot would replay at its old place later)
@@ -1459,7 +1480,7 @@ void ov_bind(command_list* cmd, uint32_t count, const resource_view* rtvs, resou
 	}
 	std::lock_guard<std::mutex> lk(g_mx);
 	g_ov_rt = rt; g_ov_fmt = fmt; g_ov_samples = smp;
-	if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && smp > 1 && dsv.handle && native_dsv_resource(dsv.handle) == g_depth_res) { g_hdr_res = rt; g_hdr_sd_binds++; }
+	if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && dsv.handle && native_dsv_resource(dsv.handle) == g_depth_res) { g_hdr_res = rt; g_hdr_sd_binds++; }   // MSAA or not
 	g_ov_ds = native_dsv_resource(dsv.handle);
 }
 void calib_capture(ID3D11DeviceContext* ctx);
@@ -1673,19 +1694,41 @@ bool ov_dispatch(command_list* cmd, uint32_t, uint32_t, uint32_t)
 	return false;
 }
 
+bool g_comp_now = false;   // the current draw puts DCS's clouds into the picture
+// whether the bound pixel shader reads the scene depth as a texture (only asked for depth-less draws into the HDR scene)
+bool ps_reads_scene_depth(ID3D11DeviceContext* ctx)
+{
+	if (!ctx || !g_depth_res) return false;
+	ID3D11ShaderResourceView* v[16] = {};
+	ctx->PSGetShaderResources(0, 16, v);
+	bool hit = false;
+	for (auto* sv : v) {
+		if (!sv) continue;
+		ID3D11Resource* r = nullptr;
+		sv->GetResource(&r);
+		if (r && reinterpret_cast<uint64_t>(r) == g_depth_res) hit = true;
+		if (r) r->Release();
+		sv->Release();
+	}
+	return hit;
+}
 void ov_before_draw(command_list* cmd)
 {
 	if (!g_last_queue || cmd != g_last_queue->get_immediate_command_list()) return;
 	std::lock_guard<std::mutex> lk(g_mx);
-	if (g_ov_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && g_ov_samples > 1 && g_ov_ds) {
+	if (g_ov_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && g_ov_ds) {   // (MSAA or not)
 		g_hdr_draws[g_ov_ds]++;
 		if (g_ov_ds == g_depth_res) g_hdr_ok_frame = g_frame;   // the proper draw point exists this frame (shots or not)
 	}
 
-	if (g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds) {   // (every frame, shots or not: next frame's draw point needs it)
+	// the draw that puts DCS's clouds into the picture (recognised with MSAA on and off)
+	const bool comp_now = g_hdr_res && g_ov_rt == g_hdr_res && g_hdr_scene_seen && g_ov_ds != g_depth_res &&
+	                      (g_ov_ds || ps_reads_scene_depth(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native())));
+	g_comp_now = comp_now;
+	if (g_hdr_res && g_ov_rt == g_hdr_res && (g_ov_ds || comp_now)) {   // (every frame, shots or not: next frame's draw point needs it)
 		if (g_ov_ds == g_depth_res) {
 			g_hdr_scene_seen = true;
-		} else if (g_hdr_scene_seen) {
+		} else if (comp_now) {
 			if (g_comp_draws == 0) {
 				restore_depth(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));   // (before DCS's clouds go into the picture)
 				probe_copy(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));      // DCS's cloud amount at our probes
@@ -1733,7 +1776,7 @@ void ov_before_draw(command_list* cmd)
 		// lead 2026-11-28: drawn before DCS's clouds, our smoke had hard edges against them and switched between in front
 		// of and behind the same cloud as the camera turned. Draw right after the clouds are in the picture, at the first
 		// draw of any kind (often nothing else is drawn into the scene after them) and before contrails and missile smoke.
-		const bool comp_draw = g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds && g_ov_ds != g_depth_res;
+		const bool comp_draw = g_comp_now;
 		if (g_hdr_res && g_comp_draws > 0 && g_comp_draws >= g_comp_draws_prev && !comp_draw) {
 			auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
 			restore_depth(ctx);   // (normally done already)
@@ -1924,7 +1967,7 @@ void on_reshade_present(effect_runtime*)
 // For one frame: every render-target / depth binding (with each colour target's size and format), how many draws
 // ran under it, and clears. Registered under the loader's module only while tracing (the loader's own bind thunk
 // forwards just the depth view, and changing that needs a DCS restart). Trigger: file bin\missile_fx\trace_frame.
-struct TraceEv { char kind; uint64_t rt0, ds; uint32_t w, h, fmt, samples, n_rt, draws; };
+struct TraceEv { char kind; uint64_t rt0, ds; uint32_t w, h, fmt, samples, n_rt, draws; uint64_t srv[6] = {}; };
 std::vector<TraceEv> g_trace;
 int g_trace_state = 0;   // 0 idle, 1 armed (start at next present), 2 recording
 bool g_trace_registered = false;
@@ -1949,13 +1992,26 @@ void t_bind(command_list*, uint32_t count, const resource_view* rtvs, resource_v
 	}
 	g_trace.push_back(e);
 }
-void t_draw_count()
+void t_draw_count(command_list* cmd)
 {
 	if (g_trace_state != 2 || g_trace.empty()) return;
-	g_trace.back().draws++;
+	TraceEv& e = g_trace.back();
+	if (e.draws++ == 0 && cmd) {   // the first draw under this binding: which textures its pixel shader reads
+		ID3D11ShaderResourceView* v[16] = {};
+		reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native())->PSGetShaderResources(0, 16, v);
+		int k = 0;
+		for (int i = 0; i < 16; i++) {
+			if (!v[i]) continue;
+			ID3D11Resource* r = nullptr;
+			v[i]->GetResource(&r);
+			if (r && k < 6) e.srv[k++] = reinterpret_cast<uint64_t>(r);
+			if (r) r->Release();
+			v[i]->Release();
+		}
+	}
 }
-bool t_draw(command_list*, uint32_t, uint32_t, uint32_t, uint32_t) { std::lock_guard<std::mutex> lk(g_mx); t_draw_count(); return false; }
-bool t_draw_indexed(command_list*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { std::lock_guard<std::mutex> lk(g_mx); t_draw_count(); return false; }
+bool t_draw(command_list* c, uint32_t, uint32_t, uint32_t, uint32_t) { std::lock_guard<std::mutex> lk(g_mx); t_draw_count(c); return false; }
+bool t_draw_indexed(command_list* c, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { std::lock_guard<std::mutex> lk(g_mx); t_draw_count(c); return false; }
 bool t_clear_rt(command_list*, resource_view rtv, const float*, uint32_t, const rect*)
 {
 	std::lock_guard<std::mutex> lk(g_mx);
@@ -2011,12 +2067,26 @@ void trace_write()
 	out += b;
 	for (size_t i = 0; i < g_trace.size(); i++) {
 		auto& e = g_trace[i];
-		if (e.kind == 'B')
-			std::snprintf(b, sizeof b, "%5u B rt0 %llx %4ux%-4u fmt %2u x%u nRT %u  ds %llx%s  draws %u\n", unsigned(i), (unsigned long long)e.rt0, e.w, e.h,
-			              e.fmt, e.samples, e.n_rt, (unsigned long long)e.ds, e.ds == g_depth_res ? " (SCENE DEPTH)" : "", e.draws);
-		else
+		if (e.kind != 'B') {
 			std::snprintf(b, sizeof b, "%5u C rt %llx\n", unsigned(i), (unsigned long long)e.rt0);
+			out += b;
+			continue;
+		}
+		std::snprintf(b, sizeof b, "%5u B rt0 %llx %4ux%-4u fmt %2u x%u nRT %u  ds %llx%s  draws %u", unsigned(i), (unsigned long long)e.rt0, e.w, e.h,
+		              e.fmt, e.samples, e.n_rt, (unsigned long long)e.ds, e.ds == g_depth_res ? " (SCENE DEPTH)" : "", e.draws);
 		out += b;
+		if (e.srv[0]) out += "  reads";   // the pixel shader's textures at the first draw: #n = drawn into under binding n, D = scene depth
+		for (uint64_t r : e.srv) {
+			if (!r) break;
+			int from = -1;
+			for (size_t j = i; j-- > 0;)
+				if (g_trace[j].kind == 'B' && g_trace[j].rt0 == r && g_trace[j].draws) { from = int(j); break; }
+			if (r == g_depth_res) std::snprintf(b, sizeof b, " D");
+			else if (from >= 0) std::snprintf(b, sizeof b, " #%d", from);
+			else std::snprintf(b, sizeof b, " %llx", (unsigned long long)r);
+			out += b;
+		}
+		out += "\n";
 	}
 	write_file(g_base + name, out.data(), out.size());
 	logf("trace: %u events written to %ls", unsigned(g_trace.size()), name);
@@ -2309,7 +2379,7 @@ void choose_depth()
 	for (auto& [res, n] : g_draws_prev) {
 		if (n <= best_n) continue;
 		auto it = g_tex_info.find(res);
-		if (it == g_tex_info.end() || it->second.w != g_bb_w || it->second.h != g_bb_h) continue;
+		if (it == g_tex_info.end() || !mfx::scene_size_ok(it->second.w, it->second.h, g_bb_w, g_bb_h)) continue;
 		best = res; best_n = n;
 	}
 	{   // the HDR scene's own depth wins whenever there is one; of several, the one most used over the whole frame
@@ -2317,7 +2387,7 @@ void choose_depth()
 		uint32_t fn = 0;
 		const uint64_t hb = mfx::pick_hdr_depth(g_hdr_draws_prev, g_draws_prev, [](uint64_t res) {
 			auto it = g_tex_info.find(res);
-			return it != g_tex_info.end() && it->second.w == g_bb_w && it->second.h == g_bb_h;
+			return it != g_tex_info.end() && mfx::scene_size_ok(it->second.w, it->second.h, g_bb_w, g_bb_h);
 		}, 3, &fn);
 		if (hb) {
 			best = hb;
@@ -2327,7 +2397,7 @@ void choose_depth()
 	g_depth_top.clear();
 	for (auto& [res, n] : g_draws_prev) {
 		auto it = g_tex_info.find(res);
-		if (n >= 5 && it != g_tex_info.end() && it->second.w == g_bb_w && it->second.h == g_bb_h) g_depth_top.push_back({res, n});
+		if (n >= 5 && it != g_tex_info.end() && mfx::scene_size_ok(it->second.w, it->second.h, g_bb_w, g_bb_h)) g_depth_top.push_back({res, n});
 	}
 	std::sort(g_depth_top.begin(), g_depth_top.end(), [](auto& a, auto& b) { return a.second > b.second; });
 	if (g_depth_top.size() > 3) g_depth_top.resize(3);

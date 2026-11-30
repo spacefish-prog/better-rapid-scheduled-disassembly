@@ -107,6 +107,20 @@ int main()
 		CHECK(mfx::pick_hdr_depth(M{}, frame, all_ok, 3, nullptr) == 0);
 	}
 
+	{   // scene size: native, upscaled (DLSS quality 2/3, performance 1/2, ultra performance 1/3, odd roundings), not other shapes
+		CHECK(mfx::scene_size_ok(1920, 1080, 1920, 1080));
+		CHECK(mfx::scene_size_ok(1280, 720, 1920, 1080));
+		CHECK(mfx::scene_size_ok(1707, 960, 2560, 1440));
+		CHECK(mfx::scene_size_ok(960, 540, 1920, 1080));
+		CHECK(mfx::scene_size_ok(640, 360, 1920, 1080));
+		CHECK(mfx::scene_size_ok(1279, 719, 1920, 1080));
+		CHECK(!mfx::scene_size_ok(480, 270, 1920, 1080));     // quarter size: cloud and bloom buffers
+		CHECK(!mfx::scene_size_ok(1024, 1024, 1920, 1080));   // shadow maps
+		CHECK(!mfx::scene_size_ok(2560, 1440, 1920, 1080));   // bigger than the picture
+		CHECK(!mfx::scene_size_ok(1920, 1200, 1920, 1080));
+		CHECK(!mfx::scene_size_ok(0, 0, 1920, 1080));
+	}
+
 	std::printf(fails ? "%d FAILED\n" : "math OK\n", fails);
 	return fails ? 1 : 0;
 }
