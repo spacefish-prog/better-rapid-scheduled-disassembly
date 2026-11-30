@@ -24,14 +24,12 @@ warheads look like they throw glowing hot rebar in a ring around themeselves, an
 explosions leave ponderous, burning clouds and showers of shrapnel.
 
 Features:
-- **Physics based volumetric detonations.** Every burst has a flash, a fireball and a smoke cloud. Size, shape and
-  timing account for the warhead's mass and type (continuous-rod, blast, or HE-fragmentation) and the
-  missile's speed and direction. No two bursts look the same because they are
-  dynamically created. 
+- **Physics based volumetric detonations.** Size, shape and timing account for the warhead's mass and type (continuous-rod, blast, or HE-fragmentation)
+  and the missile's speed and direction. No two bursts look the same because they are dynamically created. 
 - **Explosive breakups.** Burning pieces of the missile scatter, tumble, trail smoke, slow down and
   fall. A big SAM throws many of them; an air-to-air missile throws a few.
-- **Runaway motors.** Based on footage of an actual guideline detonation. There is a probability that an SA-2 whose warhead goes off while its motor is still burning can keep flying: the motor
-  booster section carries on through the burst, damaged and unguided.
+- **Runaway motors.** There is a probability that an SA-2 whose warhead goes off while its motor is still burning can keep flying: the motor
+  section carries on unguided burning whatever fuel is left. I modeled this off a real Guideline detonation video, so it's possible apparently.
 - **Smoke clouds.** Clouds stretch along the missile's path, linger for half a minute or more, spread, grey
   with age and drift with the mission's wind.
 - **Lightweight volumetrics.** Performance on mid range consumer hardware is important. A large SAM burst costs well under 1 ms of GPU time at 1080p on an RTX 4070. Your mileage may vary and all that.
@@ -101,14 +99,14 @@ In a mission, hold **Ctrl + Alt + Shift** and press:
 
 ## Known limits
 
-- **DirectX 11 only.** A future move of DCS to Vulkan would need a new version.
+- **Settings haven't been tested.** I got no clue how this will look at all settings levels.
 - **VR has not been tested.**
 - **Multiplayer:** bursts are only picked up if the server lets clients export objects. Many do. As a client the mod
   cannot read warhead masses, so it uses typical sizes.
 
 ## Uninstall
 
-Delete these, then restart DCS:
+Delete these:
 - `mfx_loader.addon64` and the `missile_fx\` folder, in your ReShade folder;
 - `Scripts\Hooks\missile_fx_hook.lua` and the `Scripts\MissileFX\` folder, in Saved Games.
 
