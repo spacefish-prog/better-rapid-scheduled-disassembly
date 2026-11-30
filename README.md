@@ -45,11 +45,11 @@ Only missiles are affected. Bombs, rockets, shells and ground impacts keep DCS's
 ## Install
 
 1. **Install ReShade "with full add-on support"** for DCS, if you haven't already.
-   - Run the installer and pick the DCS executable you start the game with. For most people, that's `DCS World\bin-mt\DCS.exe`although you can also run this on legacy `DCS World\bin\DCS.exe`.
+   - Run the installer and pick the DCS.exe you start the game with.
    - Choose **DirectX 10/11/12**.
    - You can skip the effect packages if you want.
 2. **Download** The latest release from [Releases page](https://github.com/spacefish-prog/better-rapid-scheduled-disassembly/releases) and unzip it anywhere.
-3. **Copy the contents of `ReShade folder\`** into the folder where ReShade was installed for example `DCS World\bin-mt\`.
+3. **Copy the contents of `ReShade folder\`** into the folder where ReShade was installed for example `DCS World\bin-mt\` or 'DCS World\bin.
    - If your `ReShade.ini` has an `AddonPath=` line, copy them into that folder instead.
 4. **Copy the contents of `Saved Games DCS\`**  into your DCS Saved Games folder: `%USERPROFILE%\Saved Games\DCS\`, or `Saved Games\DCS.openbeta\` on older installs. Let
    them merge with the existing `Scripts` folder.
