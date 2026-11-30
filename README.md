@@ -99,7 +99,7 @@ In a mission, hold **Ctrl + Alt + Shift** and press:
 
 ## Known limits
 
-- **Settings haven't been tested.** I got no clue how this will look at all settings levels.
+- **Settings haven't been tested.** I got no clue how this will look at your settings. If something looks off, file a report so it can be fixed for everyone!
 - **VR has not been tested.**
 - **Multiplayer:** bursts are only picked up if the server lets clients export objects. Many do. As a client the mod
   cannot read warhead masses, so it uses typical sizes.
