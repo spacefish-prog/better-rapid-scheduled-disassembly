@@ -96,7 +96,9 @@ In a mission, hold **Ctrl + Alt + Shift** and press:
 
 - **Emergency off:** create an empty file named `impacts_off` in the `missile_fx\` folder. Drawing stops at once.
   Delete the file to switch back on.
-
+## Known issues
+- **Upscaling breaks depth** Explosions always draw in front of everything. Fix in the works for next release, until then disable upscaling and use MSAA.
+  
 ## Known limits
 
 - **Settings haven't been tested.** I got no clue how this will look at your settings. If something looks off, file a report so it can be fixed for everyone!
