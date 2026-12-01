@@ -3,12 +3,13 @@
 --
 -- How the hook reaches the renderer (mfx_core, the ReShade add-on):
 --   * every simulation frame: the camera and DCS model time, one UDP packet to 127.0.0.1:42071 (LuaSocket ships with
---     DCS). Format: "MFXC1 seq model_t px py pz fx fy fz ux uy uz rx ry rz" (addon/src/mfx_math.hpp parse_cam_packet)
+--     DCS). Format: "MFXC1 seq model_t px py pz fx fy fz ux uy uz rx ry rz ground" (addon/src/mfx_math.hpp parse_cam_packet)
 --   * every ~2 s: where and when the mission is, for the real sun (lead 2026-11-28: at night our smoke was lit like
 --     noon). Same port. "MFXG1 lat lon year month day seconds_of_day utc_offset_h" (mfx_math.hpp parse_geo_packet)
 --   * every missile that bursts in the air: one line appended to mfx_events.txt beside this file,
---     "seq model_t x y z vx vy vz kg a2a weapon wind_x wind_z flight_s" (addon/src/impacts_sim.hpp parse_event_line;
---     flight_s = seconds since launch, -1 unknown: a motor still burning can run away after the burst) - only
+--     "seq model_t x y z vx vy vz kg a2a weapon wind_x wind_z flight_s [g step n heights.. water]" (addon/src/impacts_sim.hpp
+--     parse_event_line; flight_s = seconds since launch, -1 unknown: a motor still burning can run away after the burst;
+--     the g block = the terrain round the burst, where falling pieces strike the ground) - only
 --     while the renderer's heartbeat (mfx_core_alive.txt) is fresh; otherwise DCS's own explosion is all there is.
 -- Bombs, rockets, shells and ground impacts are left to DCS's default effects (lead 2026-11-27: "default explosions
 -- are fine for now").
@@ -24,6 +25,9 @@ local MFX = {
 	-- warhead kg when the mission script could not record it (multiplayer client): air-to-air 3 kg, others 50 kg
 	-- (the renderer applies the air-to-air factor itself)
 	fallback_kg_a2a = 3, fallback_kg = 50,
+	-- the ground round each burst, for pieces that come down on it (a small impact where they strike): an n x n grid of
+	-- terrain heights, step metres apart, centred on the burst. 0 = send no ground (nothing strikes it)
+	ground_grid_n = 5, ground_grid_m = 400,
 	-- the mission clock's offset from UTC by map (hours), for the sun's position. The maps' real local standard time -
 	-- not checked against DCS for every map (the renderer logs the sun it works out: "sun: elevation ..." in mfx.log).
 	-- A map not listed uses its longitude / 15.
@@ -69,6 +73,25 @@ local function terrain_height(x, z)
 	local h = Export and Export.LoGetAltitude and Export.LoGetAltitude(x, z)
 	if h == nil and terrain and terrain.GetHeight then h = terrain.GetHeight(x, z) end
 	return h or 0
+end
+-- is (x, z) water? The terrain module's surface type when it answers, else "at sea level"
+local function terrain_water(x, z)
+	if terrain and terrain.GetSurfaceType then
+		local ok, st = pcall(terrain.GetSurfaceType, x, z)
+		if ok and type(st) == "string" then st = string.lower(st); return st:find("water", 1, true) ~= nil or st:find("sea", 1, true) ~= nil end
+	end
+	return terrain_height(x, z) <= 0.5
+end
+-- the ground block of a burst line: "g step n h(0,0) h(0,1) .. h(n-1,n-1) water" (x-major; impacts_sim.hpp parse_ground)
+local function ground_block(x, z)
+	local n, step = math.floor(MFX.ground_grid_n or 0), MFX.ground_grid_m or 0
+	if n < 1 then return "" end
+	n = math.min(n, 9)
+	local half, hs = (n - 1) / 2, {}
+	for i = 0, n - 1 do
+		for j = 0, n - 1 do hs[#hs + 1] = string.format("%.1f", terrain_height(x + (i - half) * step, z + (j - half) * step)) end
+	end
+	return string.format(" g %.1f %d %s %d", step, n, table.concat(hs, " "), terrain_water(x, z) and 1 or 0)
 end
 
 -- exported "weapons" that never make a missile air burst: decoys and ejected debris, and ballistic missiles (which
@@ -186,8 +209,9 @@ local function send_camera(c, t)
 	local u = udp()
 	if not u then return end
 	cb.cam_seq = (cb.cam_seq or 0) + 1
-	pcall(u.sendto, u, string.format("MFXC1 %d %.4f %.3f %.3f %.3f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f", cb.cam_seq, t,
-		c.p.x, c.p.y, c.p.z, c.x.x, c.x.y, c.x.z, c.y.x, c.y.y, c.y.z, c.z.x, c.z.y, c.z.z), "127.0.0.1", MFX.cam_port)
+	-- last field: the terrain height under the camera (test bursts strike it)
+	pcall(u.sendto, u, string.format("MFXC1 %d %.4f %.3f %.3f %.3f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.1f", cb.cam_seq, t,
+		c.p.x, c.p.y, c.p.z, c.x.x, c.x.y, c.x.z, c.y.x, c.y.y, c.y.z, c.z.x, c.z.y, c.z.z, terrain_height(c.p.x, c.p.z)), "127.0.0.1", MFX.cam_port)
 end
 -- the mission's date / start time / map, read once per mission (DCS.getCurrentMission copies the whole mission table)
 local function mission_clock()
@@ -215,12 +239,12 @@ local function send_geo(c, t)
 	pcall(u.sendto, u, string.format("MFXG1 %.5f %.5f %d %d %d %.1f %.2f", g.latitude, g.longitude, mc.y, mc.m, mc.d, mc.start + t, utc),
 		"127.0.0.1", MFX.cam_port)
 end
-local function send_burst(t, x, y, z, v, kg, a2a, name, wx, wz, flight)
+local function send_burst(t, x, y, z, v, kg, a2a, name, wx, wz, flight, ground)
 	cb.ev_seq = (cb.ev_seq or 0) + 1
 	local f = io.open(EVENTS_FILE, "a")
 	if not f then return false end
-	f:write(string.format("%d %.3f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %d %s %.2f %.2f %.2f\n", cb.ev_seq, t, x, y, z, v.x, v.y, v.z, kg, a2a,
-		(string.gsub(name and name ~= "" and tostring(name) or "?", "%s", "_")), wx or 0, wz or 0, flight or -1))
+	f:write(string.format("%d %.3f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %d %s %.2f %.2f %.2f%s\n", cb.ev_seq, t, x, y, z, v.x, v.y, v.z, kg, a2a,
+		(string.gsub(name and name ~= "" and tostring(name) or "?", "%s", "_")), wx or 0, wz or 0, flight or -1, ground or ""))
 	f:close()
 	return true
 end
@@ -282,7 +306,7 @@ local function vanished(m, t, cam)
 	local kg = kg_dcs or (a2a == 1 and MFX.fallback_kg_a2a or MFX.fallback_kg)
 	local wx, wz = mission_wind(x, y, z)
 	local flight = m.launch_t and (t - m.launch_t) or -1
-	if send_burst(t, x, y + MFX.anchor_lift_m, z, vel, kg, a2a, m.name, wx, wz, flight) then
+	if send_burst(t, x, y + MFX.anchor_lift_m, z, vel, kg, a2a, m.name, wx, wz, flight, ground_block(x, z)) then
 		L(string.format("%s burst -> renderer, %.0f m/s, %.1f s after launch, %s%s", tostring(m.name), speed, flight,
 			kg_dcs and string.format("%.1f kg warhead", kg_dcs) or string.format("no mass from DCS: %.1f kg assumed", kg),
 			a2a == 1 and ", air-to-air" or ""))

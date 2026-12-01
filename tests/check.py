@@ -54,7 +54,8 @@ geo = [u.split("|", 2) for u in udp if u.split("|", 2)[2].startswith("MFXG1")]
 check(all(h == "127.0.0.1" and p == "42071" for h, p, _ in cam), "every packet goes to 127.0.0.1:42071")
 pk = [d.split() for _, _, d in cam]
 check(len(pk) == meta["frames"], f"one camera packet per frame ({len(pk)} for {meta['frames']} frames)")
-check(all(p[0] == "MFXC1" and len(p) == 15 for p in pk), "packets are 'MFXC1' + 14 fields")
+check(all(p[0] == "MFXC1" and len(p) == 16 for p in pk), "packets are 'MFXC1' + 15 fields")
+check(all(p[15] == "0.0" for p in pk), "the last camera field is the terrain height under the camera")
 seqs = [int(p[1]) for p in pk]
 check(all(b > a for a, b in zip(seqs, seqs[1:])), "sequence numbers rise, across the live reloads too")
 ts = [float(p[2]) for p in pk]
@@ -76,7 +77,10 @@ open(os.path.join(ROOT, "addon", "tests", "data", "lua_geo.txt"), "w").write("\n
 
 # bursts: the four missile air bursts, nothing for the bomb or for the missile that only left the export
 ev = [l.split() for l in evs]
-check(len(ev) == 4 and all(len(e) == 14 for e in ev), f"four bursts, 14 fields each (got {len(ev)})")
+# 14 fields, then the ground block: "g 400.0 5" + 25 terrain heights + the water flag (the harness's terrain is sea level)
+check(len(ev) == 4 and all(len(e) == 14 + 3 + 25 + 1 for e in ev), f"four bursts, 14 fields + a 5 x 5 ground block each (got {len(ev)})")
+check(all(e[14:17] == ["g", "400.0", "5"] and all(h == "0.0" for h in e[17:42]) and e[42] == "1" for e in ev),
+      "ground block: a 5 x 5 grid 400 m apart, the terrain's heights, water at sea level")
 by = {e[10]: e for e in ev}
 check(set(by) == {"SA-6_3M9", "SA5B55", "AIM_120C", "SA2V755"}, f"SAM, SA-10, AIM-120 and SA-2 bursts, names made safe ({sorted(by)})")
 check(not any("MK_82" in l or "AIM_9X" in l for l in evs), "no burst for the bomb's ground impact or the missile that only left the export")

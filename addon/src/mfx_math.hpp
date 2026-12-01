@@ -14,18 +14,23 @@ struct Cam {            // the hook's camera (UDP packets), DCS world: x north, 
 	double fwd[3], up[3], right[3];
 	double t;
 	uint32_t updates;
+	double ground;      // terrain height under the camera (optional 15th field; newer hooks), for test bursts
+	bool has_ground;
 };
 
 // one camera packet from mfx_logic.lua (UDP to 127.0.0.1:CAM_PORT, every simulation frame):
-//   "MFXC1 seq model_t px py pz fx fy fz ux uy uz rx ry rz"   (fwd/up/right = LoGetCameraPosition x/y/z axes)
+//   "MFXC1 seq model_t px py pz fx fy fz ux uy uz rx ry rz [ground]"   (fwd/up/right = LoGetCameraPosition x/y/z axes;
+//   ground = terrain height under the camera, newer hooks only)
 constexpr int CAM_PORT = 42071;
 inline bool parse_cam_packet(const char* s, Cam& c, unsigned long long& seq)
 {
-	double v[13];
-	if (std::sscanf(s, "MFXC1 %llu %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &seq, &v[0], &v[1], &v[2], &v[3], &v[4],
-	                &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12]) != 14)
-		return false;
+	double v[13], gnd = 0;
+	const int n = std::sscanf(s, "MFXC1 %llu %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &seq, &v[0], &v[1], &v[2], &v[3], &v[4],
+	                          &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12], &gnd);
+	if (n != 14 && n != 15) return false;
 	for (double x : v) if (!std::isfinite(x)) return false;
+	c.has_ground = n == 15 && std::isfinite(gnd);
+	c.ground = c.has_ground ? gnd : 0;
 	c.t = v[0];
 	for (int i = 0; i < 3; i++) { c.pos[i] = v[1 + i]; c.fwd[i] = v[4 + i]; c.up[i] = v[7 + i]; c.right[i] = v[10 + i]; }
 	return true;

@@ -584,6 +584,9 @@ int main(int argc, char** argv)
 			else CHECK(ei.flight_s == -1, "%s: already flying when the hook started, launch time must be unknown (%.2f)", ei.weapon.c_str(), ei.flight_s);
 			if (ei.weapon == "SA-6_3M9") CHECK(X.key == "SA-6" && X.kg_drawn == 59 && ei.a2a_hint == 0, "SA-6 event -> %s %.0f kg", X.key.c_str(), X.kg_drawn);
 			CHECK(!X.pieces.empty() && X.life_max > 1, "event shot %s draws nothing", ei.weapon.c_str());
+			// the hook's ground block reaches the sim: 5 x 5, 400 m apart, centred on the burst, sea level (water)
+			CHECK(ei.ground.known() && ei.ground.n == 5 && ei.ground.step == 400 && ei.ground.water && ei.ground.cx == ei.pos.x &&
+			      ei.ground.cz == ei.pos.z && ei.ground.at(ei.pos.x, ei.pos.z) == 0, "%s: the hook's ground block did not arrive", ei.weapon.c_str());
 		}
 		CHECK(parsed == 4, "parsed %d of the 4 Lua events", parsed);
 		ShotIn u; u.weapon = "SOME_NEW_AAM"; u.kg = 10; u.a2a_hint = 1;
@@ -890,6 +893,104 @@ int main(int argc, char** argv)
 		CHECK(worst_rate_cv > 0.25, "runaway corkscrew too regular (turn-rate variation %.2f): a clean helix", worst_rate_cv);
 		std::printf("runaway motor: %d/400 by chance (%.2f), >= %.0f m past the burst, >= %.0f m off straight, turn-rate variation >= %.2f\n",
 		            n_run, ch, past_min, max_dev_min, worst_rate_cv);
+	}
+
+	// pieces that come down on the ground (the project lead 2026-12-01): every glowing piece ends where it first meets
+	// the ground from above, with a small impact there; unknown ground = exactly the burst as before
+	{
+		CHECK(cfg["ground_impact"].type == Json::Obj, "impacts.json: ground_impact block missing");
+		auto low = [&](uint64_t seed, double gy, bool with_ground) {
+			ShotIn in; in.weapon = "SA5B55"; in.kg = 133; in.pos = V3(0, gy + 150, 0); in.vel = V3(900, -250, 0); in.seed = seed;
+			if (with_ground) { in.ground.n = 1; in.ground.h = {gy}; in.ground.cx = 0; in.ground.cz = 0; }
+			return simulate(in, cfg);
+		};
+		int n_hits = 0, n_shots_hit = 0;
+		bool under = false, at_ground = true, same = true, prims_ok = true, inside = true, sane_cut = true;
+		const size_t cap = size_t(cfg["ground_impact"]["max_per_shot"].d());
+		for (uint64_t sd = 1; sd <= 10; sd++) {
+			Shot A = low(sd, 1000, true), B = low(sd, 1000, false);
+			CHECK(B.hits.empty(), "ground impacts with no ground known");
+			CHECK(A.pieces.size() == B.pieces.size(), "the ground changed the piece count");
+			CHECK(A.hits.size() <= cap, "%zu impacts, more than max_per_shot %zu", A.hits.size(), cap);
+			n_hits += int(A.hits.size()); n_shots_hit += !A.hits.empty();
+			for (size_t i = 0; i < A.pieces.size(); i++) {
+				const Piece& a = A.pieces[i], &b = B.pieces[i];
+				for (auto& p : a.p) under |= p.y < 1000 - 1e-3;   // nothing flies on underground
+				// the path is the same up to the ground (the cut keeps every sample above it, then the crossing point)
+				for (size_t k = 0; k + 1 < a.p.size() && same; k++) same = len(a.p[k] - b.p[k]) == 0;
+				if (a.p.size() < b.p.size()) {
+					const double end = (a.kind == Piece::Spark || a.kind == Piece::Rod) ? a.life : a.burn;
+					sane_cut &= std::fabs(a.p.back().y - 1000) < 1e-6 && end == double(a.t.back()) && a.t.size() == a.p.size() &&
+					            (a.ph.empty() || a.ph.size() == a.p.size());
+				}
+			}
+			for (auto& h : A.hits) at_ground &= std::fabs(h.p.y - 1000) < 1e-6 && h.r > 0 && h.life > 0 && std::isfinite(h.glow.x);
+			for (auto& h : A.hits) {
+				for (double da : {0.01, 0.2, 1.0, 0.95 * h.life}) {
+					const double age = h.t + da;
+					Prims P = primitives(A, age, cfg);
+					bool dust = false;
+					for (auto& b : P.blobs) {
+						prims_ok &= std::isfinite(b.rho) && std::isfinite(b.c.x) && std::isfinite(b.em.x) && b.rho >= 0;
+						dust |= b.rho > 0 && b.c.y > 1000 && b.c.y < 1000 + 20 * h.r + 30 && std::fabs(b.c.x - h.p.x) < 6 * h.r + 50;
+					}
+					prims_ok &= dust;
+					V3 lo, hi;
+					shot_bounds(A, age, lo, hi);
+					inside &= h.p.x >= lo.x && h.p.x <= hi.x && h.p.y >= lo.y && h.p.y <= hi.y && h.p.z >= lo.z && h.p.z <= hi.z;
+				}
+			}
+			CHECK(A.life_max >= B.life_max - 1e-9 || !A.hits.empty(), "life_max shrank");
+		}
+		CHECK(!under, "a piece flew on below the ground");
+		CHECK(n_shots_hit == 10 && n_hits >= 20, "an SA-10 150 m above the ground, diving: %d impacts over %d of 10 shots", n_hits, n_shots_hit);
+		CHECK(at_ground, "an impact not on the ground, or with no size / life");
+		CHECK(same, "the ground changed a piece's path above it (its own random stream)");
+		CHECK(sane_cut, "a cut path: its end is not the crossing point, or its samples / life disagree");
+		CHECK(prims_ok, "an impact draws no dust puff near the ground, or a non-finite one");
+		CHECK(inside, "an impact outside the shot's bounds (would be culled off screen)");
+		{   // high above the ground: nothing reaches it, the burst is exactly as before
+			ShotIn in; in.weapon = "AIM_120C"; in.kg = 22; in.pos = V3(0, 8000, 0); in.vel = V3(900, 0, 0); in.seed = 3;
+			Shot B = simulate(in, cfg);
+			in.ground.n = 1; in.ground.h = {0};
+			Shot A = simulate(in, cfg);
+			bool eq = A.hits.empty() && A.pieces.size() == B.pieces.size() && A.life_max == B.life_max;
+			for (size_t i = 0; i < A.pieces.size() && eq; i++) eq = A.pieces[i].p.size() == B.pieces[i].p.size();
+			CHECK(eq, "an AIM-120 8 km up: the ground changed the burst");
+		}
+		{   // the runaway motor striking the ground: its trail cut points and flame directions stay consistent
+			int struck = 0;
+			for (uint64_t sd = 1; sd <= 10; sd++) {
+				ShotIn in; in.weapon = "SA2V755"; in.kg = 196; in.pos = V3(0, 300, 0); in.vel = V3(650, -60, 0); in.seed = sd;
+				in.flight_s = 12; in.runaway = 1; in.ground.n = 1; in.ground.h = {0};
+				Shot S = simulate(in, cfg);
+				for (auto& p : S.pieces)
+					if (p.kind == Piece::Motor) {
+						const bool ok = !p.cut.empty() && p.cut.back() == p.p.size() - 1 && p.ax.size() == p.p.size() && p.burn == double(p.t.back());
+						CHECK(ok || p.p.back().y > 1e-6, "seed %llu: runaway motor cut at the ground inconsistently", (unsigned long long)sd);
+						struck += p.p.back().y < 1e-6;
+						for (double age = 0; age < S.life_max; age += 0.37) { Prims P = primitives(S, age, cfg); (void)P; }
+					}
+			}
+			CHECK(struck >= 3, "a runaway motor 300 m up, diving: struck the ground in only %d of 10", struck);
+		}
+		{   // the hook's ground block: parsed, centred on the burst, bilinear between the grid points; junk = no ground
+			ShotIn e; double t; unsigned long long sq;
+			CHECK(parse_event_line("7 1.000 100.00 500.00 -200.00 1.00 -1.00 0.00 20.00 0 SA5B55 0.00 0.00 -1.00 g 400.0 3 "
+			                       "0 0 0 10 10 10 20 20 20 0", e, t, sq) && e.ground.known() && e.ground.n == 3 && !e.ground.water,
+			      "event line with a ground block not parsed");
+			CHECK(std::fabs(e.ground.at(100, -200) - 10) < 1e-9 && std::fabs(e.ground.at(300, -200) - 15) < 1e-9 &&
+			      std::fabs(e.ground.at(100 + 5000, 0) - 20) < 1e-9 && std::fabs(e.ground.at(100 - 5000, 0) - 0) < 1e-9,
+			      "ground grid: centre %.2f, half-way %.2f, past the edges", e.ground.at(100, -200), e.ground.at(300, -200));
+			CHECK(parse_event_line("7 1.000 0 5 0 1 -1 0 20 0 X 0 0 -1 g 0 1 2.5 1", e, t, sq) && e.ground.known() && e.ground.water &&
+			      e.ground.at(1e4, 1e4) == 2.5, "a one-point ground block over water");
+			CHECK(parse_event_line("7 1.000 0 5 0 1 -1 0 20 0 X 0 0 -1 g 400 3 1 2", e, t, sq) && !e.ground.known(), "a short ground block must leave the ground unknown");
+			CHECK(parse_event_line("7 1.000 0 5 0 1 -1 0 20 0 X 0 0 -1", e, t, sq) && !e.ground.known(), "no ground block: ground unknown");
+			Cam c{};
+			CHECK(parse_cam_packet("MFXC1 3 1 0 2000 0 1 0 0 0 1 0 0 0 1 123.5", c, sq) && c.has_ground && c.ground == 123.5, "camera packet's ground");
+			CHECK(parse_cam_packet("MFXC1 3 1 0 2000 0 1 0 0 0 1 0 0 0 1", c, sq) && !c.has_ground, "camera packet with no ground");
+		}
+		std::printf("ground impacts: %d over 10 low SA-10 bursts (cap %zu each)\n", n_hits, cap);
 	}
 
 	if (fails) std::printf("%d FAILED\n", fails);

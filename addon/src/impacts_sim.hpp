@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -116,7 +117,52 @@ struct ShotIn {
 	V3 wind;             // the mission's wind at the burst (m/s, world x/z), from the Lua hook: all smoke drifts with it
 	double flight_s = -1;  // seconds since launch (the hook's first sight of the missile); < 0 = unknown
 	int runaway = -1;      // the runaway motor: -1 = by chance (config), 1 = always when the motor is still burning, 0 = never
+	// the ground round the burst, from the hook: an n x n grid of terrain heights centred on (cx, cz), step metres
+	// apart, x-major (n = 1: one flat height everywhere); n = 0 = unknown, nothing hits the ground. water: over water.
+	// Pieces that reach it end there with a small impact (ground_impact in the config)
+	struct Ground {
+		int n = 0;
+		double step = 0, cx = 0, cz = 0;
+		std::vector<double> h;
+		bool water = false;
+		bool known() const { return n > 0 && h.size() == size_t(n) * size_t(n); }
+		double at(double x, double z) const   // bilinear; past the grid's edge, its edge
+		{
+			if (n == 1 || step <= 0) return h[0];
+			const double half = 0.5 * (n - 1);
+			const double fx = std::clamp((x - cx) / step + half, 0.0, double(n - 1)), fz = std::clamp((z - cz) / step + half, 0.0, double(n - 1));
+			const int i = std::min(int(fx), n - 2), j = std::min(int(fz), n - 2);
+			const double a = fx - i, b = fz - j;
+			return (h[i * n + j] * (1 - b) + h[i * n + j + 1] * b) * (1 - a) + (h[(i + 1) * n + j] * (1 - b) + h[(i + 1) * n + j + 1] * b) * a;
+		}
+	} ground;
 };
+
+// the optional ground block after an event line's 14 fields: "g step n h(0,0) h(0,1) .. h(n-1,n-1) water"
+inline bool parse_ground(const char* s, ShotIn::Ground& g)
+{
+	while (*s == ' ' || *s == '\t') s++;
+	if (*s != 'g' || (s[1] != ' ' && s[1] != '\t')) return false;
+	char* e = nullptr;
+	const char* p = s + 1;
+	const double step = std::strtod(p, &e);
+	if (e == p || !std::isfinite(step) || step < 0) return false;
+	p = e;
+	const long n = std::strtol(p, &e, 10);
+	if (e == p || n < 1 || n > 9) return false;
+	std::vector<double> h;
+	for (long i = 0; i < n * n; i++) {
+		p = e;
+		const double v = std::strtod(p, &e);
+		if (e == p || !std::isfinite(v)) return false;
+		h.push_back(v);
+	}
+	p = e;
+	const long w = std::strtol(p, &e, 10);
+	g.water = e != p && w == 1;
+	g.n = int(n); g.step = step; g.h = std::move(h);
+	return true;
+}
 
 // one line of mfx_events.txt as mfx_logic.lua writes it: "seq model_t x y z vx vy vz kg a2a weapon [wind_x wind_z [flight_s]]"
 inline bool parse_event_line(const char* line, ShotIn& in, double& t, unsigned long long& seq)
@@ -126,8 +172,12 @@ inline bool parse_event_line(const char* line, ShotIn& in, double& t, unsigned l
 	char weapon[64] = {0};
 	double wx = 0, wz = 0;   // optional (older hooks did not send the wind)
 	double fl = -1;          // optional (older hooks did not send the time since launch)
-	int n = std::sscanf(line, "%llu %lf %lf %lf %lf %lf %lf %lf %lf %d %63s %lf %lf %lf", &seq, &t, &x, &y, &z, &vx, &vy, &vz, &kg, &a2a, weapon, &wx, &wz, &fl);
+	int off = -1;
+	int n = std::sscanf(line, "%llu %lf %lf %lf %lf %lf %lf %lf %lf %d %63s %lf %lf %lf%n", &seq, &t, &x, &y, &z, &vx, &vy, &vz, &kg, &a2a, weapon, &wx, &wz, &fl, &off);
 	if (n != 11 && n != 13 && n != 14) return false;
+	// optional (older hooks did not send the ground): the terrain round the burst, centred on it
+	in.ground = {};
+	if (n == 14 && off > 0 && parse_ground(line + off, in.ground)) { in.ground.cx = x; in.ground.cz = z; }
 	in.flight_s = n == 14 && std::isfinite(fl) ? fl : -1;
 	in.wind = V3(std::isfinite(wx) ? wx : 0, 0, std::isfinite(wz) ? wz : 0);
 	in.pos = V3(x, y, z);
@@ -170,6 +220,10 @@ struct Shot {
 	std::vector<V3> billow_off;
 	std::vector<double> billow_sz;
 	std::vector<double> trail_phase;  // 4 per entry
+	// a glowing piece that came down on the ground (ground_hits): when and where, how big (m), how long its dust stays,
+	// its glow there (colour x brightness, for the flash), and whether it puffs billowing dust (big) or a plain puff
+	struct Hit { double t; V3 p; double r, life; V3 glow; bool big; };
+	std::vector<Hit> hits;
 	double life_max = 0;              // after this nothing is drawn
 };
 
@@ -373,6 +427,74 @@ inline Slices read_slices(const Json& j, double def_tau)
 	return s;
 }
 
+// pieces that come down on the ground (the project lead, 2026-12-01: "a small check for whether a streamer or particle
+// hits the ground (from above) and make a small impact"): every glowing piece's path is cut where it first crosses the
+// ground from above - it ends there, nothing flies on underground - and the hit is recorded for a small flash and puff
+// of dust (white spray over water). The ground is the hook's grid round the burst (ShotIn::ground); unknown ground or
+// no "ground_impact" in the config: nothing changes. Only while the piece still glows: a burnt-out chunk is not drawn.
+// Its own random stream: every other part of the burst is the same with or without the ground.
+inline void ground_hits(Shot& S, const Json& cfg)
+{
+	const Json& gi = cfg["ground_impact"];
+	const ShotIn::Ground& G = S.in.ground;
+	if (gi.type != Json::Obj || !G.known()) return;
+	Rng rng(S.in.seed ^ 0x6E0D1A57B0DEull);
+	const Json& rw = gi["radius_per_width"];
+	for (auto& pc : S.pieces) {
+		if (pc.p.size() < 2) continue;
+		auto above = [&](size_t k) { return pc.p[k].y - G.at(pc.p[k].x, pc.p[k].z); };
+		double h0 = above(0);
+		if (h0 <= 0) continue;   // starts underground (a burst below a hill top): leave it alone
+		for (size_t k = 1; k < pc.p.size(); k++) {
+			const double h1 = above(k);
+			if (h1 > 0) { h0 = h1; continue; }
+			const double f = h0 / (h0 - h1), dt = double(pc.t[k] - pc.t[k - 1]);
+			const double th = double(float(pc.t[k - 1] + f * dt));   // exactly the stored sample time: t <= burn holds
+			const V3 ph = pc.p[k - 1] + (pc.p[k] - pc.p[k - 1]) * f;
+			const double speed = len(pc.p[k] - pc.p[k - 1]) / std::max(dt, 1e-6);
+			// its glow at the moment it hits (as primitives() draws it), before its end moves
+			double r = 0, inten = 0;
+			V3 col = HOT;
+			bool big = false;
+			if (pc.kind == Piece::Spark || pc.kind == Piece::Rod) {
+				const double kl = std::clamp(th / std::max(pc.life, 1e-6), 0.0, 1.0);
+				inten = pc.glow * pc.glow_k * std::pow(1 - kl, 1.5);
+				col = glow_color(std::min(1.0, pc.hue * 0.7 + 0.5 * kl));
+				r = rw[pc.kind == Piece::Spark ? "spark" : "rod"].d(3.0) * pc.width;
+				pc.life = std::min(pc.life, th);
+			} else {
+				const double kb = std::clamp(th / std::max(pc.burn, 1e-6), 0.0, 1.0);
+				inten = pc.glow * pc.glow_k * (pc.kind == Piece::Motor ? 1.0 : 1.0 - 0.6 * kb);
+				col = pc.kind == Piece::Motor ? WHITE : glow_color(std::clamp(pc.hue * 0.5 + 0.25 + 0.45 * kb, 0.0, 1.0));
+				r = rw[pc.kind == Piece::Motor ? "motor" : "chunk"].d(3.5) * pc.head_w;
+				big = true;
+				pc.burn = std::min(pc.burn, th);
+			}
+			// cut the path at the ground: the crossing point is its last sample
+			const float ph_k = pc.ph.empty() ? 0.f : pc.ph[k];
+			pc.t.resize(k + 1); pc.p.resize(k + 1);
+			pc.t[k] = float(th); pc.p[k] = ph;
+			if (!pc.ph.empty()) { pc.ph.resize(k + 1); pc.ph[k] = float(pc.ph[k - 1] + f * (ph_k - pc.ph[k - 1])); }
+			if (!pc.ax.empty()) pc.ax.resize(k + 1);
+			if (!pc.cut.empty()) {
+				while (!pc.cut.empty() && pc.cut.back() > k) pc.cut.pop_back();
+				if (pc.cut.empty() || pc.cut.back() < k) pc.cut.push_back(uint32_t(k));
+			}
+			// a faster piece throws up more
+			r *= std::clamp(std::sqrt(speed / std::max(gi["ref_speed_ms"].d(250.0), 1.0)), 0.5, 1.6);
+			const double life = rng.range(G.water ? gi["water_life_s"] : gi["dust_life_s"], 3.0) * (big ? 1.0 : 0.5);
+			if (r > 0.05) S.hits.push_back({th, ph, r, life, col * inten, big});
+			break;
+		}
+	}
+	// at most max_per_shot impacts drawn: the biggest
+	const size_t cap = size_t(std::max(gi["max_per_shot"].d(40.0), 0.0));
+	if (S.hits.size() > cap) {
+		std::stable_sort(S.hits.begin(), S.hits.end(), [](const Shot::Hit& a, const Shot::Hit& b) { return a.r > b.r; });
+		S.hits.resize(cap);
+	}
+}
+
 inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 {
 	Shot S;
@@ -526,6 +648,8 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 		S.flash = {true, fl["radius_m"].d(4) * scale, fl["grow_m"].d(6) * scale, fl["glow"].d(6), fl["decay_s"].d(0.07) * std::sqrt(scale)};
 	}
 	if (known) add_runaway(S, *m, cfg);   // last: its own random stream, nothing above changes
+	ground_hits(S, cfg);                  // after every piece flew: cuts paths at the ground; its own random stream
+	for (auto& h : S.hits) S.life_max = std::max(S.life_max, h.t + h.life);
 	for (auto& pc : S.pieces) S.life_max = std::max(S.life_max, pc.kind == Piece::Chunk || pc.kind == Piece::Motor ? pc.burn + pc.smoke_s : pc.life);
 	if (S.disc.on) S.life_max = std::max(S.life_max, S.disc.life);
 	if (S.ball.on) S.life_max = std::max(S.life_max, S.ball.life);
@@ -1244,6 +1368,32 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		}
 	}
 
+	// pieces that came down on the ground (ground_hits): a short flash in the piece's own glow where it struck, then a
+	// small puff of dust - wider than tall, thrown up quickly, rising a little, spreading, drifting with the wind and
+	// settling away; over water a whiter, taller spray. Big pieces (chunks, the runaway motor) billow; sparks just puff
+	if (!S.hits.empty()) {
+		const Json& gi = cfg["ground_impact"];
+		static const V3 up3[3] = {V3(1, 0, 0), V3(0, 1, 0), V3(0, 0, 1)};
+		auto arr = [](const Json& a, V3 def) { return a.type == Json::Arr && a.arr.size() >= 3 ? V3(a[0].d(), a[1].d(), a[2].d()) : def; };
+		const bool water = S.in.ground.water;
+		const V3 alb = water ? arr(gi["water_albedo"], V3(0.82, 0.85, 0.88)) : arr(gi["dust_albedo"], V3(0.42, 0.37, 0.30));
+		const double fs = std::max(gi["flash_s"].d(0.06), 1e-3), fglow = gi["flash_glow"].d(1.5);
+		const double throw_s = std::max(gi["throw_s"].d(0.12), 1e-3), grow = gi["grow_m_per_s"].d(0.8), rise = gi["rise_m_per_s"].d(0.6);
+		const double dens = gi["density"].d(0.8) * (water ? gi["water_density"].d(0.7) : 1.0), tall = water ? gi["water_height"].d(1.4) : gi["height"].d(0.55);
+		for (auto& h : S.hits) {
+			const double a = age - h.t;
+			if (a < 0 || a > h.life) continue;
+			if (a < 6 * fs && (h.glow.x + h.glow.y + h.glow.z) > 0) {
+				const double e = std::exp(-a / fs), rf = std::max(h.r * 0.45 * (1.0 + 0.5 * (1.0 - e)), 0.3);
+				blob(h.p + V3(0, 0.4 * rf, 0), up3, V3(rf, 0.7 * rf, rf), 0.0, {}, h.glow * (fglow * e / std::max(rf, 1.0)), false);
+			}
+			const double r = h.r * (0.3 + 0.7 * (1.0 - std::exp(-a / throw_s))) + grow * S.slow(a), sy = r * tall;
+			const double rho = dens * h.r * h.r * h.r / (r * r * std::max(sy, 0.05)) * S.fade(a / h.life);
+			const V3 c = h.p + V3(0, 0.75 * sy + rise * S.slow(a), 0) + S.in.wind * a;
+			blob(c, up3, V3(r, sy, r), rho, alb, {}, h.big, 0.5);
+		}
+	}
+
 	if (S.flash.on && age <= 8 * S.flash.decay) {
 		auto& f = S.flash;
 		V3 c = S.p0 + carry(S.V, age, 0.4);
@@ -1325,6 +1475,12 @@ inline void shot_bounds(const Shot& S, double age, V3& lo, V3& hi)
 			add(pc.at(age));
 			margin = std::max(margin, 3.0 * pc.width + 1.0);
 		}
+	}
+	for (auto& h : S.hits) {   // impacts on the ground: the dust's spread and rise
+		const double a = age - h.t;
+		if (a < 0 || a > h.life) continue;
+		add(h.p);
+		margin = std::max(margin, 3.0 * (h.r + 0.8 * S.slow(a)) * 1.5 + 0.6 * S.slow(a) + 2.0);
 	}
 	// everything smoky drifts with the wind (by up to drift(age)): stretch the box along it
 	const V3 dr = S.drift(age);

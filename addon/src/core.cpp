@@ -924,6 +924,11 @@ void impacts_trigger(const char* spec, bool classic = false)
 	in.vel = right * (speed * std::cos(el)) + mfx::V3(0, speed * std::sin(el), 0);
 	in.kg = kg;
 	in.weapon = weapon;
+	// the ground: the hook's terrain height under the camera, taken as flat round the burst (a test burst near the
+	// ground shows pieces striking it); "noground" = none
+	if (g_cam.has_ground && !(spec && std::strstr(spec, "noground"))) {
+		in.ground.n = 1; in.ground.h = {g_cam.ground}; in.ground.cx = in.pos.x; in.ground.cz = in.pos.z;
+	}
 	// optional words after the numbers: "flight=S" seconds since launch (a test burst otherwise has none: no runaway
 	// motor), "runaway" = the runaway motor always when it can happen, "norunaway" = never
 	if (spec) {
