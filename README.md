@@ -98,7 +98,7 @@ In a mission, hold **Ctrl + Alt + Shift** and press:
   Delete the file to switch back on.
 ## Known issues
 
-- **VR doesn't work.**
+- **VR doesn't work.** I'm open to collaborators and testers helping with this.
   
 ## Known limits
 
