@@ -97,11 +97,13 @@ In a mission, hold **Ctrl + Alt + Shift** and press:
 - **Emergency off:** create an empty file named `impacts_off` in the `missile_fx\` folder. Drawing stops at once.
   Delete the file to switch back on.
 ## Known issues
+
+- **VR doesn't work.**
   
 ## Known limits
 
 - **Settings haven't been tested.** I got no clue how this will look at your settings. If something looks off, file a report so it can be fixed for everyone!
-- **VR has not been tested.**
+
 - **Multiplayer:** bursts are only picked up if the server lets clients export objects. As a client the mod
   cannot read warhead masses, so it uses typical sizes.
 
