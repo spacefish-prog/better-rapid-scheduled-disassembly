@@ -73,6 +73,10 @@ struct Piece {
 	enum Kind { Spark, Rod, Chunk, Motor } kind = Spark;
 	std::vector<float> t;
 	std::vector<V3> p;
+	// a chunk's trail cut points (primitives), kept from frame to frame: working them out walks the piece's whole
+	// path, and they change only with the two settings they are made from
+	mutable std::vector<size_t> cut_cache;
+	mutable double cut_seg = -1, cut_fade = -1;
 	double stretch = 1;   // trails_last_with_cloud: the trail's smoke ages this many times slower (simulate)
 	double life = 0, burn = 0, smoke_s = 0, smoke = 0, glow = 0, width = 0.15, head_w = 0.35, r0 = 0.5, grow = 0.5;
 	double spin = 0, wig = 0.8, wig_f = 0.11;
@@ -1193,6 +1197,9 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 {
 	Prims P;
 	if (age < 0 || age > S.life_max) return P;
+	// room for about what the last call made: no growing and copying of the lists while they fill
+	static thread_local size_t tubes_hint = 0, blobs_hint = 0;
+	P.tubes.reserve(std::min<size_t>(tubes_hint + 64, 8192)); P.blobs.reserve(std::min<size_t>(blobs_hint + 64, 4096));
 	const double ex = cfg["exposure_s"].d(0.0125);
 	Light L(cfg);
 	V3 smoke_c = L.lit(L.smoke_alb), soot_c = L.lit(L.soot_alb);
@@ -1407,16 +1414,21 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			// more than ~1.6 rad of spin (keeps the tumble's puffs), and short (2 samples) during the fade-in
 			const Json& chc = cfg["warhead_types"][S.type]["chunks"];
 			const double seg_min = 1.2 * pc.r0, fade_s = chc["trail_fade_s"].d(0.0);
-			size_t n_burn = 0;
-			while (n_burn < pc.t.size() && pc.t[n_burn] <= pc.burn) n_burn++;
-			std::vector<size_t> cut{0};
-			while (cut.back() + 1 < n_burn) {
-				size_t q = cut.back(), step = (fade_s > 0 && pc.t[q] < fade_s) ? 2 : 3;
-				if (step == 3)
-					while (step < 12 && q + step + 1 < n_burn && len(pc.p[q + step] - pc.p[q]) < seg_min &&
-					       (pc.ph.empty() || pc.ph[q + step + 1] - pc.ph[q] < 1.6)) step++;
-				cut.push_back(std::min(q + step, n_burn - 1));
+			if (pc.cut_cache.empty() || pc.cut_seg != seg_min || pc.cut_fade != fade_s) {
+				size_t n_burn = 0;
+				while (n_burn < pc.t.size() && pc.t[n_burn] <= pc.burn) n_burn++;
+				std::vector<size_t>& mk = pc.cut_cache;
+				mk.assign(1, 0);
+				while (mk.back() + 1 < n_burn) {
+					size_t q = mk.back(), step = (fade_s > 0 && pc.t[q] < fade_s) ? 2 : 3;
+					if (step == 3)
+						while (step < 12 && q + step + 1 < n_burn && len(pc.p[q + step] - pc.p[q]) < seg_min &&
+						       (pc.ph.empty() || pc.ph[q + step + 1] - pc.ph[q] < 1.6)) step++;
+					mk.push_back(std::min(q + step, n_burn - 1));
+				}
+				pc.cut_seg = seg_min; pc.cut_fade = fade_s;
 			}
+			const std::vector<size_t>& cut = pc.cut_cache;
 			// the trail reaches the piece's CURRENT position: finished segments, then the growing one up to the piece
 			// (lead 2026-11-24 slow motion: trails used to appear a whole segment behind the fragments, then pop in)
 			const double te = std::min(age, pc.burn);
@@ -1619,6 +1631,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	}
 
 	if (occluder_stride > 0) light_blobs(P.blobs, L, occluder_stride, 0, &P.occ);
+	tubes_hint = P.tubes.size(); blobs_hint = P.blobs.size();
 	return P;
 }
 

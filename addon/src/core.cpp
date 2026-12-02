@@ -820,6 +820,7 @@ std::string shot_label(const mfx::Json& cfg, const std::string& weapon)
 uint64_t g_shot_seed = 0;
 bool g_imp_off = false, g_imp_debug = false;
 double g_imp_ms = 0;
+double g_imp_stage[5] = {};   // of g_imp_ms: shapes, lighting, tiles, shader check, upload + draw
 double g_win_frame_ms = 0, g_win_cpu_ms = 0;   // worst frame interval / our worst CPU time since the last perf line
 // DCS's memory (private bytes, GB): logged so a leak - ours or anyone's - shows as a climb over a session
 // (lead 2026-11-27: growing lag spikes, then DCS died)
@@ -1458,6 +1459,10 @@ bool impacts_frame(int stage)
 	QueryPerformanceCounter(&t1);
 	g_imp_ms = 1000.0 * double(t1.QuadPart - t0.QuadPart) / double(g_qpf.QuadPart);
 	g_win_cpu_ms = std::max(g_win_cpu_ms, g_imp_ms);
+	{
+		auto st = [&](const LARGE_INTEGER& a, const LARGE_INTEGER& b) { return 1000.0 * double(b.QuadPart - a.QuadPart) / double(g_qpf.QuadPart); };
+		g_imp_stage[0] = st(t0, tp); g_imp_stage[1] = st(tp, tl); g_imp_stage[2] = st(tl, tb); g_imp_stage[3] = st(tb, te); g_imp_stage[4] = st(te, t1);
+	}
 	static uint64_t heavy_logged_ms = 0;
 	if (g_imp_ms > 4.0 && GetTickCount64() - heavy_logged_ms >= 1000) {   // a heavy frame of ours (at most one line a second)
 		heavy_logged_ms = GetTickCount64();
@@ -2794,9 +2799,10 @@ void c_present(command_queue* queue, swapchain* sc)
 	if (!g_shots.empty() && g_frame % 60 == 0)
 	{
 		logf("impacts perf: %u shots (%u off screen), CPU %.2f ms, GPU %.2f ms, vfov %.1f, %u tubes %u blobs, %u entries, %u busy tiles, max %u/tile, fps %.0f, "
-		     "worst frame %.1f ms, worst CPU %.2f ms",
+		     "worst frame %.1f ms, worst CPU %.2f ms; CPU: shapes %.2f, lighting %.2f, tiles %.2f, shader check %.2f, upload + draw %.2f",
 		     unsigned(g_shots.size()), unsigned(g_imp_offscreen), g_imp_ms, g_ir.gpu_ms, g_imp_vfov, unsigned(g_imp_tubes), unsigned(g_imp_blobs), unsigned(g_imp_entries),
-		     unsigned(g_imp_busy), unsigned(g_imp_max_tile), g_fps, g_win_frame_ms, g_win_cpu_ms);
+		     unsigned(g_imp_busy), unsigned(g_imp_max_tile), g_fps, g_win_frame_ms, g_win_cpu_ms,
+		     g_imp_stage[0], g_imp_stage[1], g_imp_stage[2], g_imp_stage[3], g_imp_stage[4]);
 		g_win_frame_ms = 0; g_win_cpu_ms = 0;
 	}
 }

@@ -121,7 +121,10 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 	out.tiles_x = (cv.W + tile - 1) / tile;
 	out.tiles_y = (cv.H + tile - 1) / tile;
 	const int nt = out.tiles_x * out.tiles_y;
-	std::vector<std::vector<uint32_t>> per(nt);
+	// the tiles' lists are kept from frame to frame (emptied, not freed): 2000 small allocations a frame otherwise
+	static thread_local std::vector<std::vector<uint32_t>> per;
+	if (per.size() < size_t(nt)) per.resize(size_t(nt));
+	for (int i = 0; i < nt; i++) per[size_t(i)].clear();
 	auto rel = [&](const V3& p) { return p - cv.pos; };
 	auto box = [&](const V3& c, const V3& h, int& x0, int& y0, int& x1, int& y1) {
 		double r[4];
