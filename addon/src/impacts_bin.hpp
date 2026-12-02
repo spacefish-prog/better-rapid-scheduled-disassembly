@@ -111,7 +111,7 @@ inline bool shot_on_screen(const Shot& S, double age, const CamView& cv)
 	return screen_rect(cv, (lo + hi) * 0.5 - cv.pos, (hi - lo) * 0.5, r);
 }
 
-inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t max_per_tile = 4096)
+inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t max_per_tile = 4096, bool tight_tubes = true)
 {
 	out.tubes.clear(); out.blobs.clear(); out.list.clear();
 	out.culled = 0;
@@ -150,18 +150,58 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 			const V3 u = norm(ab[1] - ab[0]);
 			ab[0] = ab[0] - u * (TUBE_JOINT_CUT * t.ja); ab[1] = ab[1] + u * (TUBE_JOINT_CUT * t.jb);
 		}
-		const double r3 = 3.0 * t.s;
+		// how far out the tube is listed: 3 sigma, or less for a faint one - only as far as it still adds a 2000th
+		// (optical depth or glow) to a pixel. Old trails are wide and faint: this is most of their footprint
+		const double vis_peak = std::max({t.rho, t.em.x, t.em.y, t.em.z}) * peak;
+		const double r3 = t.s * (tight_tubes ? std::clamp(std::sqrt(std::log(std::max(vis_peak / 5e-4, 1.0001))), 1.0, 3.0) : 3.0);
 		V3 lo(std::min(ab[0].x, ab[1].x) - r3, std::min(ab[0].y, ab[1].y) - r3, std::min(ab[0].z, ab[1].z) - r3);
 		V3 hi(std::max(ab[0].x, ab[1].x) + r3, std::max(ab[0].y, ab[1].y) + r3, std::max(ab[0].z, ab[1].z) + r3);
 		int x0, y0, x1, y1;
 		box((lo + hi) * 0.5, (hi - lo) * 0.5, x0, y0, x1, y1);
 		if (x1 < x0) continue;
+		// the box is the tube's box in WORLD axes, seen on screen: for a long tube lying across the picture it is mostly
+		// tiles the tube is nowhere near (an old trail's segments are long and askew: measured in DCS, 4 of 5 of their
+		// tile entries). Where the whole tube is well in front of the camera, a tile is kept only if it is within the
+		// tube's reach of its line on screen: its radius there (3 sigma, as the box; widened for the stretch of a
+		// shape off the picture's middle), plus half a tile's diagonal
+		bool tight = false;
+		double pa[2] = {0, 0}, pb[2] = {0, 0}, reach = 0;
+		{
+			const double za = dot(ab[0], cv.fwd), zb = dot(ab[1], cv.fwd);
+			if (tight_tubes && za > 2.0 * r3 + 1.0 && zb > 2.0 * r3 + 1.0) {
+				const double fy = cv.H * 0.5 / cv.tan_v, fx = cv.W * 0.5 / cv.tan_h;
+				double rad = 0;
+				auto proj = [&](const V3& p, double z, double o[2]) {
+					const double tx = dot(p, cv.right) / z, ty = dot(p, cv.up) / z;
+					o[0] = cv.W * 0.5 + tx * fx; o[1] = cv.H * 0.5 - ty * fy;
+					rad = std::max(rad, r3 / (z - r3) * std::max(fx, fy) * (1.0 + tx * tx + ty * ty));
+				};
+				proj(ab[0], za, pa); proj(ab[1], zb, pb);
+				reach = rad + 0.7072 * tile + 2.0;
+				tight = true;
+			}
+		}
 		GTube g{};
 		const V3 ga = rel(t.a), gb = rel(t.b);   // the tube itself (the box above is wider by its joints)
 		for (int k = 0; k < 3; k++) { g.a[k] = float(ga[k]); g.b[k] = float(gb[k]); g.col[k] = float(t.col[k]); g.em[k] = float(t.em[k]); }
 		g.s = float(t.s); g.rho = float(t.rho);
 		g.p0 = float(t.ja); g.p1 = float(t.jb);   // joint widths at a / b
 		g.n[0] = float(t.no.x); g.n[1] = float(t.no.y); g.n[2] = float(t.no.z); g.n[3] = std::isfinite(t.nk) && t.nk > 0 ? float(t.nk) : 0.0f;
+		if (tight) {
+			const uint32_t id = uint32_t(out.tubes.size());
+			const double ex = pb[0] - pa[0], ey = pb[1] - pa[1], e2 = std::max(ex * ex + ey * ey, 1e-9);
+			bool any = false;
+			for (int y = y0; y <= y1; y++)
+				for (int x = x0; x <= x1; x++) {
+					const double cx = (x + 0.5) * tile - pa[0], cy = (y + 0.5) * tile - pa[1];
+					const double k = std::clamp((cx * ex + cy * ey) / e2, 0.0, 1.0), dx = cx - k * ex, dy = cy - k * ey;
+					if (dx * dx + dy * dy > reach * reach) continue;
+					auto& v = per[size_t(y * out.tiles_x + x)];
+					if (v.size() < max_per_tile) v.push_back(id);
+					any = true;
+				}
+			if (!any) continue;
+		} else
 		put(uint32_t(out.tubes.size()), x0, y0, x1, y1);
 		out.tubes.push_back(g);
 	}

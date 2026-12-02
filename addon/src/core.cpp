@@ -1422,7 +1422,7 @@ bool impacts_frame(int stage)
 	}
 	mfx::footprint(all, cv.pos, 2.0 * cv.tan_v / cv.H, g_icfg["min_pixel_footprint"].d(0.8));
 	static mfx::Binned B;
-	mfx::bin(all, cv, IMPACT_TILE, B);
+	mfx::bin(all, cv, IMPACT_TILE, B, 4096, g_icfg["tight_tiles"].d(1.0) > 0.5);   // tight_tiles false: every tube in all of its box's tiles (for measuring)
 	auto log = [](const char* m) { logf("%s", m); };
 	LARGE_INTEGER tb; QueryPerformanceCounter(&tb);
 	const bool shader_ok = g_ir.ensure(g_dev, g_base + L"impacts.hlsl", log);

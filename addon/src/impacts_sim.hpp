@@ -1230,6 +1230,14 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	// segment, cross-fading over trail_blend x the shorter of the two (0 = hard cuts, the look before). The segment a
 	// piece is still flying through starts at no length, so its joint opens from nothing: no pop. prev: the previous
 	// segment's tube (NO_TUBE: none - the trail's first, or the one before was not drawn)
+	// how wide a trail gets: it starts widening at its own rate and levels off at trail_max_radii x its first radius
+	// (0 = never levels off). A long-lived trail left to widen without end covers most of the screen with smoke too
+	// thin to see: 120 000 tile entries and 1.5 ms of GPU at 30-40 s, measured in DCS
+	const double trail_max = cfg["trail_max_radii"].d(0.0);
+	auto trail_r = [&](double r0, double grown) {
+		const double G = (trail_max - 1.0) * r0;
+		return trail_max > 1.0 ? r0 + G * (1.0 - std::exp(-grown / G)) : r0 + grown;
+	};
 	const double TRAIL_FAINT = 5e-4;   // a trail segment under this optical depth across its middle (x 1.77) is not drawn
 	const size_t NO_TUBE = size_t(-1);
 	const double trail_blend = std::clamp(cfg["trail_blend"].d(0.5), 0.0, 1.0);
@@ -1350,7 +1358,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				const double t1 = live ? te : pc.t[i1];
 				const double since = age - 0.5 * (pc.t[i0] + t1);
 				if (since > pc.smoke_s) { prev = NO_TUBE; continue; }
-				const double r = pc.r0 + pc.grow * S.slow(since / pc.stretch);
+				const double r = trail_r(pc.r0, pc.grow * S.slow(since / pc.stretch));
 				double dens = pc.smoke * (pc.r0 / r) * (pc.r0 / r) * std::pow(1.0 - since / pc.smoke_s, 1.5) / std::max(pc.r0, 0.2);
 				const double kf = std::clamp(0.5 * (pc.t[i0] + t1) / std::max(pc.fade_s, 1e-3), 0.0, 1.0);
 				dens *= kf * kf * (3.0 - 2.0 * kf);
@@ -1422,7 +1430,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				double t1 = live ? te : pc.t[i1];
 				double since = age - 0.5 * (pc.t[i0] + t1);
 				if (since > pc.smoke_s) { prev = NO_TUBE; continue; }
-				double r = pc.r0 + pc.grow * since / pc.stretch;
+				double r = trail_r(pc.r0, pc.grow * since / pc.stretch);
 				double dens = pc.smoke * (pc.r0 / r) * (pc.r0 / r) * std::pow(1.0 - since / pc.smoke_s, 1.5) / std::max(pc.r0, 0.2);
 				if (!pc.ph.empty()) {
 					// one smoke puff per turn: denser while the burning face sheds into the wake

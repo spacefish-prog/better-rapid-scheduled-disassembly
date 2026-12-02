@@ -893,6 +893,52 @@ int main(int argc, char** argv)
 		CHECK(turned > 50 && worst < 1e-5, "a rolling billow's turn as packed for the shader differs from blob_erosion's (worst %.2e over %d)", worst, turned);
 		std::printf("frame settings: noise and %d layers carried; %d billows' turn packed, worst error %.1e\n", all.layers, turned, worst);
 	}
+	// tubes are listed only in the tiles their line on screen reaches (an old trail's long, askew segments were listed
+	// in every tile of their box): nothing a pixel can show is lost, and the lists are much shorter
+	{
+		ShotIn si = in; si.weapon = "SA2V755"; si.kg = 196; si.seed = 42;
+		Shot S = simulate(si, cfg);
+		size_t e_tight = 0, e_box = 0;
+		int checked = 0, lost = 0;
+		double worst = 0;
+		for (double age : {3.0, 20.0}) {
+			Prims P = primitives(S, age, cfg, 0);
+			P.blobs.clear();
+			CamView cv;
+			V3 side = norm(cross(S.axis, V3(0, 1, 0)));
+			cv.fwd = norm(side * 0.9 + S.axis * 0.3 + V3(0, 0.25, 0)); cv.right = norm(cross(V3(0, 1, 0), cv.fwd)); cv.up = cross(cv.fwd, cv.right);
+			cv.pos = S.p0 - cv.fwd * 500.0; cv.W = 960; cv.H = 540; cv.tan_v = std::tan(0.5); cv.tan_h = cv.tan_v * 960.0 / 540.0;
+			Binned T, B;
+			bin(P, cv, 32, T);
+			bin(P, cv, 32, B, 4096, false);
+			e_tight += T.list.size(); e_box += B.list.size();
+			CHECK(T.tubes.size() <= B.tubes.size(), "tight tiles: more tubes than the box listed");
+			// every pixel where a tube adds something visible: its tile lists that tube
+			std::vector<std::vector<char>> has(size_t(T.tiles_x * T.tiles_y), std::vector<char>(T.tubes.size(), 0));
+			for (int ti = 0; ti < T.tiles_x * T.tiles_y; ti++)
+				for (uint32_t k = 0; k < T.range[size_t(2 * ti + 1)]; k++) {
+					const uint32_t e = T.list[T.range[size_t(2 * ti)] + k];
+					if (!(e & 0x80000000u)) has[size_t(ti)][e] = 1;
+				}
+			for (size_t i = 0; i < T.tubes.size(); i += 3) {
+				const GTube& g = T.tubes[i];
+				const V3 a(g.a[0], g.a[1], g.a[2]), b(g.b[0], g.b[1], g.b[2]);
+				const double vis = std::max({double(g.rho), double(g.em[0]), double(g.em[1]), double(g.em[2])});
+				for (int py = 4; py < cv.H; py += 8)
+					for (int px = 4; px < cv.W; px += 8) {
+						const double nx = (px + 0.5) / cv.W * 2 - 1, ny = 1 - (py + 0.5) / cv.H * 2;
+						const V3 d = norm(cv.fwd + cv.right * (nx * cv.tan_h) + cv.up * (ny * cv.tan_v));
+						const double v = tube_integral(V3(), d, a, b, g.s, 1e7, nullptr, g.p0, g.p1) * vis;
+						if (v < 1e-3) continue;
+						checked++;
+						if (!has[size_t((py / 32) * T.tiles_x + px / 32)][i]) { lost++; worst = std::max(worst, v); }
+					}
+			}
+		}
+		CHECK(checked > 1000 && lost == 0, "tight tiles: %d of %d visible tube pixels are in a tile that does not list the tube (worst %.4f)", lost, checked, worst);
+		CHECK(e_tight < e_box, "tight tiles list no fewer entries (%zu vs %zu)", e_tight, e_box);
+		std::printf("tight tiles: %zu tile entries where the boxes gave %zu; %d visible tube pixels checked, none lost\n", e_tight, e_box, checked);
+	}
 	// smoke layering cannot be hijacked (lead 2026-12-02: sharp flecks inside the cloud): a contribution that adds next
 	// to nothing changes next to nothing, however far in front of the smoke it is
 	{
