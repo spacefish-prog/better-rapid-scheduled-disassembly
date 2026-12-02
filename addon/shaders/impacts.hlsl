@@ -16,7 +16,7 @@ cbuffer Frame : register(b0)
 	float4 expo;      // x: DCS's current exposure (measured), y: exposure for self-lit glows, z: 1 = exposure-matched HDR output, w: glow HDR gain
 	float4 noise;     // billow erosion: x amp, y edge, z freq, w on (impacts_sim.hpp Noise / blob_erosion)
 	float4 noise2;    // x detail amount, y detail frequency, z noise texture size (texels), w relief (light on the bulges)
-	float4 sunDir;    // xyz: direction to the sun (world)
+	float4 sunDir;    // xyz: direction to the sun (world), w: billow noise filter (log2 of the finest detail in pixels)
 	float4 noise3;    // x bulge_m (cap on a bulge's real size, 0 = none), y one pixel's angle (rad), z depth-write opacity, w smoke layers (K)
 	float4 noise4;    // billowing (impacts_sim.hpp Noise): x surface, y shape, z crease, w rim
 	float4 noise5;    // x sharp, y wisp, z wisp_freq, w roll
@@ -54,8 +54,8 @@ float3 glow_to_hdr(float3 em, float exposure)
 	return base + max(em - knee, 0.0) * slope;
 }
 
-struct Tube { float3 a; float s; float3 b; float rho; float3 col; float pad0; float3 em; float pad1; };
-struct Blob { float3 c; float rho; float4 m0; float4 m1; float3 col; float seed; float3 em; float churn; };  // M: m0 = (xx, xy, xz, yy), m1 = (yz, zz, -, -); seed < 0 = smooth
+struct Tube { float3 a; float s; float3 b; float rho; float3 col; float ja; float3 em; float jb; };   // ja, jb: joint widths at a, b (impacts_sim.hpp Tube)
+struct Blob { float3 c; float rho; float4 m0; float4 m1; float3 col; float seed; float3 em; float churn; };  // M: m0 = (xx, xy, xz, yy), m1 = (yz, zz, -, -); seed < 0 = smooth; a rolling billow: (m1.z, m1.w, churn) = its turn (impacts_bin.hpp)
 
 StructuredBuffer<Tube>  Tubes     : register(t0);
 StructuredBuffer<Blob>  Blobs     : register(t1);
@@ -90,8 +90,11 @@ float erf_as(float x)
 	return s * y;
 }
 
-// integral of exp(-r^2/s^2) along the unit ray d from the camera (origin) for a tube around a..b, cut at zmax
-float tube_integral(float3 d, float3 a, float3 b, float s, float zmax, out float t_close)
+// integral of exp(-r^2/s^2) along the unit ray d from the camera (origin) for a tube around a..b, cut at zmax.
+// ja, jb: joint widths - where a trail's segments meet they cross-fade instead of ending in a cut (impacts_sim.hpp).
+// The branch is impacts_sim.hpp's TUBE_Q_CUT / TUBE_END_CUT / TUBE_JOINT_CUT: most pixels of a tile are nowhere near a
+// given tube and skip the branch: no exponential, none of the four error functions
+float tube_integral(float3 d, float3 a, float3 b, float s, float zmax, float ja, float jb, out float t_close)
 {
 	float3 ax = b - a;
 	float L = max(length(ax), 1e-6);
@@ -105,12 +108,18 @@ float tube_integral(float3 d, float3 a, float3 b, float s, float zmax, out float
 	float D2 = max(dot(w0, w0) - wd * t_r + wu * s_l, 0.0);
 	float sn = sqrt(sin2);
 	t_close = t_r;
-	float full = 1.7724538509 * s / sn * exp(-D2 / (s * s));
 	float wa = s * max(abs(du), 1e-3) / sn + 1e-6;
-	float win = 0.5 * (erf_as((L - s_l) / wa) - erf_as(-s_l / wa));
-	full = min(full * saturate(win), L + 2.0 * s);
-	float wz = s / sn + 1e-6;
-	return full * 0.5 * (1.0 + erf_as((zmax - t_r) / wz)) * 0.5 * (1.0 + erf_as(t_r / wz));
+	float w0e = sqrt(wa * wa + ja * ja), w1e = sqrt(wa * wa + jb * jb);
+	float I = 0.0;
+	[branch] if (D2 <= 12.0 * s * s && s_l >= -(3.0 * wa + 2.2 * ja) && s_l <= L + 3.0 * wa + 2.2 * jb)
+	{
+		float full = 1.7724538509 * s / sn * exp(-D2 / (s * s));
+		float win = 0.5 * (erf_as((L - s_l) / w1e) + erf_as(s_l / w0e));
+		full = min(full * saturate(win), L + 2.0 * s + ja + jb);
+		float wz = s / sn + 1e-6;
+		I = full * 0.5 * (1.0 + erf_as((zmax - t_r) / wz)) * 0.5 * (1.0 + erf_as(t_r / wz));
+	}
+	return I;
 }
 
 // integral of exp(-(x-c)'M(x-c)) along the unit ray d from the camera, t in (0, zmax)
@@ -129,27 +138,38 @@ float blob_integral(float3 d, float3 c, float4 m0, float4 m1, float zmax, out fl
 	t_peak = t0;
 	a_out = a;
 	q_min = max(cc - b * b / a, 0.0);
-	float core = sqrt(3.14159265 / a) * 0.5 * exp(-max(cc - b * b / a, 0.0));
-	return core * clamp(erf_as(sa * (zmax - t0)) - erf_as(-sa * t0), 0.0, 2.0);
+	float I = 0.0;
+	[branch] if (q_min <= 12.0)   // impacts_sim.hpp BLOB_Q_CUT: beyond it the ray is well outside the billow
+	{
+		float core = sqrt(3.14159265 / a) * 0.5 * exp(-q_min);
+		I = core * clamp(erf_as(sa * (zmax - t0)) - erf_as(-sa * t0), 0.0, 2.0);
+	}
+	return I;
 }
 
-// billow erosion: a line-for-line copy of impacts_sim.hpp blob_erosion - keep them identical. The noise is the CPU's
+// billow erosion: a line-for-line copy of impacts_sim.hpp blob_erosion - keep them identical (one difference in form,
+// not in result: a rolling billow's turn arrives worked out per billow, as a quaternion in turn_q). The noise is the CPU's
 // baked tileable texture (NoiseTex), filtered by the hardware: texel i sits at coordinate i, so sample at (x + 0.5) / N
-Texture3D<float> NoiseTex : register(t5);
+// RGBA with smaller copies (mips): r = the noise, gba = its change over 4 texels along x, y, z (the relief's light and
+// shade, out of the same lookup); lod picks the copy whose texels are about a pixel wide
+Texture3D<float4> NoiseTex : register(t5);
 SamplerState NoiseSmp : register(s0);
-float noise_at(float3 x) { return NoiseTex.SampleLevel(NoiseSmp, (x + 0.5) / noise2.z, 0); }
-float blob_erosion(float3 rel, float q, float4 m0, float4 m1, float seed, float churn, out float relief, float t, float3 d, float a)
+float4 noise_at(float3 x, float lod)
+{
+	float4 t = NoiseTex.SampleLevel(NoiseSmp, (x + 0.5) / noise2.z, lod);
+	return float4(t.r, t.gba * (255.0 / 127.0) - 128.0 / 127.0);
+}
+float blob_erosion(float3 rel, float q, float4 m0, float4 m1, float seed, float churn, out float relief, float t, float3 d, float a)   // churn: see Blob
 {
 	relief = 1.0;
-	if (noise.w < 0.5 || seed < 0 || q > 9.0) return 1.0;
+	// (the caller has already checked: noise on, an eroded billow, q <= 6 = EROSION_Q_CUT)
+	float far_fade = min(1.0, (6.0 - q) / 1.5);
 	float s = 1.0 / sqrt(max((m0.x + m0.w + m1.y) / 3.0, 1e-12));
 	float3 rs = rel - d * (noise4.x * max(2.0 - q, 0.0) * 0.7071067811865476 / sqrt(max(a, 1e-12)));   // towards the billow's front surface
 	float3 rn = rs;
 	if (noise5.w > 0) {
-		float ka = seed * 2.399, kb = seed * 0.618;
-		float3 k = float3(sin(ka) * cos(kb), sin(kb), cos(ka) * cos(kb));
-		float th = churn * noise5.w, c = cos(th), sn = sin(th);
-		rn = rs * c + cross(k, rs) * sn + k * (dot(k, rs) * (1.0 - c));
+		float3 turn_q = float3(m1.z, m1.w, churn);
+		rn = rs + 2.0 * cross(turn_q, cross(turn_q, rs) + sqrt(max(1.0 - dot(turn_q, turn_q), 0.0)) * rs);
 	}
 	float big = s / max(noise.z, 1e-6);
 	float fine = big / max(noise2.y, 1e-6);
@@ -157,21 +177,24 @@ float blob_erosion(float3 rel, float q, float4 m0, float4 m1, float seed, float 
 	float3 off = float3(seed * 1.713, seed * 3.171, seed * 0.931) + float3(7.0, -4.0, 11.0) * (noise5.w > 0 ? 0.0 : churn);
 	float3 x = rn * (16.0 / big) + off, xf = rn * (16.0 / fine) + off * 1.7 + float3(17.3, 5.1, 29.7);
 	float pix = noise3.y * max(t, 0.0);
-	float wd = pix > 0 ? saturate(fine / pix / 1.5 - 0.5) : 1.0;
+	float wd = pix > 0 ? saturate(fine / pix / 3.0 - 0.5) : 1.0;
 	float wr = pix > 0 ? saturate(big / 4.0 / pix / 1.5 - 0.5) : 1.0;
-	float n = noise_at(x);
-	float nd = noise_at(xf);
+	float lod_k = pix > 0 ? log2(max(pix * 16.0, 1e-9)) + sunDir.w : -1e9;   // lod_of(size) = max(0, lod_k - log2(size))
+	float4 s4 = noise_at(x, max(0.0, lod_k - log2(big))), f4 = 0;
+	float n = s4.x;
+	float nd = n;
+	[branch] if (wd > 0) { f4 = noise_at(xf, max(0.0, lod_k - log2(fine))); nd = f4.x; }
 	float e = saturate(q / 3.0);
 	float nw = 1.0, ww = 0.0;
 	if (noise5.y > 0) {
 		float fw = fine / max(noise5.z, 1e-6);
 		ww = pix > 0 ? saturate(fw / pix / 1.5 - 0.5) : 1.0;
-		nw = noise_at(rn * (16.0 / fw) + off * 2.3 + float3(3.7, 23.1, 11.9));
+		nw = noise_at(rn * (16.0 / fw) + off * 2.3 + float3(3.7, 23.1, 11.9), max(0.0, lod_k - log2(fw))).x;
 	}
 	if (noise2.w > 0 || noise4.y > 0 || noise4.z > 0 || noise4.w > 0) {
 		float rl = 1.0;
 		if (noise2.w > 0) {
-			float rb = noise_at(x + sunDir.xyz * 4.0) - n, rf = noise_at(xf + sunDir.xyz * 4.0) - nd;
+			float rb = dot(sunDir.xyz, s4.yzw), rf = dot(sunDir.xyz, f4.yzw);
 			rl = 1.0 - noise2.w * (wr * rb * 2.4 + wd * rf * 1.6);
 		}
 		if (noise4.y > 0) {
@@ -180,14 +203,14 @@ float blob_erosion(float3 rel, float q, float4 m0, float4 m1, float seed, float 
 			float gl = length(g);
 			if (gl > 1e-12) rl += noise4.y * dot(g, sunDir.xyz) / gl;
 		}
-		if (noise4.z > 0) rl *= 1.0 + noise4.z * (min(1.0, (0.65 * n + 0.35 * nd) * 1.6) - 0.75) * 1.33;
+		if (noise4.z > 0) rl *= 1.0 + noise4.z * (min(1.0, (0.65 * n + 0.35 * (n + (nd - n) * wd)) * 1.6) - 0.75) * 1.33;
 		if (noise4.w > 0) { float b = max(0.0, dot(d, sunDir.xyz)); rl += noise4.w * e * b * b * b * b; }
 		bool old = noise4.y <= 0 && noise4.z <= 0 && noise4.w <= 0;
 		relief = clamp(rl, old ? 0.45 : 0.3, old ? 1.35 : 1.5);
 	}
 	float v = 1.0 + noise.x * (2.0 * n - 1.0) - noise.y * e * (1.0 - n) * 2.0 - noise2.x * wd * (1.0 - nd) * (0.25 + e) - noise5.y * ww * (1.0 - nw) * e * 1.5;
 	if (noise5.x > 0) v = 0.5 + (v - 0.5) * (1.0 + 4.0 * noise5.x * e);
-	return saturate(v);
+	return saturate(v) * far_fade;
 }
 
 // smoke layering: impacts_sim.hpp KBuf, line for line (the nearest K contributions composited front to back with a
@@ -272,17 +295,30 @@ PSOut ps_main(VSOut i)
 			Blob B = Blobs[e & 0x7fffffffu];
 			float q, aa;
 			float I = blob_integral(d, B.c, B.m0, B.m1, zmax, tp, q, aa);
-			float rl;
-			I *= blob_erosion(d * tp - B.c, q, B.m0, B.m1, B.seed, B.churn, rl, tp, d, aa);   // camera at the origin
-			tau += I * B.rho; kb_add(kt, ktau, kw, kc, kn, ftau, fc, K, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), B.col * rl); em += B.em * I; wsum += I;
-			zt += I * B.rho * tp; zw += I * B.rho;
+			[branch] if (I > 0)   // nothing from this one (out of reach, or all of it behind the scene): no noise, no layering
+			{
+				float rl = 1.0;
+				// (blob_erosion's own first lines, here as real branches: smooth shapes never pay for the noise
+				// lookups, and an eroded billow ends at q = 6, impacts_sim.hpp EROSION_Q_CUT)
+				// (and impacts_sim.hpp noise_shows: not where the billow adds under a 1000th)
+				[branch] if (noise.w >= 0.5 && B.seed >= 0 && (I * B.rho >= 1e-3 || I * max(B.em.x, max(B.em.y, B.em.z)) >= 1e-3))
+				{
+					[branch] if (q <= 6.0) I *= blob_erosion(d * tp - B.c, q, B.m0, B.m1, B.seed, B.churn, rl, tp, d, aa);   // camera at the origin
+					else I = 0.0;
+				}
+				tau += I * B.rho; kb_add(kt, ktau, kw, kc, kn, ftau, fc, K, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), B.col * rl); em += B.em * I; wsum += I;
+				zt += I * B.rho * tp; zw += I * B.rho;
+			}
 		}
 		else
 		{
 			Tube T = Tubes[e];
-			float I = tube_integral(d, T.a, T.b, T.s, zmax, tp);
-			tau += I * T.rho; kb_add(kt, ktau, kw, kc, kn, ftau, fc, K, I * T.rho, tp, T.s, T.col); em += T.em * I; wsum += I;
-			zt += I * T.rho * tp; zw += I * T.rho;
+			float I = tube_integral(d, T.a, T.b, T.s, zmax, T.ja, T.jb, tp);
+			[branch] if (I > 0)
+			{
+				tau += I * T.rho; kb_add(kt, ktau, kw, kc, kn, ftau, fc, K, I * T.rho, tp, T.s, T.col); em += T.em * I; wsum += I;
+				zt += I * T.rho * tp; zw += I * T.rho;
+			}
 		}
 	}
 	float a = 1.0 - exp(-tau);

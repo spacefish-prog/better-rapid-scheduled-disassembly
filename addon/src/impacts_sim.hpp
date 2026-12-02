@@ -691,14 +691,21 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 }
 
 // ---------------------------------------------------------------- primitives at one age
-struct Tube { V3 a, b; double s, rho; V3 col, em; };
+// ja / jb: joint widths (m) at a / b. A trail is a chain of tubes, each with ONE radius, density, colour and glow; with a
+// hard cut at every joint the trail showed a line across it wherever those change and its fire-lit glow fell off in
+// steps behind the head (the project lead 2026-12-02). A joint of width j is a smooth cross-fade over about +-j along
+// the axis instead: both tubes at a joint carry the SAME width, so their weights add up to one along the chain - no
+// smoke is added or lost, the values just run into each other. 0 = the plain end (a trail's start, the head)
+struct Tube { V3 a, b; double s, rho; V3 col, em; double ja = 0, jb = 0; };
 struct Blob { V3 c; double M[3][3]; double rho; V3 alb, col, em; double seed = -1, churn = 0; uint32_t key = 0, slot = 0xffffffffu; };   // slot: stable per puff over the shot's life   // seed < 0: smooth; key: stable per puff slot
 
 // billow erosion (lead 2026-11-24: "the billows shape is the most cartoony"): smooth 3-D value noise, fixed to each
 // billow (its seed) and slowly churning, thins the smoke where the ray passes through it - more towards the billow's
 // edge than its core - so outlines go ragged and wispy. Smooth noise, evaluated per pixel: no grain. The GPU shader
 // (impacts.hlsl blob_erosion) is a line-for-line copy; keep the two identical.
+constexpr double EROSION_Q_CUT = 6.0;   // see blob_erosion
 struct Noise { double amp = 0, edge = 0, freq = 1.6, on = 0, detail = 0, detail_freq = 3.1, relief = 0; V3 sun;
+               double lod_bias = 0;   // log2(config "detail_px"): the finest bulge detail drawn, in pixels (blob_erosion lod_of)
                double bulge_m = 0, pix_ang = 0;   // bulge_m: cap on a bulge's real size; pix_ang: one pixel's angle (0 = no fade)
                // billowing, not cotton pads (lead 2026-11-28: "looks like someone painted them on with cotton pads instead
                // of smoke billowing"); all 0 = the look before. surface: the noise sits on each billow's front surface (a 3-D
@@ -751,6 +758,69 @@ struct NoiseTex {
 				}
 		v.resize(f.size());
 		for (size_t i = 0; i < f.size(); i++) v[i] = uint8_t(std::lround(255.0 * (f[i] - lo) / std::max(hi - lo, 1e-6f)));
+		// what the shader reads (the project lead 2026-12-02: bulges "with so much contrast that the details look wrong" -
+		// a speckle of detail finer than a pixel, unfiltered, each billow-pixel paying four lookups for it):
+		// - RGBA: R = the noise; G, B, A = how it changes over 4 texels along x, y, z (128 = no change, +-127 = +-1), so
+		//   the light and shade on a bulge (blob_erosion's relief) comes out of the SAME lookup as the bulge
+		// - smaller copies (each texel the mean of 8): a lookup is made in the copy whose texels are about a pixel wide,
+		//   so no detail is finer than the picture can show, and it grows in smoothly as a billow grows or comes nearer
+		mip.resize(LEVELS);
+		mip[0].resize(v.size() * 4);
+		auto vb = [&](int x, int y, int z) { return int(v[(size_t(z & (N - 1)) * N + (y & (N - 1))) * N + (x & (N - 1))]); };
+		for (int z = 0; z < N; z++)
+			for (int y = 0; y < N; y++)
+				for (int x = 0; x < N; x++) {
+					uint8_t* o = &mip[0][((size_t(z) * N + y) * N + x) * 4];
+					const int c = vb(x, y, z);
+					auto enc = [&](int d) { return uint8_t(std::clamp(128 + int(std::lround(127.0 * d / 255.0)), 1, 255)); };
+					o[0] = uint8_t(c); o[1] = enc(vb(x + 4, y, z) - c); o[2] = enc(vb(x, y + 4, z) - c); o[3] = enc(vb(x, y, z + 4) - c);
+				}
+		for (int l = 1; l < LEVELS; l++) {
+			const int n = N >> l, m = n * 2;
+			mip[l].resize(size_t(n) * n * n * 4);
+			for (int z = 0; z < n; z++)
+				for (int y = 0; y < n; y++)
+					for (int x = 0; x < n; x++)
+						for (int ch = 0; ch < 4; ch++) {
+							int sum = 0;
+							for (int k = 0; k < 8; k++)
+								sum += mip[l - 1][((size_t(2 * z + (k >> 2)) * m + 2 * y + ((k >> 1) & 1)) * m + 2 * x + (k & 1)) * 4 + ch];
+							mip[l][((size_t(z) * n + y) * n + x) * 4 + ch] = uint8_t((sum + 4) / 8);
+						}
+		}
+	}
+	static constexpr int LEVELS = 7;   // 64 .. 1 texels
+	std::vector<std::vector<uint8_t>> mip;   // [level]: RGBA, (N >> level)^3 texels
+	// one trilinear lookup in one copy: p in texels of the full-size texture; out: noise, then its change over 4 texels
+	// along x, y, z (-1 .. 1)
+	void sample_level(const V3& p, int l, double out[4]) const
+	{
+		const int n = N >> l;
+		const double sc = 1.0 / double(1 << l);
+		const double px = (p.x + 0.5) * sc - 0.5, py = (p.y + 0.5) * sc - 0.5, pz = (p.z + 0.5) * sc - 0.5;   // texel i of this copy at i
+		const double fx = std::floor(px), fy = std::floor(py), fz = std::floor(pz);
+		const int ix = int(fx), iy = int(fy), iz = int(fz);
+		const double tx = px - fx, ty = py - fy, tz = pz - fz;
+		const std::vector<uint8_t>& m = mip[size_t(l)];
+		for (int ch = 0; ch < 4; ch++) {
+			auto A = [&](int x, int y, int z) { return double(m[((size_t(z & (n - 1)) * n + (y & (n - 1))) * n + (x & (n - 1))) * 4 + ch]); };
+			auto L = [](double a, double b, double k) { return a + (b - a) * k; };
+			const double c00 = L(A(ix, iy, iz), A(ix + 1, iy, iz), tx), c10 = L(A(ix, iy + 1, iz), A(ix + 1, iy + 1, iz), tx);
+			const double c01 = L(A(ix, iy, iz + 1), A(ix + 1, iy, iz + 1), tx), c11 = L(A(ix, iy + 1, iz + 1), A(ix + 1, iy + 1, iz + 1), tx);
+			const double b = L(L(c00, c10, ty), L(c01, c11, ty), tz);
+			out[ch] = ch == 0 ? b / 255.0 : (b - 128.0) / 127.0;
+		}
+	}
+	// as the hardware's SampleLevel: between the two nearest copies
+	void sample4(const V3& p, double lod, double out[4]) const
+	{
+		lod = std::clamp(lod, 0.0, double(LEVELS - 1));
+		const int l0 = std::min(int(lod), LEVELS - 1), l1 = std::min(l0 + 1, LEVELS - 1);
+		const double k = lod - l0;
+		double a[4], b[4];
+		sample_level(p, l0, a);
+		if (k > 0 && l1 != l0) { sample_level(p, l1, b); for (int i = 0; i < 4; i++) a[i] += (b[i] - a[i]) * k; }
+		for (int i = 0; i < 4; i++) out[i] = a[i];
 	}
 	double at(int x, int y, int z) const
 	{
@@ -778,7 +848,12 @@ inline double blob_erosion(const V3& rel, double q, const double M[3][3], double
                            double* relief = nullptr, double t = 0, const V3& d = V3(), double a = 1.0)
 {
 	if (relief) *relief = 1.0;
-	if (nz.on < 0.5 || seed < 0 || q > 9.0) return 1.0;
+	if (nz.on < 0.5 || seed < 0) return 1.0;
+	// an eroded billow ends at EROSION_Q_CUT: out there the noise has already thinned it to nothing except at the odd
+	// bulge top (and that is under 1 % of its core), yet by area a third of a billow's pixels lie there - each paying
+	// for the noise lookups. The last stretch fades out smoothly (no ring)
+	if (q > EROSION_Q_CUT) return 0.0;
+	const double far_fade = std::min(1.0, (EROSION_Q_CUT - q) / 1.5);
 	double s = 1.0 / std::sqrt(std::max((M[0][0] + M[1][1] + M[2][2]) / 3.0, 1e-12));   // ~ the billow's sigma
 	// towards the viewer, about where the ray enters the billow (~1.4 sigma in front of its closest approach at the
 	// centre, nothing at its rim): the bulges sit on a lump and crowd towards its limb, as on a real billow, instead of a
@@ -800,25 +875,36 @@ inline double blob_erosion(const V3& rel, double q, const double M[3][3], double
 	if (nz.bulge_m > 0) fine = std::min(fine, nz.bulge_m);
 	const V3 off = V3(seed * 1.713, seed * 3.171, seed * 0.931) + V3(7.0, -4.0, 11.0) * (nz.roll > 0 ? 0.0 : churn);
 	V3 x = rn * (16.0 / big) + off, xf = rn * (16.0 / fine) + off * 1.7 + V3(17.3, 5.1, 29.7);
-	// detail below ~1.5 pixels only shimmers (grain): fade the fine bulges and their relief out with distance
+	// detail smaller than a few pixels only shimmers (grain): the fine bulges and their relief fade out with distance
 	double pix = nz.pix_ang * std::max(t, 0.0);
-	double wd = pix > 0 ? std::clamp(fine / pix / 1.5 - 0.5, 0.0, 1.0) : 1.0;
+	double wd = pix > 0 ? std::clamp(fine / pix / 3.0 - 0.5, 0.0, 1.0) : 1.0;
 	double wr = pix > 0 ? std::clamp(big / 4.0 / pix / 1.5 - 0.5, 0.0, 1.0) : 1.0;
 	const NoiseTex& T = noise_tex();
-	double n = T.sample(x);     // the billow's bulges
-	double nd = T.sample(xf);   // the fine bulges
+	// which copy of the texture a lookup reads (NoiseTex): the one whose texels are about detail_px pixels wide for
+	// bulges of this size (16 texels a bulge), so nothing finer than that reaches the picture
+	auto lod_of = [&](double size) { return pix > 0 ? std::max(0.0, std::log2(std::max(pix * 16.0 / size, 1e-9)) + nz.lod_bias) : 0.0; };
+	// a lookup is made only where it shows (the fine bulges fade out with distance, wd), and each brings its own light
+	// and shade along: far bursts - most of them, in a fight - cost one lookup per billow and pixel, near ones two
+	double s4[4], f4[4] = {0, 0, 0, 0};
+	T.sample4(x, lod_of(big), s4);
+	double n = s4[0];     // the billow's bulges
+	double nd = n;        // the fine bulges
+	if (wd > 0) { T.sample4(xf, lod_of(fine), f4); nd = f4[0]; }
 	double e = std::clamp(q / 3.0, 0.0, 1.0);
 	// the finest octave: wisps that fray the edges (fades out below ~1.5 pixels like the fine bulges)
 	double nw = 1.0, ww = 0.0;
 	if (nz.wisp > 0) {
 		const double fw = fine / std::max(nz.wisp_freq, 1e-6);
 		ww = pix > 0 ? std::clamp(fw / pix / 1.5 - 0.5, 0.0, 1.0) : 1.0;
-		nw = T.sample(rn * (16.0 / fw) + off * 2.3 + V3(3.7, 23.1, 11.9));
+		double w4[4];
+		T.sample4(rn * (16.0 / fw) + off * 2.3 + V3(3.7, 23.1, 11.9), lod_of(fw), w4);
+		nw = w4[0];
 	}
 	if (relief && (nz.relief > 0 || nz.shape > 0 || nz.crease > 0 || nz.rim > 0)) {
 		double rl = 1.0;
 		if (nz.relief > 0) {   // light and shade across both: big lumps, and the fine bulges on them
-			double rb = T.sample(x + nz.sun * 4.0) - n, rf = T.sample(xf + nz.sun * 4.0) - nd;
+			// how the noise changes a step (4 texels) towards the sun, from the lookup's own G, B, A
+			double rb = nz.sun.x * s4[1] + nz.sun.y * s4[2] + nz.sun.z * s4[3], rf = nz.sun.x * f4[1] + nz.sun.y * f4[2] + nz.sun.z * f4[3];
 			rl = 1.0 - nz.relief * (wr * rb * 2.4 + wd * rf * 1.6);
 		}
 		if (nz.shape > 0) {   // the billow as a lump: its surface normal (the density's gradient) towards the sun
@@ -828,7 +914,7 @@ inline double blob_erosion(const V3& rel, double q, const double M[3][3], double
 			if (gl > 1e-12) rl += nz.shape * dot(g, nz.sun) / gl;
 		}
 		// dark folds between the bulges, bulge tops a little brighter: about the same brightness overall
-		if (nz.crease > 0) rl *= 1.0 + nz.crease * (std::min(1.0, (0.65 * n + 0.35 * nd) * 1.6) - 0.75) * 1.33;
+		if (nz.crease > 0) rl *= 1.0 + nz.crease * (std::min(1.0, (0.65 * n + 0.35 * (n + (nd - n) * wd)) * 1.6) - 0.75) * 1.33;
 		if (nz.rim > 0) {   // a thin edge with the sun behind it: light scattered forward through it
 			const double b = std::max(0.0, dot(d, nz.sun));
 			rl += nz.rim * e * b * b * b * b;
@@ -839,7 +925,7 @@ inline double blob_erosion(const V3& rel, double q, const double M[3][3], double
 	double v = 1.0 + nz.amp * (2.0 * n - 1.0) - nz.edge * e * (1.0 - n) * 2.0 - nz.detail * wd * (1.0 - nd) * (0.25 + e) -
 	           nz.wisp * ww * (1.0 - nw) * e * 1.5;
 	if (nz.sharp > 0) v = 0.5 + (v - 0.5) * (1.0 + 4.0 * nz.sharp * e);   // crisp outlines: steeper towards the edge
-	return std::clamp(v, 0.0, 1.0);
+	return std::clamp(v, 0.0, 1.0) * far_fade;
 }
 
 // lit smoke colours are FINAL-PICTURE colours (the shader turns them into DCS's HDR through its tone curve). Above the
@@ -920,6 +1006,12 @@ inline void make_M(const V3 axes[3], const V3& sig, double M[3][3])
 }
 
 inline double erf_as(double x) { return std::erf(x); }
+// where a primitive stops costing anything (the shader has the same cuts, impacts.hlsl): a ray that passes more than
+// ~3.5 sigma from a billow's centre or a tube's axis (exp(-12): 6 millionths of its peak; binning already ends at 3
+// sigma), or beyond a tube's end by more than 3 x its own end softness plus 2.2 x its joint width there (under a
+// 1000th of the tube left), gets nothing from it. Most of a tile's (primitive, pixel) pairs end here, before the
+// error functions, the billow noise and the layering
+constexpr double BLOB_Q_CUT = 12.0, TUBE_Q_CUT = 12.0, TUBE_END_CUT = 3.0, TUBE_JOINT_CUT = 2.2;
 
 // integral of exp(-(x-c)'M(x-c)) along o + t d, t in (0, zmax); also the t of the peak
 inline double blob_integral(const V3& o, const V3& d, const V3& c, const double M[3][3], double zmax, double* t_peak = nullptr,
@@ -932,14 +1024,17 @@ inline double blob_integral(const V3& o, const V3& d, const V3& c, const double 
 	double t0 = -b / a, sa = std::sqrt(a);
 	if (t_peak) *t_peak = t0;
 	if (a_out) *a_out = a;
-	if (q_min) *q_min = std::max(cc - b * b / a, 0.0);
-	double core = std::sqrt(3.141592653589793 / a) * 0.5 * std::exp(-std::max(cc - b * b / a, 0.0));
+	const double q = std::max(cc - b * b / a, 0.0);
+	if (q_min) *q_min = q;
+	if (q > BLOB_Q_CUT) return 0.0;   // the ray passes well outside the billow
+	double core = std::sqrt(3.141592653589793 / a) * 0.5 * std::exp(-q);
 	double win = erf_as(sa * (zmax - t0)) - erf_as(sa * (0.0 - t0));
 	return core * std::clamp(win, 0.0, 2.0);
 }
 
 // integral of exp(-r^2/s^2) along the ray for a Gaussian tube around a..b (erf-windowed to the segment and depth)
-inline double tube_integral(const V3& o, const V3& d, const V3& a, const V3& b, double s, double zmax, double* t_close = nullptr)
+inline double tube_integral(const V3& o, const V3& d, const V3& a, const V3& b, double s, double zmax, double* t_close = nullptr,
+                            double ja = 0, double jb = 0)
 {
 	V3 ax = b - a;
 	double L = std::max(len(ax), 1e-6);
@@ -952,10 +1047,14 @@ inline double tube_integral(const V3& o, const V3& d, const V3& a, const V3& b, 
 	double D2 = std::max(dot(w0, w0) - wd * t_r + wu * s_l, 0.0);
 	double sn = std::sqrt(sin2);
 	if (t_close) *t_close = t_r;
-	double full = 1.7724538509055159 * s / sn * std::exp(-D2 / (s * s));
+	if (D2 > TUBE_Q_CUT * s * s) return 0.0;   // well clear of the tube
+	// the ends: as soft as the tube's own roundness seen along the ray (wa), and at a joint its cross-fade width on top
 	double wa = s * std::max(std::fabs(du), 1e-3) / sn + 1e-6;
-	double win = 0.5 * (erf_as((L - s_l) / wa) - erf_as((0.0 - s_l) / wa));
-	full = std::min(full * std::clamp(win, 0.0, 1.0), L + 2 * s);
+	double w0e = std::sqrt(wa * wa + ja * ja), w1e = std::sqrt(wa * wa + jb * jb);
+	if (s_l < -(TUBE_END_CUT * wa + TUBE_JOINT_CUT * ja) || s_l > L + TUBE_END_CUT * wa + TUBE_JOINT_CUT * jb) return 0.0;   // beyond an end
+	double full = 1.7724538509055159 * s / sn * std::exp(-D2 / (s * s));
+	double win = 0.5 * (erf_as((L - s_l) / w1e) + erf_as(s_l / w0e));
+	full = std::min(full * std::clamp(win, 0.0, 1.0), L + 2 * s + ja + jb);
 	double wz = s / sn + 1e-6;
 	double occl = 0.5 * (1 + erf_as((zmax - t_r) / wz)) * 0.5 * (1 + erf_as(t_r / wz));
 	return full * occl;
@@ -968,6 +1067,19 @@ struct Prims {
 	Noise nz;   // billow erosion settings (config "billow.noise")
 	int layers = 0;   // config "smoke_layers": front-to-back layering of the nearest N contributions per pixel (0 = averaged)
 };
+
+// one frame's primitives from every burst on screen: the shapes, AND the settings the shader draws them with (billow
+// noise, smoke layering). The settings are per frame, not per shape: the first burst that has billow noise sets it
+// (a burst without - the classic look - keeps smooth billows by its seeds, whatever the frame's setting), and the
+// frame layers as deep as its most layered burst. (Until 2026-12-02 the renderer joined only the shapes: the frame's
+// settings stayed at their defaults, so in DCS no billow was ever eroded or lit by its bulges and no smoke layered.)
+inline void merge(Prims& all, const Prims& p)
+{
+	all.tubes.insert(all.tubes.end(), p.tubes.begin(), p.tubes.end());
+	all.blobs.insert(all.blobs.end(), p.blobs.begin(), p.blobs.end());
+	if (all.nz.on < 0.5 && p.nz.on > 0.5) all.nz = p.nz;
+	all.layers = std::max(all.layers, p.layers);
+}
 
 // Smoke layering (lead 2026-11-28: billows "painted on with cotton pads"). Without it a pixel's smoke colour is the
 // optical-depth-weighted AVERAGE of everything along the ray: a dense billow in front does not hide the ones behind,
@@ -1079,10 +1191,25 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		P.nz.detail = bn["detail"].d(0); P.nz.detail_freq = bn["detail_freq"].d(3.1);
 		P.nz.relief = bn["relief"].d(0); P.nz.sun = L.sun_dir; P.nz.bulge_m = bn["bulge_m"].d(0);
 		P.nz.surface = bn["surface"].d(0); P.nz.shape = bn["shape"].d(0); P.nz.crease = bn["crease"].d(0); P.nz.rim = bn["rim"].d(0);
+		P.nz.lod_bias = std::log2(std::clamp(bn["detail_px"].d(1.5), 0.25, 16.0));
 		P.nz.sharp = bn["sharp"].d(0); P.nz.wisp = bn["wisp"].d(0); P.nz.wisp_freq = bn["wisp_freq"].d(2.4); P.nz.roll = bn["roll"].d(0);
 	}
 	size_t counter = 0;
 	auto tube = [&](const V3& a, const V3& b, double s, double rho, const V3& col, const V3& em) { P.tubes.push_back({a, b, s, rho, col, em}); };
+	// a trail's segments run into each other (Tube::ja / jb): the tube just added is joined to the trail's previous
+	// segment, cross-fading over trail_blend x the shorter of the two (0 = hard cuts, the look before). The segment a
+	// piece is still flying through starts at no length, so its joint opens from nothing: no pop. prev: the previous
+	// segment's tube (NO_TUBE: none - the trail's first, or the one before was not drawn)
+	const size_t NO_TUBE = size_t(-1);
+	const double trail_blend = std::clamp(cfg["trail_blend"].d(0.5), 0.0, 1.0);
+	auto join = [&](size_t& prev) {
+		const size_t cur = P.tubes.size() - 1;
+		if (prev != NO_TUBE && trail_blend > 0) {
+			Tube& A = P.tubes[prev]; Tube& B = P.tubes[cur];
+			A.jb = B.ja = trail_blend * std::min(len(A.b - A.a), len(B.b - B.a));
+		}
+		prev = cur;
+	};
 	// k_mul: this cluster gets k_mul x the puffs, each 1/sqrt(k_mul) the size (same smoke, finer detail);
 	// shell: puffs sit out on the cluster's surface (cauliflower bulges) instead of filling it
 	auto blob = [&](const V3& c, const V3 axes[3], const V3& sig, double rho, const V3& alb, const V3& em, bool billow = true,
@@ -1184,13 +1311,14 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			// the runaway sustainer: its smoke trail along the corkscrew it flew, and while it burns its flame
 			const double te = std::min(age, pc.burn);
 			const V3 tcol = L.lit(pc.alb);
+			size_t prev = NO_TUBE;
 			for (size_t c = 0; c + 1 < pc.cut.size(); c++) {
 				const size_t i0 = pc.cut[c], i1 = pc.cut[c + 1];
 				if (pc.t[i0] >= te) break;
 				const bool live = pc.t[i1] > te;
 				const double t1 = live ? te : pc.t[i1];
 				const double since = age - 0.5 * (pc.t[i0] + t1);
-				if (since > pc.smoke_s) continue;
+				if (since > pc.smoke_s) { prev = NO_TUBE; continue; }
 				const double r = pc.r0 + pc.grow * S.slow(since);
 				double dens = pc.smoke * (pc.r0 / r) * (pc.r0 / r) * std::pow(1.0 - since / pc.smoke_s, 1.5) / std::max(pc.r0, 0.2);
 				const double kf = std::clamp(0.5 * (pc.t[i0] + t1) / std::max(pc.fade_s, 1e-3), 0.0, 1.0);
@@ -1200,6 +1328,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				const V3 a1 = (live ? pc.at(te) : pc.p[i1]) + S.drift(s1) + V3(0, 0.3 * S.slow(s1), 0);
 				V3 em = (age <= pc.burn && since < 0.2) ? HOT * (0.6 * dens * (1.0 - since / 0.2)) : V3();   // lit by the flame
 				tube(a0, a1, r, dens, tcol, em);
+				join(prev);
 				if (live) break;
 			}
 			if (age <= pc.burn) {
@@ -1252,13 +1381,14 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			const double te = std::min(age, pc.burn);
 			const double fire_lit = chc["fire_lit_smoke"].d(0.0);
 			const double pd = chc["tumble"]["puff_depth"].d(0.6);
+			size_t prev = NO_TUBE;
 			for (size_t c = 0; c + 1 < cut.size(); c++) {
 				size_t i0 = cut[c], i1 = cut[c + 1];
 				if (pc.t[i0] >= te) break;
 				const bool live = pc.t[i1] > te;   // the segment the piece is still flying through
 				double t1 = live ? te : pc.t[i1];
 				double since = age - 0.5 * (pc.t[i0] + t1);
-				if (since > pc.smoke_s) continue;
+				if (since > pc.smoke_s) { prev = NO_TUBE; continue; }
 				double r = pc.r0 + pc.grow * since;
 				double dens = pc.smoke * (pc.r0 / r) * (pc.r0 / r) * std::pow(1.0 - since / pc.smoke_s, 1.5) / std::max(pc.r0, 0.2);
 				if (!pc.ph.empty()) {
@@ -1277,6 +1407,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				double g = std::min(1.0, since / 3.0);
 				V3 em = (fire_lit > 0 && age <= pc.burn && since < 0.25) ? HOT * (fire_lit * dens * (1.0 - since / 0.25)) : V3();
 				tube(wander(i0), live ? pc.at(te) : wander(i1), r, dens, soot_c * (1 - g) + smoke_c * g, em);
+				join(prev);
 				if (live) break;
 			}
 			if (age <= pc.burn) {
@@ -1524,6 +1655,10 @@ inline void shot_bounds(const Shot& S, double age, V3& lo, V3& hi)
 	hi = hi + V3(margin, margin, margin);
 }
 
+// a billow's noise is looked up only where the billow adds something a pixel can show: under a 1000th of optical
+// depth and of glow it goes in smooth (the difference is under that; an old, thin cloud is mostly such faint overlaps)
+inline bool noise_shows(double I, double rho, const V3& em) { return I * rho >= 1e-3 || I * std::max({em.x, em.y, em.z}) >= 1e-3; }
+
 // ---------------------------------------------------------------- CPU reference of the GPU per-pixel shading
 // (impacts.hlsl implements exactly this; test_impacts.cpp compares it with the Python bench)
 struct Shaded { V3 col; double trans; double depth; };
@@ -1534,14 +1669,16 @@ inline Shaded shade(const V3& o, const V3& d, double zmax, const Prims& P)
 	KBuf kb(P.layers);
 	for (auto& t : P.tubes) {
 		double tr;
-		double I = tube_integral(o, d, t.a, t.b, t.s, zmax, &tr);
+		double I = tube_integral(o, d, t.a, t.b, t.s, zmax, &tr, t.ja, t.jb);
+		if (I <= 0) continue;   // as the shader: nothing from this one
 		tau += I * t.rho; kb.add(I * t.rho, tr, t.s, t.col); em += t.em * I; wt += I; wz += I * tr;
 	}
 	for (auto& b : P.blobs) {
 		double tp, q, aa;
 		double I = blob_integral(o, d, b.c, b.M, zmax, &tp, &q, &aa);
+		if (I <= 0) continue;
 		double rel = 1.0;
-		if (b.seed >= 0) I *= blob_erosion(o + d * tp - b.c, q, b.M, b.seed, b.churn, P.nz, &rel, tp, d, aa);
+		if (b.seed >= 0 && noise_shows(I, b.rho, b.em)) I *= blob_erosion(o + d * tp - b.c, q, b.M, b.seed, b.churn, P.nz, &rel, tp, d, aa);
 		tau += I * b.rho; kb.add(I * b.rho, tp, 1.0 / std::sqrt(2.0 * std::max(aa, 1e-12)), b.col * rel); em += b.em * I; wt += I; wz += I * tp;
 	}
 	double a = 1.0 - std::exp(-tau);

@@ -855,6 +855,100 @@ int main(int argc, char** argv)
 		std::printf("smoke layering: front billow r %.3f g %.3f (averaged %.3f / %.3f), worst step passing %.4f\n", lay.col.x, lay.col.y, avg.col.x, avg.col.y, worst);
 	}
 
+	// what reaches the shader (the project lead 2026-12-02: smoke in "blotches", no billowing): the frame joined from
+	// its bursts must carry the billow noise and layering settings, not only the shapes - the renderer once joined the
+	// shapes alone and DCS drew every billow smooth and unlayered. And a rolling billow's turn, packed per billow for
+	// the shader, is the turn blob_erosion makes.
+	{
+		Shot S = simulate([] { ShotIn i; i.weapon = "SA2V755"; i.kg = 196; i.vel = V3(700, 0, 0); i.seed = 5; return i; }(), cfg);
+		Prims one = primitives(S, 3.0, cfg), all;
+		merge(all, Prims());   // a burst with nothing on screen first: it must not blank the settings
+		merge(all, one);
+		merge(all, Prims());
+		CHECK(one.nz.on > 0.5 && one.layers > 0, "the config no longer sets billow noise / smoke layers (test needs both)");
+		CHECK(all.nz.on > 0.5 && all.nz.amp == one.nz.amp && all.nz.relief == one.nz.relief && all.nz.roll == one.nz.roll &&
+		      all.layers == one.layers && all.blobs.size() == one.blobs.size() && all.tubes.size() == one.tubes.size(),
+		      "the joined frame lost the billow noise / layering settings (noise on %.0f, layers %d)", all.nz.on, all.layers);
+		CamView cv;
+		cv.pos = S.p0 + V3(0, 0, -400); cv.fwd = V3(0, 0, 1); cv.right = V3(1, 0, 0); cv.up = V3(0, 1, 0);
+		cv.tan_v = std::tan(0.5); cv.tan_h = cv.tan_v * 16 / 9; cv.near_m = 0.1; cv.W = 1280; cv.H = 720;
+		Binned B;
+		bin(all, cv, 32, B);
+		CHECK(B.nz.on > 0.5 && B.layers == one.layers, "binning lost the billow noise / layering settings");
+		double worst = 0;
+		int turned = 0;
+		for (auto& g : B.blobs) {
+			if (g.p0 < 0) continue;
+			// the shader's turn of a test vector (impacts.hlsl blob_erosion) against blob_erosion's own
+			const V3 q(g.m1[2], g.m1[3], g.p1), v(0.3, -1.1, 0.7);
+			const V3 gpu = v + cross(q, cross(q, v) + v * std::sqrt(std::max(1.0 - dot(q, q), 0.0))) * 2.0;
+			const double seed = g.p0, ka = seed * 2.399, kb = seed * 0.618, th = 3.0 * cfg["billow"]["noise"]["churn_per_s"].d(0.15) * all.nz.roll;
+			const V3 k(std::sin(ka) * std::cos(kb), std::sin(kb), std::cos(ka) * std::cos(kb));
+			const V3 cpu = v * std::cos(th) + cross(k, v) * std::sin(th) + k * (dot(k, v) * (1.0 - std::cos(th)));
+			worst = std::max(worst, len(gpu - cpu));
+			turned++;
+		}
+		CHECK(turned > 50 && worst < 1e-5, "a rolling billow's turn as packed for the shader differs from blob_erosion's (worst %.2e over %d)", worst, turned);
+		std::printf("frame settings: noise and %d layers carried; %d billows' turn packed, worst error %.1e\n", all.layers, turned, worst);
+	}
+
+	// trail joints (the project lead 2026-12-02: "hard lines through the streamers", the glow behind the hot point
+	// "steps instead of being a gradient"): a trail's segments cross-fade into each other. Their weights add up to one
+	// along the chain (no smoke added or lost); across a joint the trail's smoke changes smoothly (its glow goes
+	// through the same weights); with trail_blend 0 the hard cuts are back
+	{
+		// a straight chain of unlike tubes, seen side-on: with every joint the same width the summed weights are one
+		auto weight_sum = [](double x, double j) {
+			double sum = 0;
+			const double xs[5] = {0, 4, 7, 15, 18};
+			for (int i = 0; i < 4; i++) {
+				const V3 a(xs[i], 0, 50), b(xs[i + 1], 0, 50);
+				sum += tube_integral(V3(), norm(V3(x, 0, 50)), a, b, 1.0, 1e7, nullptr, i > 0 ? j : 0, i < 3 ? j : 0);
+			}
+			return sum;
+		};
+		double dev = 0;
+		const double ref = tube_integral(V3(), norm(V3(9, 0, 50)), V3(0, 0, 50), V3(18, 0, 50), 1.0, 1e7);
+		for (double x = 3; x <= 15; x += 0.25) dev = std::max(dev, std::fabs(weight_sum(x, 1.2) / tube_integral(V3(), norm(V3(x, 0, 50)), V3(-40, 0, 50), V3(60, 0, 50), 1.0, 1e7) - 1.0));
+		CHECK(ref > 1.0 && dev < 0.02, "trail joints: the segments' weights do not add up to one along the chain (off by %.3f)", dev);
+
+		Shot S = simulate([] { ShotIn i; i.weapon = "SA2V755"; i.kg = 196; i.vel = V3(700, 0, 0); i.seed = 42; return i; }(), cfg);
+		Json hard = cfg;
+		hard.obj["trail_blend"].type = Json::Num; hard.obj["trail_blend"].num = 0;
+		// the steepest change of smoke along the trails' axes relative to the trail's own level: walk each joint from 1.5 m before to 1.5 m after it in 5 cm steps, looking square on to the trail there
+		auto steepest = [&](const Json& c, int& joints) {
+			Prims P = primitives(S, 1.2, c);
+			double worst = 0;
+			joints = 0;
+			for (size_t i = 0; i + 1 < P.tubes.size(); i++) {
+				const Tube& A = P.tubes[i]; const Tube& Bt = P.tubes[i + 1];
+				if (A.rho <= 0 || Bt.rho <= 0 || len(A.b - Bt.a) > 1e-9) continue;   // consecutive segments of one trail
+				if (c["trail_blend"].d(0.5) > 0) CHECK(A.jb > 0 && A.jb == Bt.ja, "a trail joint without a shared width (%.3f / %.3f)", A.jb, Bt.ja);
+				else CHECK(A.jb == 0 && Bt.ja == 0, "trail_blend 0 must leave hard cuts");
+				if (len(A.b - A.a) < 3 || len(Bt.b - Bt.a) < 3) continue;
+				const V3 u = norm(Bt.b - A.a), side = norm(cross(u, V3(0.3, 1, 0.2)));
+				const V3 eye = A.b + side * 300.0;
+				Prims two;
+				two.tubes = {A, Bt};
+				double prev_t = -1, top_t = 1e-9, st = 0;
+				for (double x = -1.5; x <= 1.5; x += 0.05) {
+					Shaded sh = shade(eye, norm(A.b + u * x - eye), 1e7, two);
+					const double t = -std::log(std::max(sh.trans, 1e-12));
+					if (prev_t >= 0) st = std::max(st, std::fabs(t - prev_t));
+					prev_t = t; top_t = std::max(top_t, t);
+				}
+				worst = std::max(worst, st / top_t);
+				joints++;
+			}
+			return worst;
+		};
+		int nb = 0, nh = 0;
+		const double soft = steepest(cfg, nb), cut = steepest(hard, nh);
+		CHECK(nb > 20 && nb == nh, "trail joints: too few joints to judge (%d / %d)", nb, nh);
+		CHECK(soft < 0.12 && cut > 2.5 * soft, "trail joints: a step across a joint (steepest 5 cm change %.3f of the trail's smoke; hard cuts %.3f)", soft, cut);
+		std::printf("trail joints: weights within %.3f of one; steepest 5 cm step across %d joints %.3f of the trail (hard cuts: %.3f)\n", dev, nb, soft, cut);
+	}
+
 	// the SA-2's runaway motor (lead 2026-11-28): only while its motor still burns, never with no launch time, and the
 	// rest of the burst is the same with or without it; the path corkscrews irregularly (no clean helix), stays finite
 	{

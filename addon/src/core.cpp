@@ -40,7 +40,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 77 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 78 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -1408,8 +1408,7 @@ bool impacts_frame(int stage)
 				for (auto& b : per[si].blobs) { b.rho *= rs; b.em = b.em * T; }
 			}
 		}
-		all.tubes.insert(all.tubes.end(), per[si].tubes.begin(), per[si].tubes.end());
-		all.blobs.insert(all.blobs.end(), per[si].blobs.begin(), per[si].blobs.end());
+		mfx::merge(all, per[si]);   // the shapes and the frame's billow noise / layering settings
 	}
 	g_probe_next.swap(probes_next);
 	if (!occl_on) { g_shot_T.clear(); g_shot_T_at.clear(); }

@@ -86,10 +86,14 @@ public:
 		}
 		if (!noise_srv_) {   // billow noise: the CPU's baked bytes, filtered by the hardware (impacts_sim.hpp NoiseTex)
 			const NoiseTex& T = noise_tex();
-			D3D11_TEXTURE3D_DESC td{UINT(NoiseTex::N), UINT(NoiseTex::N), UINT(NoiseTex::N), 1, DXGI_FORMAT_R8_UNORM,
+			D3D11_TEXTURE3D_DESC td{UINT(NoiseTex::N), UINT(NoiseTex::N), UINT(NoiseTex::N), UINT(NoiseTex::LEVELS), DXGI_FORMAT_R8G8B8A8_UNORM,
 			                        D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
-			D3D11_SUBRESOURCE_DATA sd{T.v.data(), UINT(NoiseTex::N), UINT(NoiseTex::N * NoiseTex::N)};
-			if (SUCCEEDED(dev_->CreateTexture3D(&td, &sd, &noise_tex_))) dev_->CreateShaderResourceView(noise_tex_, nullptr, &noise_srv_);
+			D3D11_SUBRESOURCE_DATA sd[NoiseTex::LEVELS];   // RGBA and its smaller copies, as the CPU made them
+			for (int l = 0; l < NoiseTex::LEVELS; l++) {
+				const UINT n = UINT(NoiseTex::N >> l);
+				sd[l] = D3D11_SUBRESOURCE_DATA{T.mip[size_t(l)].data(), n * 4, n * n * 4};
+			}
+			if (SUCCEEDED(dev_->CreateTexture3D(&td, sd, &noise_tex_))) dev_->CreateShaderResourceView(noise_tex_, nullptr, &noise_srv_);
 			D3D11_SAMPLER_DESC smp{};
 			smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
 			smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -133,7 +137,7 @@ public:
 			f.expo[0] = expo_cur; f.expo[1] = expo_ref; f.expo[2] = (expo_cur > 0 && expo_ref > 0) ? 1.0f : 0.0f; f.expo[3] = glow_gain;
 			f.noise[0] = float(B.nz.amp); f.noise[1] = float(B.nz.edge); f.noise[2] = float(B.nz.freq); f.noise[3] = float(B.nz.on);
 			f.noise2[0] = float(B.nz.detail); f.noise2[1] = float(B.nz.detail_freq); f.noise2[2] = float(NoiseTex::N); f.noise2[3] = float(B.nz.relief);
-			f.sun[0] = float(B.nz.sun.x); f.sun[1] = float(B.nz.sun.y); f.sun[2] = float(B.nz.sun.z);
+			f.sun[0] = float(B.nz.sun.x); f.sun[1] = float(B.nz.sun.y); f.sun[2] = float(B.nz.sun.z); f.sun[3] = float(B.nz.lod_bias);
 			f.noise3[0] = float(B.nz.bulge_m); f.noise3[1] = float(2.0 * cv.tan_v / std::max(cv.H, 1));   // one pixel's angle
 			f.noise3[2] = depth_write_alpha;
 			f.noise3[3] = float(B.layers);

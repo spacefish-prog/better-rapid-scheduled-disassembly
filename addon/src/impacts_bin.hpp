@@ -9,8 +9,8 @@
 
 namespace mfx {
 
-struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; };
-struct GBlob { float c[3]; float rho; float m0[4]; float m1[4]; float col[3]; float p0; float em[3]; float p1; };
+struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; };   // p0, p1: joint widths at a, b
+struct GBlob { float c[3]; float rho; float m0[4]; float m1[4]; float col[3]; float p0; float em[3]; float p1; };   // p0: seed; rolling billows: (m1[2], m1[3], p1) = their turn; else p1: churn
 struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; };
 static_assert(sizeof(GTube) == 64 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 208, "GPU struct layout");
 
@@ -142,7 +142,12 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		// invisible: peak optical depth across the tube and peak glow both below what a pixel can show
 		const double peak = 1.7724538509 * t.s;
 		if (t.rho * peak < 2e-3 && std::max({t.em.x, t.em.y, t.em.z}) * peak < 2e-3) { out.culled++; continue; }
+		if (!std::isfinite(t.ja) || !std::isfinite(t.jb) || t.ja < 0 || t.jb < 0) { out.culled++; continue; }
 		V3 ab[2] = {rel(t.a), rel(t.b)};
+		{   // a joint's cross-fade reaches past the tube's end (tube_integral: to TUBE_JOINT_CUT joint widths)
+			const V3 u = norm(ab[1] - ab[0]);
+			ab[0] = ab[0] - u * (TUBE_JOINT_CUT * t.ja); ab[1] = ab[1] + u * (TUBE_JOINT_CUT * t.jb);
+		}
 		const double r3 = 3.0 * t.s;
 		V3 lo(std::min(ab[0].x, ab[1].x) - r3, std::min(ab[0].y, ab[1].y) - r3, std::min(ab[0].z, ab[1].z) - r3);
 		V3 hi(std::max(ab[0].x, ab[1].x) + r3, std::max(ab[0].y, ab[1].y) + r3, std::max(ab[0].z, ab[1].z) + r3);
@@ -150,8 +155,10 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		box((lo + hi) * 0.5, (hi - lo) * 0.5, x0, y0, x1, y1);
 		if (x1 < x0) continue;
 		GTube g{};
-		for (int k = 0; k < 3; k++) { g.a[k] = float(ab[0][k]); g.b[k] = float(ab[1][k]); g.col[k] = float(t.col[k]); g.em[k] = float(t.em[k]); }
+		const V3 ga = rel(t.a), gb = rel(t.b);   // the tube itself (the box above is wider by its joints)
+		for (int k = 0; k < 3; k++) { g.a[k] = float(ga[k]); g.b[k] = float(gb[k]); g.col[k] = float(t.col[k]); g.em[k] = float(t.em[k]); }
 		g.s = float(t.s); g.rho = float(t.rho);
+		g.p0 = float(t.ja); g.p1 = float(t.jb);   // joint widths at a / b
 		put(uint32_t(out.tubes.size()), x0, y0, x1, y1);
 		out.tubes.push_back(g);
 	}
@@ -172,6 +179,14 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		for (int k = 0; k < 3; k++) { g.c[k] = float(c[k]); g.col[k] = float(b.col[k]); g.em[k] = float(b.em[k]); }
 		g.rho = float(b.rho);
 		g.p0 = float(b.seed); g.p1 = float(b.churn);   // billow erosion: seed (< 0 = smooth), churn
+		if (P.nz.roll > 0 && b.seed >= 0) {
+			// a rolling billow: its turn (blob_erosion: round the axis k from its seed, by churn x roll) worked out
+			// here once per billow, as a unit quaternion's vector part (w >= 0) - not six sines and cosines per pixel
+			const double ka = b.seed * 2.399, kb = b.seed * 0.618, h = 0.5 * b.churn * P.nz.roll;
+			const double sg = std::cos(h) < 0 ? -1.0 : 1.0, sh = sg * std::sin(h);
+			g.m1[2] = float(std::sin(ka) * std::cos(kb) * sh); g.m1[3] = float(std::sin(kb) * sh);
+			g.p1 = float(std::cos(ka) * std::cos(kb) * sh);
+		}
 		g.m0[0] = float(b.M[0][0]); g.m0[1] = float(b.M[0][1]); g.m0[2] = float(b.M[0][2]); g.m0[3] = float(b.M[1][1]);
 		g.m1[0] = float(b.M[1][2]); g.m1[1] = float(b.M[2][2]);
 		put(uint32_t(out.blobs.size()) | 0x80000000u, x0, y0, x1, y1);
