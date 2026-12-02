@@ -17,7 +17,7 @@ cbuffer Frame : register(b0)
 	float4 noise;     // billow erosion: x amp, y edge, z freq, w on (impacts_sim.hpp Noise / blob_erosion)
 	float4 noise2;    // x detail amount, y detail frequency, z noise texture size (texels), w relief (light on the bulges)
 	float4 sunDir;    // xyz: direction to the sun (world), w: billow noise filter (log2 of the finest detail in pixels)
-	float4 noise3;    // x bulge_m (cap on a bulge's real size, 0 = none), y one pixel's angle (rad), z depth-write opacity, w smoke layers (K)
+	float4 noise3;    // x bulge_m (cap on a bulge's real size, 0 = none), y one pixel's angle (rad), z depth-write opacity, w smoke layering (KBuf sharp, 0 = off)
 	float4 noise4;    // billowing (impacts_sim.hpp Noise): x surface, y shape, z crease, w rim
 	float4 noise5;    // x sharp, y wisp, z wisp_freq, w roll
 };
@@ -54,7 +54,7 @@ float3 glow_to_hdr(float3 em, float exposure)
 	return base + max(em - knee, 0.0) * slope;
 }
 
-struct Tube { float3 a; float s; float3 b; float rho; float3 col; float ja; float3 em; float jb; };   // ja, jb: joint widths at a, b (impacts_sim.hpp Tube)
+struct Tube { float3 a; float s; float3 b; float rho; float3 col; float ja; float3 em; float jb; float4 nz; };   // nz: a smoke trail's bulges: xyz lookup offset, w texels per metre (0 = smooth)   // ja, jb: joint widths at a, b (impacts_sim.hpp Tube)
 struct Blob { float3 c; float rho; float4 m0; float4 m1; float3 col; float seed; float3 em; float churn; };  // M: m0 = (xx, xy, xz, yy), m1 = (yz, zz, -, -); seed < 0 = smooth; a rolling billow: (m1.z, m1.w, churn) = its turn (impacts_bin.hpp)
 
 StructuredBuffer<Tube>  Tubes     : register(t0);
@@ -94,7 +94,7 @@ float erf_as(float x)
 // ja, jb: joint widths - where a trail's segments meet they cross-fade instead of ending in a cut (impacts_sim.hpp).
 // The branch is impacts_sim.hpp's TUBE_Q_CUT / TUBE_END_CUT / TUBE_JOINT_CUT: most pixels of a tile are nowhere near a
 // given tube and skip the branch: no exponential, none of the four error functions
-float tube_integral(float3 d, float3 a, float3 b, float s, float zmax, float ja, float jb, out float t_close)
+float tube_integral(float3 d, float3 a, float3 b, float s, float zmax, float ja, float jb, out float t_close, out float q)
 {
 	float3 ax = b - a;
 	float L = max(length(ax), 1e-6);
@@ -108,6 +108,7 @@ float tube_integral(float3 d, float3 a, float3 b, float s, float zmax, float ja,
 	float D2 = max(dot(w0, w0) - wd * t_r + wu * s_l, 0.0);
 	float sn = sqrt(sin2);
 	t_close = t_r;
+	q = D2 / (s * s);
 	float wa = s * max(abs(du), 1e-3) / sn + 1e-6;
 	float w0e = sqrt(wa * wa + ja * ja), w1e = sqrt(wa * wa + jb * jb);
 	float I = 0.0;
@@ -213,44 +214,47 @@ float blob_erosion(float3 rel, float q, float4 m0, float4 m1, float seed, float 
 	return saturate(v) * far_fade;
 }
 
-// smoke layering: impacts_sim.hpp KBuf, line for line (the nearest K contributions composited front to back with a
-// soft order, the rest lumped behind them; K = 0: the plain average). Fixed-size arrays, every index a constant
-// (unrolled loops), so they stay in registers
-#define KB_MAX 8
-void kb_add(inout float kt[KB_MAX], inout float ktau[KB_MAX], inout float kw[KB_MAX], inout float3 kc[KB_MAX], inout int kn,
-            inout float ftau, inout float3 fc, int K, float tau_i, float t_i, float w_i, float3 c_i)
+// a smoke trail's bulges: impacts_sim.hpp tube_erosion (the caller has checked: noise on, T.nz.w > 0)
+float tube_erosion(float3 rel, float q, float4 tn, out float relief, float t)
 {
-	if (K <= 0 || tau_i < 1e-4) { ftau += tau_i; fc += c_i * tau_i; return; }
-	if (kn < K) {
-		[unroll] for (int j = 0; j < KB_MAX; j++) if (j == kn) { kt[j] = t_i; ktau[j] = tau_i; kw[j] = w_i; kc[j] = c_i; }
-		kn++;
-		return;
+	relief = 1.0;
+	float pix = noise3.y * max(t, 0.0);
+	float w = pix > 0 ? saturate(16.0 / tn.w / pix / 3.0 - 0.5) : 1.0;
+	float v = 1.0;
+	[branch] if (w > 0)
+	{
+		float lod = pix > 0 ? max(0.0, log2(max(pix * tn.w, 1e-9)) + sunDir.w) : 0.0;
+		float4 s4 = noise_at(rel * tn.w + tn.xyz, lod);
+		float n = s4.x, e = saturate(q / 3.0);
+		float rl = 1.0 - noise2.w * 2.4 * dot(sunDir.xyz, s4.yzw);
+		rl *= 1.0 + noise4.z * (min(1.0, n * 1.6) - 0.75) * 1.33;
+		relief = 1.0 + (clamp(rl, 0.3, 1.5) - 1.0) * w;
+		v = 1.0 + (saturate(1.0 + noise.x * (2.0 * n - 1.0) - noise.y * e * (1.0 - n) * 2.0) - 1.0) * w;
 	}
-	int jm = 0;
-	float tm = kt[0];
-	[unroll] for (int j = 1; j < KB_MAX; j++) if (j < kn && kt[j] > tm) { tm = kt[j]; jm = j; }
-	if (t_i < tm) {
-		[unroll] for (int j = 0; j < KB_MAX; j++)
-			if (j == jm) { ftau += ktau[j]; fc += kc[j] * ktau[j]; kt[j] = t_i; ktau[j] = tau_i; kw[j] = w_i; kc[j] = c_i; }
-	} else { ftau += tau_i; fc += c_i * tau_i; }
+	return v;
 }
-float3 kb_colour(float kt[KB_MAX], float ktau[KB_MAX], float kw[KB_MAX], float3 kc[KB_MAX], int kn, float ftau, float3 fc)
+
+// smoke layering: impacts_sim.hpp KBuf, line for line (the smoke's mean colour, and its colour's trend with depth read
+// off towards the front; lsharp = 0: the plain average)
+struct KB { float t0, mt, mtt, mww, ftau; float3 fc, ct; bool any; };
+void kb_add(inout KB kb, float tau_i, float t_i, float w_i, float3 c_i)
 {
-	float front[KB_MAX];
-	float kept = 0;
-	[unroll] for (int i = 0; i < KB_MAX; i++) { front[i] = 0; if (i < kn) kept += ktau[i]; }
-	[unroll] for (int i = 0; i < KB_MAX; i++)
-		[unroll] for (int j = i + 1; j < KB_MAX; j++)
-			if (j < kn) {
-				float f = 0.5 * (1.0 + erf_as((kt[j] - kt[i]) / (sqrt(kw[i] * kw[i] + kw[j] * kw[j]) * 1.4142135623730951 + 1e-6)));
-				front[j] += ktau[i] * f;
-				front[i] += ktau[j] * (1.0 - f);
-			}
-	float us = 0;
-	float3 cs = 0;
-	[unroll] for (int i = 0; i < KB_MAX; i++) if (i < kn) { float u = (1.0 - exp(-ktau[i])) * exp(-front[i]); us += u; cs += kc[i] * u; }
-	if (ftau > 1e-12) { float u = (1.0 - exp(-ftau)) * exp(-kept); us += u; cs += fc * (u / ftau); }
-	return us > 1e-12 ? cs / us : 0;
+	if (!kb.any) { kb.any = true; kb.t0 = t_i; }
+	float dt = t_i - kb.t0;
+	kb.ftau += tau_i; kb.fc += c_i * tau_i;
+	kb.mt += tau_i * dt; kb.mtt += tau_i * dt * dt; kb.mww += tau_i * w_i * w_i;
+	kb.ct += c_i * (tau_i * dt);
+}
+float3 kb_colour(KB kb, float lsharp)
+{
+	if (kb.ftau <= 1e-12) return 0;
+	float3 avg = kb.fc / kb.ftau;
+	if (lsharp <= 0) return avg;
+	float mean = kb.mt / kb.ftau;
+	float var = max(kb.mtt / kb.ftau - mean * mean, 0.0) + kb.mww / kb.ftau;
+	float3 cov = kb.ct / kb.ftau - avg * mean;
+	float k = lsharp * (1.0 - exp(-0.5 * kb.ftau)) / (sqrt(var) + 1e-3);
+	return max(avg - cov * k, 0.0);
 }
 
 // SV_Target1 (the depth pass's input, bound only when writing depth): x = DCS-style reversed depth of where our smoke
@@ -278,13 +282,8 @@ PSOut ps_main(VSOut i)
 
 	float tau = 0, wsum = 0, zt = 0, zw = 0;
 	float3 em = 0;
-	const int K = clamp(int(noise3.w + 0.5), 0, KB_MAX);   // as KBuf: never more layers than slots (they would be lost)
-	float kt[KB_MAX], ktau[KB_MAX], kw[KB_MAX];
-	float3 kc[KB_MAX];
-	[unroll] for (int j0 = 0; j0 < KB_MAX; j0++) { kt[j0] = 0; ktau[j0] = 0; kw[j0] = 0; kc[j0] = 0; }
-	int kn = 0;
-	float ftau = 0;
-	float3 fc = 0;
+	const float lsharp = noise3.w;
+	KB kb = (KB)0;
 	[loop]
 	for (uint k = 0; k < range.y; k++)
 	{
@@ -306,23 +305,27 @@ PSOut ps_main(VSOut i)
 					[branch] if (q <= 6.0) I *= blob_erosion(d * tp - B.c, q, B.m0, B.m1, B.seed, B.churn, rl, tp, d, aa);   // camera at the origin
 					else I = 0.0;
 				}
-				tau += I * B.rho; kb_add(kt, ktau, kw, kc, kn, ftau, fc, K, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), B.col * rl); em += B.em * I; wsum += I;
+				tau += I * B.rho; kb_add(kb, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), B.col * rl); em += B.em * I; wsum += I;
 				zt += I * B.rho * tp; zw += I * B.rho;
 			}
 		}
 		else
 		{
 			Tube T = Tubes[e];
-			float I = tube_integral(d, T.a, T.b, T.s, zmax, T.ja, T.jb, tp);
+			float tq;
+			float I = tube_integral(d, T.a, T.b, T.s, zmax, T.ja, T.jb, tp, tq);
 			[branch] if (I > 0)
 			{
-				tau += I * T.rho; kb_add(kt, ktau, kw, kc, kn, ftau, fc, K, I * T.rho, tp, T.s, T.col); em += T.em * I; wsum += I;
+				float rl = 1.0;
+				[branch] if (noise.w >= 0.5 && T.nz.w > 0 && (I * T.rho >= 1e-3 || I * max(T.em.x, max(T.em.y, T.em.z)) >= 1e-3))
+					I *= tube_erosion(d * tp - T.a, tq, T.nz, rl, tp);
+				tau += I * T.rho; kb_add(kb, I * T.rho, tp, T.s, T.col * rl); em += T.em * I; wsum += I;
 				zt += I * T.rho * tp; zw += I * T.rho;
 			}
 		}
 	}
 	float a = 1.0 - exp(-tau);
-	float3 smoke = tau > 1e-9 ? kb_colour(kt, ktau, kw, kc, kn, ftau, fc) * a : 0;
+	float3 smoke = tau > 1e-9 ? kb_colour(kb, lsharp) * a : 0;
 	float3 glow = 1.0 - exp(-em);
 	float gm = max(glow.r, max(glow.g, glow.b));
 	float trans = exp(-tau);

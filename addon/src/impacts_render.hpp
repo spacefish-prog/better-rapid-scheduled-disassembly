@@ -140,7 +140,7 @@ public:
 			f.sun[0] = float(B.nz.sun.x); f.sun[1] = float(B.nz.sun.y); f.sun[2] = float(B.nz.sun.z); f.sun[3] = float(B.nz.lod_bias);
 			f.noise3[0] = float(B.nz.bulge_m); f.noise3[1] = float(2.0 * cv.tan_v / std::max(cv.H, 1));   // one pixel's angle
 			f.noise3[2] = depth_write_alpha;
-			f.noise3[3] = float(B.layers);
+			f.noise3[3] = B.layers > 0 ? float(B.layer_sharp) : 0.0f;
 			f.noise4[0] = float(B.nz.surface); f.noise4[1] = float(B.nz.shape); f.noise4[2] = float(B.nz.crease); f.noise4[3] = float(B.nz.rim);
 			f.noise5[0] = float(B.nz.sharp); f.noise5[1] = float(B.nz.wisp); f.noise5[2] = float(B.nz.wisp_freq); f.noise5[3] = float(B.nz.roll);
 			D3D11_MAPPED_SUBRESOURCE m;

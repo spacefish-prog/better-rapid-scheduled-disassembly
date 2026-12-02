@@ -696,7 +696,7 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 // steps behind the head (the project lead 2026-12-02). A joint of width j is a smooth cross-fade over about +-j along
 // the axis instead: both tubes at a joint carry the SAME width, so their weights add up to one along the chain - no
 // smoke is added or lost, the values just run into each other. 0 = the plain end (a trail's start, the head)
-struct Tube { V3 a, b; double s, rho; V3 col, em; double ja = 0, jb = 0; };
+struct Tube { V3 a, b; double s, rho; V3 col, em; double ja = 0, jb = 0; V3 no; double nk = 0; };   // no, nk: a smoke trail's bulges (tube_erosion): noise texels per metre (0 = smooth) and the lookup's offset
 struct Blob { V3 c; double M[3][3]; double rho; V3 alb, col, em; double seed = -1, churn = 0; uint32_t key = 0, slot = 0xffffffffu; };   // slot: stable per puff over the shot's life   // seed < 0: smooth; key: stable per puff slot
 
 // billow erosion (lead 2026-11-24: "the billows shape is the most cartoony"): smooth 3-D value noise, fixed to each
@@ -1034,7 +1034,7 @@ inline double blob_integral(const V3& o, const V3& d, const V3& c, const double 
 
 // integral of exp(-r^2/s^2) along the ray for a Gaussian tube around a..b (erf-windowed to the segment and depth)
 inline double tube_integral(const V3& o, const V3& d, const V3& a, const V3& b, double s, double zmax, double* t_close = nullptr,
-                            double ja = 0, double jb = 0)
+                            double ja = 0, double jb = 0, double* q_out = nullptr)
 {
 	V3 ax = b - a;
 	double L = std::max(len(ax), 1e-6);
@@ -1047,6 +1047,7 @@ inline double tube_integral(const V3& o, const V3& d, const V3& a, const V3& b, 
 	double D2 = std::max(dot(w0, w0) - wd * t_r + wu * s_l, 0.0);
 	double sn = std::sqrt(sin2);
 	if (t_close) *t_close = t_r;
+	if (q_out) *q_out = D2 / (s * s);
 	if (D2 > TUBE_Q_CUT * s * s) return 0.0;   // well clear of the tube
 	// the ends: as soft as the tube's own roundness seen along the ray (wa), and at a joint its cross-fade width on top
 	double wa = s * std::max(std::fabs(du), 1e-3) / sn + 1e-6;
@@ -1065,7 +1066,8 @@ struct Prims {
 	std::vector<Blob> blobs;
 	std::vector<Blob> occ;   // shadow casters: one soft envelope per billow cluster (fixed count: no flips as puffs drop)
 	Noise nz;   // billow erosion settings (config "billow.noise")
-	int layers = 0;   // config "smoke_layers": front-to-back layering of the nearest N contributions per pixel (0 = averaged)
+	int layers = 0;   // config "smoke_layers": > 0 = nearer smoke hides the smoke behind it (KBuf); 0 = averaged
+	double layer_sharp = 1.0;   // config "smoke_layer_sharp" (KBuf::sharp)
 };
 
 // one frame's primitives from every burst on screen: the shapes, AND the settings the shader draws them with (billow
@@ -1078,6 +1080,7 @@ inline void merge(Prims& all, const Prims& p)
 	all.tubes.insert(all.tubes.end(), p.tubes.begin(), p.tubes.end());
 	all.blobs.insert(all.blobs.end(), p.blobs.begin(), p.blobs.end());
 	if (all.nz.on < 0.5 && p.nz.on > 0.5) all.nz = p.nz;
+	if (p.layers > all.layers) all.layer_sharp = p.layer_sharp;
 	all.layers = std::max(all.layers, p.layers);
 }
 
@@ -1090,38 +1093,40 @@ inline void merge(Prims& all, const Prims& p)
 // changes: the opacity is still 1 - exp(-total optical depth). K = 0: exactly the average. The shader (impacts.hlsl
 // kb_add / kb_colour) is a line-for-line copy and sees the contributions in the same order (tubes, then blobs).
 struct KBuf {
-	static constexpr int KMAX = 8;
-	int K = 0, n = 0;
-	double t[KMAX] = {}, tau[KMAX] = {}, w[KMAX] = {};
-	V3 c[KMAX];
-	double ftau = 0;
-	V3 fc;
-	explicit KBuf(int k) : K(std::clamp(k, 0, KMAX)) {}
+	// (the project lead 2026-12-02: "hard edges inside the puff where the billows intersect", "almost seems like z
+	// fighting": this used to KEEP the nearest K contributions and lump the rest behind them - which billows were kept
+	// flipped from one pixel to the next. A first replacement weighed each contribution by exp(-k depth): a wisp of
+	// nothing far in front then outweighed the whole cloud behind it - sharp flecks.)
+	// Nothing is picked and nothing can run away: the pixel's smoke has a mean colour, a mean depth, a spread in depth,
+	// and a TREND of colour with depth (all weighted by how much smoke each contribution adds). The colour drawn is the
+	// trend read off towards the front of the smoke - `sharp` spreads in front of its middle when the smoke is opaque,
+	// at its middle (the plain average) when it is thin. Two billows passing each other swap smoothly; a faint
+	// contribution counts for as little as it adds, wherever it is.
+	double sharp = 0;                    // config "smoke_layer_sharp" (0 = plain average)
+	bool any = false;
+	double t0 = 0;                       // the first depth (sums are taken about it: small numbers)
+	double ftau = 0, mt = 0, mtt = 0, mww = 0;   // sums of tau, tau dt, tau dt^2, tau w^2
+	V3 fc, ct;                           // sums of tau c, tau c dt
+	explicit KBuf(int layers, double sharp_ = 1.0) : sharp(layers > 0 ? std::max(sharp_, 0.0) : 0.0) {}
 	void add(double tau_i, double t_i, double w_i, const V3& c_i)
 	{
-		if (K <= 0 || tau_i < 1e-4) { ftau += tau_i; fc += c_i * tau_i; return; }
-		if (n < K) { t[n] = t_i; tau[n] = tau_i; w[n] = w_i; c[n] = c_i; n++; return; }
-		int jm = 0;
-		double tm = t[0];
-		for (int j = 1; j < n; j++) if (t[j] > tm) { tm = t[j]; jm = j; }
-		if (t_i < tm) { ftau += tau[jm]; fc += c[jm] * tau[jm]; t[jm] = t_i; tau[jm] = tau_i; w[jm] = w_i; c[jm] = c_i; }
-		else { ftau += tau_i; fc += c_i * tau_i; }
+		if (!any) { any = true; t0 = t_i; }
+		const double dt = t_i - t0;
+		ftau += tau_i; fc += c_i * tau_i;
+		mt += tau_i * dt; mtt += tau_i * dt * dt; mww += tau_i * w_i * w_i;
+		ct += c_i * (tau_i * dt);
 	}
 	V3 colour() const   // the smoke's colour (not multiplied by its opacity)
 	{
-		double front[KMAX] = {}, kept = 0;
-		for (int i = 0; i < n; i++) kept += tau[i];
-		for (int i = 0; i < n; i++)
-			for (int j = i + 1; j < n; j++) {
-				const double f = 0.5 * (1.0 + erf_as((t[j] - t[i]) / (std::sqrt(w[i] * w[i] + w[j] * w[j]) * 1.4142135623730951 + 1e-6)));   // i before j
-				front[j] += tau[i] * f;
-				front[i] += tau[j] * (1.0 - f);
-			}
-		double us = 0;
-		V3 cs;
-		for (int i = 0; i < n; i++) { const double u = (1.0 - std::exp(-tau[i])) * std::exp(-front[i]); us += u; cs += c[i] * u; }
-		if (ftau > 1e-12) { const double u = (1.0 - std::exp(-ftau)) * std::exp(-kept); us += u; cs += fc * (u / ftau); }
-		return us > 1e-12 ? cs * (1.0 / us) : V3();
+		if (ftau <= 1e-12) return V3();
+		const V3 avg = fc * (1.0 / ftau);
+		if (sharp <= 0) return avg;
+		const double mean = mt / ftau;
+		const double var = std::max(mtt / ftau - mean * mean, 0.0) + mww / ftau;   // spread in depth, the contributions' own depth included
+		const V3 cov = ct * (1.0 / ftau) - avg * mean;                               // colour's trend with depth x var
+		const double k = sharp * (1.0 - std::exp(-0.5 * ftau)) / (std::sqrt(var) + 1e-3);
+		const V3 c = avg - cov * k;
+		return V3(std::max(c.x, 0.0), std::max(c.y, 0.0), std::max(c.z, 0.0));
 	}
 };
 
@@ -1182,10 +1187,14 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	V3 smoke_c = L.lit(L.smoke_alb), soot_c = L.lit(L.soot_alb);
 	const Json& bc = cfg["billow"];
 	P.layers = int(cfg["smoke_layers"].d(0));
+	P.layer_sharp = std::clamp(cfg["smoke_layer_sharp"].d(1.0), 0.0, 4.0);
 	const int K = int(bc["puffs"].d(1));
 	const Json& bn = bc["noise"];
 	const bool nz_on = bn.type == Json::Obj && bn["amp"].d(0) + bn["edge"].d(0) > 0;
 	const double nz_churn = bn["churn_per_s"].d(0.15);
+	// the project lead 2026-12-02: "that rolling and billowing should tail off as the effect progresses" - the churn
+	// slows with the burst's age (to 1/e of its first rate every settle_s), so a billow turns nz_churn x settle_s in all
+	const double nz_settle = bn["churn_settle_s"].d(5.0);
 	if (nz_on) {
 		P.nz.amp = bn["amp"].d(0); P.nz.edge = bn["edge"].d(0); P.nz.freq = bn["freq"].d(1.6); P.nz.on = 1;
 		P.nz.detail = bn["detail"].d(0); P.nz.detail_freq = bn["detail_freq"].d(3.1);
@@ -1196,6 +1205,16 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	}
 	size_t counter = 0;
 	auto tube = [&](const V3& a, const V3& b, double s, double rho, const V3& col, const V3& em) { P.tubes.push_back({a, b, s, rho, col, em}); };
+	// the last tube made is a smoke trail's: give it the trail's bulges (tube_erosion). shed: where this segment's
+	// smoke left the piece; r0: the trail's first radius; id: the piece
+	const double trail_bulge = nz_on ? cfg["trail_bulge_radii"].d(3.0) : 0.0;
+	auto bulges = [&](const V3& shed, double r0, size_t id) {
+		if (trail_bulge <= 0 || P.tubes.empty()) return;
+		Tube& T = P.tubes.back();
+		T.nk = 16.0 / std::max(trail_bulge * r0, 0.25);
+		const V3 x = (shed - S.p0) * T.nk + V3(double(id) * 7.31 + double(S.in.seed % 61), double(id) * 3.77, double(id) * 5.13);
+		T.no = V3(std::fmod(x.x, 64.0), std::fmod(x.y, 64.0), std::fmod(x.z, 64.0));   // the texture repeats every 64 texels
+	};
 	// a trail's segments run into each other (Tube::ja / jb): the tube just added is joined to the trail's previous
 	// segment, cross-fading over trail_blend x the shorter of the two (0 = hard cuts, the look before). The segment a
 	// piece is still flying through starts at no length, so its joint opens from nothing: no pop. prev: the previous
@@ -1251,7 +1270,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			B.c = cj;
 			make_M(axes, sj, B.M);
 			B.rho = rho * kj; B.alb = alb; B.em = em * kj;
-			if (billow && nz_on) { B.seed = double((S.in.seed * 2654435761ull + idx + j) % 4096); B.churn = age * nz_churn; }
+			if (billow && nz_on) { B.seed = double((S.in.seed * 2654435761ull + idx + j) % 4096); B.churn = nz_churn * (nz_settle > 0 ? nz_settle * (1.0 - std::exp(-age / nz_settle)) : age); }
 			B.key = uint32_t(idx + j) * 7919u + uint32_t(S.in.seed);
 			B.slot = uint32_t(idx + j);
 			P.blobs.push_back(B);
@@ -1328,6 +1347,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				const V3 a1 = (live ? pc.at(te) : pc.p[i1]) + S.drift(s1) + V3(0, 0.3 * S.slow(s1), 0);
 				V3 em = (age <= pc.burn && since < 0.2) ? HOT * (0.6 * dens * (1.0 - since / 0.2)) : V3();   // lit by the flame
 				tube(a0, a1, r, dens, tcol, em);
+				bulges(pc.p[i0], pc.r0, size_t(&pc - S.pieces.data()));
 				join(prev);
 				if (live) break;
 			}
@@ -1407,6 +1427,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				double g = std::min(1.0, since / 3.0);
 				V3 em = (fire_lit > 0 && age <= pc.burn && since < 0.25) ? HOT * (fire_lit * dens * (1.0 - since / 0.25)) : V3();
 				tube(wander(i0), live ? pc.at(te) : wander(i1), r, dens, soot_c * (1 - g) + smoke_c * g, em);
+				bulges(pc.p[i0], pc.r0, size_t(&pc - S.pieces.data()));
 				join(prev);
 				if (live) break;
 			}
@@ -1655,6 +1676,32 @@ inline void shot_bounds(const Shot& S, double age, V3& lo, V3& hi)
 	hi = hi + V3(margin, margin, margin);
 }
 
+// a smoke trail's bulges (the project lead 2026-12-02: "the streamers look vastly different from the billows, add the
+// same detail to the streamers"): the billows' noise, light and shade (blob_erosion) on a trail's tube. The bulges
+// have ONE size along a whole trail and are placed by where the smoke was shed (Tube::no), so they run on from
+// segment to segment (as far as the smoke has not been pulled about since; the joints cross-fade the rest) and stay
+// with the smoke as it drifts; on a young, thin trail they are lumps along it, on an
+// old, wide one detail across it. Under a few pixels they fade out and cost nothing.
+// rel: the ray's closest point to the axis, from the tube's end a; q: its distance from the axis squared, in radii;
+// t: its distance from the camera. Returns what is left of the smoke there; *relief: its light and shade
+inline double tube_erosion(const V3& rel, double q, const Tube& T, const Noise& nz, double* relief, double t)
+{
+	if (relief) *relief = 1.0;
+	if (nz.on < 0.5 || T.nk <= 0) return 1.0;
+	const double pix = nz.pix_ang * std::max(t, 0.0);
+	const double w = pix > 0 ? std::clamp(16.0 / T.nk / pix / 3.0 - 0.5, 0.0, 1.0) : 1.0;
+	if (w <= 0) return 1.0;
+	const double lod = pix > 0 ? std::max(0.0, std::log2(std::max(pix * T.nk, 1e-9)) + nz.lod_bias) : 0.0;
+	double s4[4];
+	noise_tex().sample4(rel * T.nk + T.no, lod, s4);
+	const double n = s4[0], e = std::clamp(q / 3.0, 0.0, 1.0);
+	double rl = 1.0 - nz.relief * 2.4 * (nz.sun.x * s4[1] + nz.sun.y * s4[2] + nz.sun.z * s4[3]);
+	rl *= 1.0 + nz.crease * (std::min(1.0, n * 1.6) - 0.75) * 1.33;
+	if (relief) *relief = 1.0 + (std::clamp(rl, 0.3, 1.5) - 1.0) * w;
+	const double v = 1.0 + nz.amp * (2.0 * n - 1.0) - nz.edge * e * (1.0 - n) * 2.0;
+	return 1.0 + (std::clamp(v, 0.0, 1.0) - 1.0) * w;
+}
+
 // a billow's noise is looked up only where the billow adds something a pixel can show: under a 1000th of optical
 // depth and of glow it goes in smooth (the difference is under that; an old, thin cloud is mostly such faint overlaps)
 inline bool noise_shows(double I, double rho, const V3& em) { return I * rho >= 1e-3 || I * std::max({em.x, em.y, em.z}) >= 1e-3; }
@@ -1666,12 +1713,13 @@ inline Shaded shade(const V3& o, const V3& d, double zmax, const Prims& P)
 {
 	double tau = 0, wt = 0, wz = 0;
 	V3 em;
-	KBuf kb(P.layers);
+	KBuf kb(P.layers, P.layer_sharp);
 	for (auto& t : P.tubes) {
-		double tr;
-		double I = tube_integral(o, d, t.a, t.b, t.s, zmax, &tr, t.ja, t.jb);
+		double tr, q, rel = 1.0;
+		double I = tube_integral(o, d, t.a, t.b, t.s, zmax, &tr, t.ja, t.jb, &q);
 		if (I <= 0) continue;   // as the shader: nothing from this one
-		tau += I * t.rho; kb.add(I * t.rho, tr, t.s, t.col); em += t.em * I; wt += I; wz += I * tr;
+		if (t.nk > 0 && noise_shows(I, t.rho, t.em)) I *= tube_erosion(o + d * tr - t.a, q, t, P.nz, &rel, tr);
+		tau += I * t.rho; kb.add(I * t.rho, tr, t.s, t.col * rel); em += t.em * I; wt += I; wz += I * tr;
 	}
 	for (auto& b : P.blobs) {
 		double tp, q, aa;

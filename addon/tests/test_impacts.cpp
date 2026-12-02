@@ -862,6 +862,8 @@ int main(int argc, char** argv)
 	{
 		Shot S = simulate([] { ShotIn i; i.weapon = "SA2V755"; i.kg = 196; i.vel = V3(700, 0, 0); i.seed = 5; return i; }(), cfg);
 		Prims one = primitives(S, 3.0, cfg), all;
+		double one_churn = 0;   // the billows' churn at this age (all of a burst's billows share it)
+		for (auto& b : one.blobs) if (b.seed >= 0) one_churn = b.churn;
 		merge(all, Prims());   // a burst with nothing on screen first: it must not blank the settings
 		merge(all, one);
 		merge(all, Prims());
@@ -882,7 +884,7 @@ int main(int argc, char** argv)
 			// the shader's turn of a test vector (impacts.hlsl blob_erosion) against blob_erosion's own
 			const V3 q(g.m1[2], g.m1[3], g.p1), v(0.3, -1.1, 0.7);
 			const V3 gpu = v + cross(q, cross(q, v) + v * std::sqrt(std::max(1.0 - dot(q, q), 0.0))) * 2.0;
-			const double seed = g.p0, ka = seed * 2.399, kb = seed * 0.618, th = 3.0 * cfg["billow"]["noise"]["churn_per_s"].d(0.15) * all.nz.roll;
+			const double seed = g.p0, ka = seed * 2.399, kb = seed * 0.618, th = one_churn * all.nz.roll;
 			const V3 k(std::sin(ka) * std::cos(kb), std::sin(kb), std::cos(ka) * std::cos(kb));
 			const V3 cpu = v * std::cos(th) + cross(k, v) * std::sin(th) + k * (dot(k, v) * (1.0 - std::cos(th)));
 			worst = std::max(worst, len(gpu - cpu));
@@ -890,6 +892,41 @@ int main(int argc, char** argv)
 		}
 		CHECK(turned > 50 && worst < 1e-5, "a rolling billow's turn as packed for the shader differs from blob_erosion's (worst %.2e over %d)", worst, turned);
 		std::printf("frame settings: noise and %d layers carried; %d billows' turn packed, worst error %.1e\n", all.layers, turned, worst);
+	}
+	// smoke layering cannot be hijacked (lead 2026-12-02: sharp flecks inside the cloud): a contribution that adds next
+	// to nothing changes next to nothing, however far in front of the smoke it is
+	{
+		KBuf a(6, 1.0), b(6, 1.0);
+		for (KBuf* k : {&a, &b}) { k->add(2.0, 600.0, 0.5, V3(0.8, 0.8, 0.8)); k->add(2.0, 601.0, 0.5, V3(0.6, 0.6, 0.6)); }
+		b.add(1e-6, 540.0, 3.0, V3(0.02, 0.02, 0.02));
+		CHECK(len(a.colour() - b.colour()) < 1e-3, "layering: a wisp of nothing far in front changed the smoke's colour by %.4f", len(a.colour() - b.colour()));
+	}
+	// the roll tails off (lead 2026-12-02: "that rolling and billowing should tail off as the effect progresses"), and
+	// smoke trails carry the billows' bulges, unbroken from one segment to the next
+	{
+		ShotIn si = in; si.weapon = "SA2V755"; si.kg = 196; si.seed = 42;
+		Shot S = simulate(si, cfg);
+		auto churn = [&](double age) { double c = -1; for (auto& b : primitives(S, age, cfg, 0).blobs) if (b.seed >= 0) c = b.churn; return c; };
+		const double c1 = churn(1.0), c2 = churn(2.0), c9 = churn(9.0), c10 = churn(10.0);
+		CHECK(c1 > 0 && c2 > c1 && c10 >= c9 && (c10 - c9) < 0.35 * (c2 - c1), "the billows' roll does not tail off (%.3f %.3f .. %.3f %.3f)", c1, c2, c9, c10);
+		Prims P = primitives(S, 2.0, cfg, 0);
+		int bulged = 0, joined = 0;
+		std::vector<double> miss;
+		for (size_t i = 0; i + 1 < P.tubes.size(); i++) {
+			const Tube& A = P.tubes[i]; const Tube& B = P.tubes[i + 1];
+			bulged += A.nk > 0;
+			if (!(A.nk > 0 && B.nk == A.nk && A.jb > 0 && B.ja == A.jb && len(A.b - B.a) < 1e-6)) continue;
+			// at the joint both segments look the noise up at about the same place (the texture repeats every 64 texels);
+			// they differ by how the smoke has been pulled about since it was shed, and the joint's cross-fade covers that
+			V3 d = ((A.b - A.a) * A.nk + A.no) - B.no;
+			for (double* c : {&d.x, &d.y, &d.z}) *c = std::fabs(*c - 64.0 * std::round(*c / 64.0));
+			miss.push_back(std::max({d.x, d.y, d.z}));
+			joined++;
+		}
+		std::sort(miss.begin(), miss.end());
+		const double worst = miss.empty() ? 99 : miss[miss.size() / 2];
+		CHECK(bulged > 20 && joined > 20 && worst < 4.0, "trail bulges: %d trail tubes with bulges, %d joints, typical mismatch %.2f texels (a bulge is 16)", bulged, joined, worst);
+		std::printf("roll: %.2f rad in the first 2 s, %.3f rad in the tenth; trail bulges on %d tubes, typical mismatch at %d joints %.2f texels\n", c2, c10 - c9, bulged, joined, worst);
 	}
 
 	// trail joints (the project lead 2026-12-02: "hard lines through the streamers", the glow behind the hot point

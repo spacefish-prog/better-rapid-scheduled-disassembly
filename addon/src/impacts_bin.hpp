@@ -9,10 +9,10 @@
 
 namespace mfx {
 
-struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; };   // p0, p1: joint widths at a, b
+struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; float n[4]; };   // p0, p1: joint widths at a, b; n: a smoke trail's bulges (Tube::no, nk; nk 0 = smooth)
 struct GBlob { float c[3]; float rho; float m0[4]; float m1[4]; float col[3]; float p0; float em[3]; float p1; };   // p0: seed; rolling billows: (m1[2], m1[3], p1) = their turn; else p1: churn
 struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; };
-static_assert(sizeof(GTube) == 64 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 208, "GPU struct layout");
+static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 208, "GPU struct layout");
 
 struct CamView {          // this frame's camera: DCS's own rotation + projection, Lua world position
 	V3 pos, fwd, right, up;
@@ -46,7 +46,8 @@ struct Binned {
 	int tiles_x = 0, tiles_y = 0;
 	size_t max_per_tile = 0, busy_tiles = 0, culled = 0;
 	Noise nz;   // from Prims: billow erosion (FrameCB.noise)
-	int layers = 0;   // from Prims: smoke layering (FrameCB.noise3.w)
+	int layers = 0;   // from Prims: smoke layering (FrameCB.noise3.w carries layer_sharp when on)
+	double layer_sharp = 1.0;
 };
 
 // world-axis half extents of the 3-sigma ellipsoid exp(-x'Mx): 3 * sqrt(diag(M^-1))
@@ -116,6 +117,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 	out.culled = 0;
 	out.nz = P.nz;
 	out.layers = P.layers;
+	out.layer_sharp = P.layer_sharp;
 	out.tiles_x = (cv.W + tile - 1) / tile;
 	out.tiles_y = (cv.H + tile - 1) / tile;
 	const int nt = out.tiles_x * out.tiles_y;
@@ -159,6 +161,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		for (int k = 0; k < 3; k++) { g.a[k] = float(ga[k]); g.b[k] = float(gb[k]); g.col[k] = float(t.col[k]); g.em[k] = float(t.em[k]); }
 		g.s = float(t.s); g.rho = float(t.rho);
 		g.p0 = float(t.ja); g.p1 = float(t.jb);   // joint widths at a / b
+		g.n[0] = float(t.no.x); g.n[1] = float(t.no.y); g.n[2] = float(t.no.z); g.n[3] = std::isfinite(t.nk) && t.nk > 0 ? float(t.nk) : 0.0f;
 		put(uint32_t(out.tubes.size()), x0, y0, x1, y1);
 		out.tubes.push_back(g);
 	}
