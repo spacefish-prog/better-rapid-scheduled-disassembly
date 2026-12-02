@@ -925,9 +925,11 @@ void impacts_trigger(const char* spec, bool classic = false)
 	in.kg = kg;
 	in.weapon = weapon;
 	// the ground: the hook's terrain height under the camera, taken as flat round the burst (a test burst near the
-	// ground shows pieces striking it); "noground" = none
+	// ground shows pieces striking it); "noground" = none. Water as the hook decides it when the terrain cannot say:
+	// at sea level (the camera packet carries only the height) - test splashes over the sea were dust (lead 2026-12-02)
 	if (g_cam.has_ground && !(spec && std::strstr(spec, "noground"))) {
 		in.ground.n = 1; in.ground.h = {g_cam.ground}; in.ground.cx = in.pos.x; in.ground.cz = in.pos.z;
+		in.ground.water = g_cam.ground <= 0.5;
 	}
 	// optional words after the numbers: "flight=S" seconds since launch (a test burst otherwise has none: no runaway
 	// motor), "runaway" = the runaway motor always when it can happen, "norunaway" = never
