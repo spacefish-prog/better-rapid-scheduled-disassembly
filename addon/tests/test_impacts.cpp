@@ -924,7 +924,7 @@ int main(int argc, char** argv)
 					            (a.ph.empty() || a.ph.size() == a.p.size());
 				}
 			}
-			for (auto& h : A.hits) at_ground &= std::fabs(h.p.y - 1000) < 1e-6 && h.r > 0 && h.life > 0 && std::isfinite(h.glow.x);
+			for (auto& h : A.hits) at_ground &= std::fabs(h.p.y - 1000) < 1e-6 && h.r > 0 && h.life > 0;
 			for (auto& h : A.hits) {
 				for (double da : {0.01, 0.2, 1.0, 0.95 * h.life}) {
 					const double age = h.t + da;

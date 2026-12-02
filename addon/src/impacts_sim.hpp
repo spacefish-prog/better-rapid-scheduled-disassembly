@@ -221,8 +221,8 @@ struct Shot {
 	std::vector<double> billow_sz;
 	std::vector<double> trail_phase;  // 4 per entry
 	// a glowing piece that came down on the ground (ground_hits): when and where, how big (m), how long its dust stays,
-	// its glow there (colour x brightness, for the flash), and whether it puffs billowing dust (big) or a plain puff
-	struct Hit { double t; V3 p; double r, life; V3 glow; bool big; };
+	// and whether it puffs billowing dust (big) or a plain puff
+	struct Hit { double t; V3 p; double r, life; bool big; };
 	std::vector<Hit> hits;
 	double life_max = 0;              // after this nothing is drawn
 };
@@ -429,8 +429,9 @@ inline Slices read_slices(const Json& j, double def_tau)
 
 // pieces that come down on the ground (the project lead, 2026-12-01: "a small check for whether a streamer or particle
 // hits the ground (from above) and make a small impact"): every glowing piece's path is cut where it first crosses the
-// ground from above - it ends there, nothing flies on underground - and the hit is recorded for a small flash and puff
-// of dust (white spray over water). The ground is the hook's grid round the burst (ShotIn::ground); unknown ground or
+// ground from above - it ends there, nothing flies on underground - and the hit is recorded for a small puff of dust
+// (white spray over water); no flash (the project lead 2026-12-02: "just the small dust puff").
+// The ground is the hook's grid round the burst (ShotIn::ground); unknown ground or
 // no "ground_impact" in the config: nothing changes. Only while the piece still glows: a burnt-out chunk is not drawn.
 // Its own random stream: every other part of the burst is the same with or without the ground.
 inline void ground_hits(Shot& S, const Json& cfg)
@@ -452,20 +453,13 @@ inline void ground_hits(Shot& S, const Json& cfg)
 			const double th = double(float(pc.t[k - 1] + f * dt));   // exactly the stored sample time: t <= burn holds
 			const V3 ph = pc.p[k - 1] + (pc.p[k] - pc.p[k - 1]) * f;
 			const double speed = len(pc.p[k] - pc.p[k - 1]) / std::max(dt, 1e-6);
-			// its glow at the moment it hits (as primitives() draws it), before its end moves
-			double r = 0, inten = 0;
-			V3 col = HOT;
+			// its size, and its end moves to the ground
+			double r = 0;
 			bool big = false;
 			if (pc.kind == Piece::Spark || pc.kind == Piece::Rod) {
-				const double kl = std::clamp(th / std::max(pc.life, 1e-6), 0.0, 1.0);
-				inten = pc.glow * pc.glow_k * std::pow(1 - kl, 1.5);
-				col = glow_color(std::min(1.0, pc.hue * 0.7 + 0.5 * kl));
 				r = rw[pc.kind == Piece::Spark ? "spark" : "rod"].d(3.0) * pc.width;
 				pc.life = std::min(pc.life, th);
 			} else {
-				const double kb = std::clamp(th / std::max(pc.burn, 1e-6), 0.0, 1.0);
-				inten = pc.glow * pc.glow_k * (pc.kind == Piece::Motor ? 1.0 : 1.0 - 0.6 * kb);
-				col = pc.kind == Piece::Motor ? WHITE : glow_color(std::clamp(pc.hue * 0.5 + 0.25 + 0.45 * kb, 0.0, 1.0));
 				r = rw[pc.kind == Piece::Motor ? "motor" : "chunk"].d(3.5) * pc.head_w;
 				big = true;
 				pc.burn = std::min(pc.burn, th);
@@ -483,7 +477,7 @@ inline void ground_hits(Shot& S, const Json& cfg)
 			// a faster piece throws up more
 			r *= std::clamp(std::sqrt(speed / std::max(gi["ref_speed_ms"].d(250.0), 1.0)), 0.5, 1.6);
 			const double life = rng.range(G.water ? gi["water_life_s"] : gi["dust_life_s"], 3.0) * (big ? 1.0 : 0.5);
-			if (r > 0.05) S.hits.push_back({th, ph, r, life, col * inten, big});
+			if (r > 0.05) S.hits.push_back({th, ph, r, life, big});
 			break;
 		}
 	}
@@ -1368,8 +1362,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		}
 	}
 
-	// pieces that came down on the ground (ground_hits): a short flash in the piece's own glow where it struck, then a
-	// small puff of dust - wider than tall, thrown up quickly, rising a little, spreading, drifting with the wind and
+	// pieces that came down on the ground (ground_hits): a small puff of dust where it struck (no flash) - wider than tall, thrown up quickly, rising a little, spreading, drifting with the wind and
 	// settling away; over water a whiter, taller spray. Big pieces (chunks, the runaway motor) billow; sparks just puff
 	if (!S.hits.empty()) {
 		const Json& gi = cfg["ground_impact"];
@@ -1377,16 +1370,11 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		auto arr = [](const Json& a, V3 def) { return a.type == Json::Arr && a.arr.size() >= 3 ? V3(a[0].d(), a[1].d(), a[2].d()) : def; };
 		const bool water = S.in.ground.water;
 		const V3 alb = water ? arr(gi["water_albedo"], V3(0.82, 0.85, 0.88)) : arr(gi["dust_albedo"], V3(0.42, 0.37, 0.30));
-		const double fs = std::max(gi["flash_s"].d(0.06), 1e-3), fglow = gi["flash_glow"].d(1.5);
 		const double throw_s = std::max(gi["throw_s"].d(0.12), 1e-3), grow = gi["grow_m_per_s"].d(0.8), rise = gi["rise_m_per_s"].d(0.6);
 		const double dens = gi["density"].d(0.8) * (water ? gi["water_density"].d(0.7) : 1.0), tall = water ? gi["water_height"].d(1.4) : gi["height"].d(0.55);
 		for (auto& h : S.hits) {
 			const double a = age - h.t;
 			if (a < 0 || a > h.life) continue;
-			if (a < 6 * fs && (h.glow.x + h.glow.y + h.glow.z) > 0) {
-				const double e = std::exp(-a / fs), rf = std::max(h.r * 0.45 * (1.0 + 0.5 * (1.0 - e)), 0.3);
-				blob(h.p + V3(0, 0.4 * rf, 0), up3, V3(rf, 0.7 * rf, rf), 0.0, {}, h.glow * (fglow * e / std::max(rf, 1.0)), false);
-			}
 			const double r = h.r * (0.3 + 0.7 * (1.0 - std::exp(-a / throw_s))) + grow * S.slow(a), sy = r * tall;
 			const double rho = dens * h.r * h.r * h.r / (r * r * std::max(sy, 0.05)) * S.fade(a / h.life);
 			const V3 c = h.p + V3(0, 0.75 * sy + rise * S.slow(a), 0) + S.in.wind * a;

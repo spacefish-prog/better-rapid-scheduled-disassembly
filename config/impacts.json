@@ -1025,8 +1025,6 @@
   "radius_per_width": {"spark": 3.0, "rod": 3.0, "chunk": 3.5, "motor": 7.0},
   "ref_speed_ms": 250,
   "max_per_shot": 40,
-  "flash_s": 0.06,
-  "flash_glow": 1.5,
   "throw_s": 0.12,
   "grow_m_per_s": 0.8,
   "rise_m_per_s": 0.6,
@@ -1039,7 +1037,7 @@
   "water_density": 0.7,
   "water_albedo": [0.82, 0.85, 0.88]
  },
- "_ground_impact_note": "the project lead 2026-12-01: a glowing piece (spark, rod, burning chunk, runaway motor) that comes down on the ground ends there with a small impact - a short flash in its own glow, then a puff of dust (white spray over water) that is thrown up in throw_s, spreads at grow_m_per_s, rises at rise_m_per_s, drifts with the wind and settles away over dust_life_s (sparks: half that). Size = radius_per_width x the piece's drawn width, x sqrt(speed / ref_speed_ms) clamped 0.5..1.6. height = the puff's height / width. The ground is the hook's terrain grid round the burst (mfx_logic.lua ground_grid_n / ground_grid_m); test bursts use the terrain under the camera, taken flat. Remove this block to switch it off.",
+ "_ground_impact_note": "the project lead 2026-12-01: a glowing piece (spark, rod, burning chunk, runaway motor) that comes down on the ground ends there with a small puff of dust (no flash, lead 2026-12-02) (white spray over water) that is thrown up in throw_s, spreads at grow_m_per_s, rises at rise_m_per_s, drifts with the wind and settles away over dust_life_s (sparks: half that). Size = radius_per_width x the piece's drawn width, x sqrt(speed / ref_speed_ms) clamped 0.5..1.6. height = the puff's height / width. The ground is the hook's terrain grid round the burst (mfx_logic.lua ground_grid_n / ground_grid_m); test bursts use the terrain under the camera, taken flat. Remove this block to switch it off.",
  "_smoke_slow_note": "the explosion cloud's expansion, billow spread and rise slow down after about this many seconds (grows like sqrt(age) later); wind drift is not slowed",
  "hdr_late_after": 2,
  "_draw_stage_note": "where in DCS's frame we draw: 'hdr_after_clouds' (default) = after DCS's volumetric clouds, before its transparent effects; 'hdr_n' = see _hdr_n_note; 'hdr' = start of the HDR scene (under the HUD, but clouds cover us); 'hdr_mid' / 'hdr_late' = older draw points.",
