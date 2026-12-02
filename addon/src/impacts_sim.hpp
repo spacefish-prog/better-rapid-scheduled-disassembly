@@ -1054,6 +1054,7 @@ struct Light {
 		sun_floor = L["sun_floor"].d(0.2); sky_floor = L["sky_floor"].d(0.35); floor_fall = L["sun_floor_fall"].d(0.25);
 		knee = L["smoke_knee"].d(0.7); top = std::max(L["smoke_top"].d(0.95), knee + 0.01);
 		overcast = L["overcast_light"].d(0.0);
+		overcast_grey = L["overcast_grey"].d(0.0);
 		// the mission's real sun, written into the frame's settings by the core from the hook's date / time / place:
 		// its direction, no sunlight below the horizon, warmer near it, and the sky's light falling to night_sky at night
 		const Json& ls = L["live_sun"];
@@ -1096,12 +1097,17 @@ struct Light {
 	// the sunlight the cloud takes away comes back in part as the cloud's own flat, neutral light, overcast x its
 	// brightness, lighting the smoke from all round as the sky does
 	double overcast = 0.0;
+	double overcast_grey = 0.0;   // how far shadowed smoke's sky light turns from sky-blue to neutral grey
 	void shade(double sun_shade, double sky_shade)
 	{
 		const V3 lost = sun * (1.0 - sun_shade);
 		const double l = 0.2126 * lost.x + 0.7152 * lost.y + 0.0722 * lost.z;
 		sun = sun * sun_shade;
-		sky = sky * sky_shade + V3(l, l, l) * overcast;
+		sky = sky * sky_shade;
+		// under the cloud the blue sky is hidden too: its light goes towards a neutral grey, overcast_grey x the
+		// shadow's depth (the project lead 2026-12-02: a shadowed burst in rain read slate blue against white rain haze)
+		const double g = 0.2126 * sky.x + 0.7152 * sky.y + 0.0722 * sky.z, k = std::clamp(overcast_grey * (1.0 - sun_shade), 0.0, 1.0);
+		sky = sky * (1.0 - k) + V3(g, g, g) * k + V3(l, l, l) * overcast;
 	}
 	double floor_fall = 0.25;   // how fast that scattered sunlight dies away with the smoke in the way
 	double sun_floor = 0.2, sky_floor = 0.35;   // light that still reaches shadowed smoke (multiple scattering)

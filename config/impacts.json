@@ -44,6 +44,8 @@
   "smoke_knee": 0.55,
   "smoke_top": 0.76,
   "overcast_light": 0.35,
+  "overcast_grey": 0.8,
+  "_overcast_grey_note": "the project lead 2026-12-02 (rain under cloud: the shadowed burst read slate blue against white rain haze): under a cloud's shadow the sky light on the smoke turns towards neutral grey by overcast_grey x the shadow's depth (0 = stays sky-blue).",
   "_grey2_note": "the project lead 2026-12-02 ('make the explosion smoke more grey without making it blow out white in sunlight and not look like a flak explosion under clouds'): albedo 0.31 -> 0.38 (a lighter grey); the brightest smoke rolls off from smoke_knee towards smoke_top (display values; was 0.7 / 0.95) so sunlit sides stay grey, not cloud-white; under a cloud's shadow overcast_light x the sunlight the cloud takes away comes back as flat neutral light (0 = none: shadowed smoke went near black, a flak puff); cloud_shadow_strength 0.6 -> 0.85 and cloud_shadow_sky 0 -> 0.3 so the shadow is still clearly a shadow and not sky-blue.",
   "sun_floor": 0.62,
   "sun_floor_fall": 0.1,

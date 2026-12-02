@@ -2101,6 +2101,7 @@ void ov_before_draw(command_list* cmd)
 				}
 			}
 			g_comp_draws++;
+			if (!g_shots.empty() && g_sd_list.size() < 1500) g_sd_list += " C";   // the clouds going into the picture, in the logged list
 		}
 	}
 #ifdef MFX_DEV_TOOLS
@@ -2151,6 +2152,7 @@ void ov_before_draw(command_list* cmd)
 			if (!g_drawn_this_frame) {   // into the HDR scene, here (stage 3 needs it bound with the scene depth; else stage 4 binds it)
 				const bool scene_bound = g_ov_rt == g_hdr_res && g_ov_ds == g_depth_res && g_ov_ds != 0;
 				g_drawn_this_frame = impacts_frame(scene_bound ? 3 : 4);
+				if (g_drawn_this_frame && g_sd_list.size() < 1500) g_sd_list += " *";   // our smoke, in the logged list
 			}
 			return;
 		}
