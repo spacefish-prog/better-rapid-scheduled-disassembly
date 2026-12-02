@@ -980,55 +980,59 @@ inline V3 soft_clip(const V3& c, double knee = 0.7, double top = 0.95)
 }
 
 // haze between the camera and the smoke (the project lead 2026-12-02: "the explosion clouds aren't partially occluded by
-// haze"): our smoke is drawn after the game has hazed its scene, so a distant burst kept full contrast. Air thins out
-// with height (Rayleigh: small molecules, scatter blue; Mie: aerosols, white, forward-peaked), each with its own
-// extinction per metre at sea level and scale height, as the game uses them; an optional ground fog layer on top.
-// The smoke's colour fades by the transmittance T and the haze's own light is added: col T + (1 - T) S, where S is
-// the light the haze scatters towards the camera (sun by each phase function, plus the sky). Colours are display
-// values, so S's brightness is tuned by eye (gain) against the game's own haze.
+// haze"): our smoke is drawn after the game has hazed its scene, so a distant burst kept full contrast. The air's
+// transmittance T from the camera to the smoke comes from the game's own haze coefficients (Rayleigh and aerosol
+// extinction per km with their scale heights, plus its fog layer); the haze's own light is added as the game adds it,
+// in the linear HDR scene, not in display values (added after the tone curve it barely showed, and a modelled colour
+// came out a blue smudge in white haze): smoke_hdr T + (1 - T) I, with I the game's haze radiance measured in its HDR
+// scene just above the horizon behind the burst. Colours go to HDR and back with DCS's current exposure.
+inline double srgb_dec1(double c) { c = std::clamp(c, 0.0, 1.0); return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); }
+inline double srgb_enc1(double c) { c = std::clamp(c, 0.0, 1.0); return c <= 0.0031308 ? c * 12.92 : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055; }
+inline double aces1(double x) { x = std::max(x, 0.0); return std::clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+inline double aces_inv_1(double y)
+{
+	y = std::clamp(y, 0.0, 0.99);
+	const double a = 2.51 - 2.43 * y, b = 0.03 - 0.59 * y, c = -0.14 * y;
+	return (-b + std::sqrt(b * b - 4 * a * c)) / (2 * a);
+}
 struct Haze {
 	bool on = false;
-	V3 bR, bMs, bMe;                 // per metre at sea level: Rayleigh (scatter = extinction), Mie scatter / extinction
+	V3 bR, bMe;                      // extinction per metre at sea level: Rayleigh, aerosol
 	double HR = 8000, HM = 1200;     // scale heights (m)
-	double g = 0.8;                  // Mie asymmetry
 	double fog_k = 0, fog_top = 0;   // ground fog: extinction per metre below fog_top (m above sea level), 0 = none
-	V3 cam, sun_dir, sun, sky;       // camera (m, y = altitude), unit vector to the sun, light in our colour units
-	double gain = 1.0, sky_k = 1.0;
-	// transmittance and the haze's own light from the camera to p
-	void path(const V3& p, V3& T, V3& S) const
+	V3 cam;                          // camera (m, y = altitude)
+	double exposure = 0;             // DCS's current exposure (0: unknown - no haze)
+	bool measured = false;
+	V3 I_hdr;                        // the game's haze radiance behind this burst (HDR scene units)
+	double gain = 1.0;
+	V3 trans(const V3& p) const
 	{
 		const V3 d = p - cam;
 		const double L = len(d);
-		if (L < 1.0) { T = V3(1, 1, 1); S = V3(0, 0, 0); return; }
+		if (L < 1.0) return V3(1, 1, 1);
 		const double h0 = std::max(cam.y, 0.0), h1 = std::max(p.y, 0.0), dh = h1 - h0;
 		auto od = [&](double H) {   // integral of exp(-h/H) along the straight path (flat earth: fine to tens of km)
 			if (std::fabs(dh) < 1e-3 * H) return L * std::exp(-0.5 * (h0 + h1) / H);
 			return L * H / dh * (std::exp(-h0 / H) - std::exp(-h1 / H));
 		};
-		const double oR = od(HR), oM = od(HM);
 		double ofog = 0;
 		if (fog_k > 0 && fog_top > 0) {   // the part of the path below the fog top
 			const double lo = std::min(h0, h1), hi = std::max(h0, h1);
 			const double frac = hi <= fog_top ? 1.0 : (lo >= fog_top ? 0.0 : (fog_top - lo) / std::max(hi - lo, 1e-6));
 			ofog = fog_k * L * frac;
 		}
-		const V3 tR = bR * oR, tMs = bMs * oM, tMe = bMe * oM;
-		const V3 tau = tR + tMe + V3(ofog, ofog, ofog);
-		T = V3(std::exp(-tau.x), std::exp(-tau.y), std::exp(-tau.z));
-		const double mu = dot(d * (1.0 / L), sun_dir);
-		const double pR = 0.1875 * (1 + mu * mu);   // pi x Rayleigh phase
-		const double gg = g * g, pM = std::min(4.0, 0.375 * (1 - gg) / (2 + gg) * (1 + mu * mu) / std::pow(1 + gg - 2 * g * mu, 1.5));   // pi x Cornette-Shanks
-		const V3 amb = sky * sky_k;
-		const V3 lR = sun * pR + amb, lM = sun * pM + amb, lF = sun * 0.25 + amb;
-		auto ch = [&](double r, double ms, double f, double t, double a, double b, double c) { return t > 1e-9 ? (r * a + ms * b + f * c) / t : 0.0; };
-		S = V3(ch(tR.x, tMs.x, ofog, tau.x, lR.x, lM.x, lF.x), ch(tR.y, tMs.y, ofog, tau.y, lR.y, lM.y, lF.y), ch(tR.z, tMs.z, ofog, tau.z, lR.z, lM.z, lF.z)) * gain;
+		const V3 tau = bR * od(HR) + bMe * od(HM) + V3(ofog, ofog, ofog);
+		return V3(std::exp(-tau.x), std::exp(-tau.y), std::exp(-tau.z));
 	}
 	void apply(const V3& p, V3& col, V3& em) const
 	{
-		if (!on) return;
-		V3 T, S;
-		path(p, T, S);
-		col = soft_clip(mul(col, T) + mul(V3(1, 1, 1) - T, S));
+		if (!on || !measured || exposure <= 0) return;
+		const V3 T = trans(p);
+		auto one = [&](double c, double t, double I) {
+			const double h = aces_inv_1(srgb_dec1(c)) / exposure;          // our display value -> DCS's HDR scene
+			return std::min(srgb_enc1(aces1((h * t + (1 - t) * I * gain) * exposure)), 0.98);
+		};
+		col = V3(one(col.x, T.x, I_hdr.x), one(col.y, T.y, I_hdr.y), one(col.z, T.z, I_hdr.z));
 		em = mul(em, T);
 	}
 };

@@ -40,7 +40,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 81 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 83 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -1090,6 +1090,7 @@ Texture2D<float4> hdr : register(t0);
 Texture2D<float4> ldr : register(t1);
 RWTexture2D<float4> dst : register(u0);
 cbuffer C : register(b0) { uint2 size; uint2 grid; uint2 hsize; uint2 pad; };
+cbuffer P : register(b1) { uint4 pts[128]; };   // 256 points of the HDR scene behind the bursts (haze radiance)
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -1097,6 +1098,9 @@ void main(uint3 id : SV_DispatchThreadID)
 	uint i = id.y * grid.x + id.x;
 	dst[uint2(i, 0)] = LOAD_HDR(int2((id.xy * hsize + hsize / 2) / grid));   // the same spot in the scene (smaller with an upscaler)
 	dst[uint2(i, 1)] = ldr.Load(int3(p, 0));
+	uint4 q = pts[i / 2];
+	uint2 hp = (i & 1) ? q.zw : q.xy;
+	dst[uint2(i, 2)] = (hp.x < hsize.x && hp.y < hsize.y && hp.x + hp.y > 0) ? LOAD_HDR(int2(hp)) : float4(-1, -1, -1, -1);
 }
 )";
 ID3D11ComputeShader* g_cs_expo = nullptr;
@@ -1104,6 +1108,16 @@ ID3D11Texture2D *g_expo_bb = nullptr, *g_expo_out = nullptr, *g_expo_stage[3] = 
 ID3D11UnorderedAccessView* g_expo_uav = nullptr;
 ID3D11ShaderResourceView *g_expo_bb_srv = nullptr, *g_expo_hdr_srv = nullptr;
 ID3D11Buffer* g_expo_cb = nullptr;
+ID3D11Buffer* g_expo_pts_cb = nullptr;
+// haze colour round each burst (the project lead 2026-12-02: a distant burst showed as a blue smudge in white haze):
+// each frame's bursts as screen rings (scene pixels), sampled in the final picture with the exposure measurement
+struct HazeRing { uint64_t id; double x, y, r; bool horizon; };   // horizon: a short row just above the horizon at x; else a ring of radius r
+std::vector<HazeRing> g_haze_rings;          // this frame's, from impacts_frame
+int g_haze_ring_w = 0, g_haze_ring_h = 0;    // the scene size they are in
+std::vector<std::pair<uint64_t, int>> g_expo_haze_ids[3];   // per pending measurement: burst id, first point (16 each)
+std::string g_haze_dbg, g_haze_dbg_last;
+std::unordered_map<uint64_t, mfx::V3> g_shot_haze;           // burst id -> the game's haze radiance behind it (HDR scene)
+const int HAZE_PTS = 16;
 uint64_t g_expo_hdr_for = 0;
 int g_expo_cs_ms = -1;   // the exposure shader was compiled for a multisampled HDR scene (1) or not (0)
 bool g_expo_pending[3] = {};
@@ -1117,7 +1131,7 @@ bool g_expo_failed = false;
 void expo_release()
 {
 	rel(g_cs_expo); rel(g_expo_bb); rel(g_expo_out); for (auto& t : g_expo_stage) rel(t);
-	rel(g_expo_uav); rel(g_expo_bb_srv); rel(g_expo_hdr_srv); rel(g_expo_cb);
+	rel(g_expo_uav); rel(g_expo_bb_srv); rel(g_expo_hdr_srv); rel(g_expo_cb); rel(g_expo_pts_cb);
 	g_expo_hdr_for = 0;
 	for (auto& p : g_expo_pending) p = false;
 }
@@ -1162,6 +1176,22 @@ void expo_read_ready(ID3D11DeviceContext* ctx)
 				g_sky.n = int(sr.size()); g_sky.ok = true; g_sky.tick = GetTickCount64();
 			}
 		}
+		{   // the haze colour round each burst: the median of its ring (our smoke and trails crossing the ring are the minority)
+			const float* q = reinterpret_cast<const float*>(static_cast<const unsigned char*>(m.pData) + 2 * m.RowPitch);
+			for (auto& [id, first] : g_expo_haze_ids[i]) {
+				std::vector<double> r, g, b;
+				for (int k = first; k < first + HAZE_PTS && k < 256; k++)
+					if (q[k * 4] >= 0 && std::isfinite(q[k * 4] + q[k * 4 + 1] + q[k * 4 + 2])) { r.push_back(q[k * 4]); g.push_back(q[k * 4 + 1]); b.push_back(q[k * 4 + 2]); }
+				if (r.size() < 6) continue;
+				auto med = [](std::vector<double>& v) { std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+				const mfx::V3 c(med(r), med(g), med(b));
+				auto it = g_shot_haze.find(id);
+				if (it == g_shot_haze.end()) g_shot_haze[id] = c;
+				else it->second = it->second + (c - it->second) * 0.25;   // every 8 frames: settles in about half a second
+				(void)0;
+			}
+			g_expo_haze_ids[i].clear();
+		}
 		ctx->Unmap(g_expo_stage[i], 0);
 		g_expo_pending[i] = false;
 		g_expo_samples = int(ks.size());
@@ -1202,7 +1232,7 @@ void expo_measure(ID3D11DeviceContext* ctx)
 	}
 	if (ok && !g_expo_out) {   // the measurement's buffers: once (the shader above is rebuilt when MSAA switches)
 		D3D11_TEXTURE2D_DESC td{};
-		td.Width = 256; td.Height = 2; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		td.Width = 256; td.Height = 3; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 		td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
 		g_dev->CreateTexture2D(&td, nullptr, &g_expo_out);
 		if (g_expo_out) g_dev->CreateUnorderedAccessView(g_expo_out, nullptr, &g_expo_uav);
@@ -1210,6 +1240,8 @@ void expo_measure(ID3D11DeviceContext* ctx)
 		for (auto& st : g_expo_stage) g_dev->CreateTexture2D(&td, nullptr, &st);
 		D3D11_BUFFER_DESC cbd{32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
 		g_dev->CreateBuffer(&cbd, nullptr, &g_expo_cb);
+		D3D11_BUFFER_DESC pbd{2048, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+		g_dev->CreateBuffer(&pbd, nullptr, &g_expo_pts_cb);
 	}
 	if (ok && g_cs_expo) {
 		D3D11_TEXTURE2D_DESC cur{};
@@ -1228,32 +1260,54 @@ void expo_measure(ID3D11DeviceContext* ctx)
 			g_dev->CreateShaderResourceView(hdr, &sd, &g_expo_hdr_srv);
 			g_expo_hdr_for = g_hdr_res;
 		}
-		if (g_expo_bb_srv && g_expo_hdr_srv && g_expo_uav && g_expo_stage[slot] && g_expo_cb) {
+		if (g_expo_bb_srv && g_expo_hdr_srv && g_expo_uav && g_expo_stage[slot] && g_expo_cb && g_expo_pts_cb) {
 			ctx->CopyResource(g_expo_bb, bb);
 			const uint32_t cbv[8] = {bd.Width, bd.Height, 16, 16, hd.Width, hd.Height, 0, 0};
 			ctx->UpdateSubresource(g_expo_cb, 0, nullptr, cbv, 0, 0);
+			{   // the rings round this frame's bursts, in the final picture's pixels
+				uint32_t pts[512] = {};
+				g_expo_haze_ids[slot].clear();
+				const double sx = g_haze_ring_w > 0 ? double(hd.Width) / g_haze_ring_w : 1.0, sy = g_haze_ring_h > 0 ? double(hd.Height) / g_haze_ring_h : 1.0;
+				int n = 0;
+				for (auto& rg : g_haze_rings) {
+					if (n + HAZE_PTS > 256) break;
+					g_expo_haze_ids[slot].push_back({rg.id, n});
+					for (int k = 0; k < HAZE_PTS; k++, n++) {
+						double x, y;
+						if (rg.horizon) { x = (rg.x + (k - 7.5) * 6.0) * sx; y = (rg.y - (k % 3) * 3.0) * sy; }
+						else {
+							const double a = 6.283185307 * (k + 0.5) / HAZE_PTS, rr = rg.r * (k % 2 ? 1.25 : 1.0);
+							x = (rg.x + std::cos(a) * rr) * sx; y = (rg.y + std::sin(a) * rr) * sy;
+						}
+						const bool in = x >= 1 && y >= 1 && x < hd.Width - 1 && y < hd.Height - 1;
+						pts[2 * n] = in ? uint32_t(x) : 0; pts[2 * n + 1] = in ? uint32_t(y) : 0;
+					}
+				}
+				ctx->UpdateSubresource(g_expo_pts_cb, 0, nullptr, pts, 0, 0);
+			}
 			ID3D11ComputeShader* old_cs = nullptr;
 			ID3D11ClassInstance* old_ci[256];
 			UINT old_nci = 256;
 			ID3D11ShaderResourceView* old_srv[2] = {};
 			ID3D11UnorderedAccessView* old_uav = nullptr;
-			ID3D11Buffer* old_cb = nullptr;
+			ID3D11Buffer* old_cb[2] = {};
 			ctx->CSGetShader(&old_cs, old_ci, &old_nci);
 			ctx->CSGetShaderResources(0, 2, old_srv);
 			ctx->CSGetUnorderedAccessViews(0, 1, &old_uav);
-			ctx->CSGetConstantBuffers(0, 1, &old_cb);
+			ctx->CSGetConstantBuffers(0, 2, old_cb);
 			ID3D11ShaderResourceView* srvs[2] = {g_expo_hdr_srv, g_expo_bb_srv};
 			ctx->CSSetShader(g_cs_expo, nullptr, 0);
 			ctx->CSSetShaderResources(0, 2, srvs);
 			ctx->CSSetUnorderedAccessViews(0, 1, &g_expo_uav, nullptr);
-			ctx->CSSetConstantBuffers(0, 1, &g_expo_cb);
+			ID3D11Buffer* cbs[2] = {g_expo_cb, g_expo_pts_cb};
+			ctx->CSSetConstantBuffers(0, 2, cbs);
 			ctx->Dispatch(1, 1, 1);
 			ctx->CSSetShader(old_cs, old_ci, old_nci);
 			ctx->CSSetShaderResources(0, 2, old_srv);
 			const UINT keep = UINT(-1);
 			ctx->CSSetUnorderedAccessViews(0, 1, &old_uav, &keep);
-			ctx->CSSetConstantBuffers(0, 1, &old_cb);
-			rel(old_cs); rel(old_srv[0]); rel(old_srv[1]); rel(old_uav); rel(old_cb);
+			ctx->CSSetConstantBuffers(0, 2, old_cb);
+			rel(old_cs); rel(old_srv[0]); rel(old_srv[1]); rel(old_uav); rel(old_cb[0]); rel(old_cb[1]);
 			for (UINT i = 0; i < old_nci && i < 256; i++) rel(old_ci[i]);
 			ctx->CopyResource(g_expo_stage[slot], g_expo_out);
 			g_expo_pending[slot] = true;
@@ -1466,25 +1520,26 @@ bool impacts_frame(int stage)
 	const size_t budget = size_t(g_icfg["light_budget_blobs"].d(800));
 	size_t spent = 0;
 	const size_t nshots = g_shots.size();
+	if (!g_haze_dbg.empty()) g_haze_dbg_last = g_haze_dbg;
+	g_haze_dbg.clear();
 	std::vector<mfx::Prims> per(nshots);
 	std::vector<char> vis(nshots, 0);
 	const bool shade_on = g_icfg["cloud_shadow"].type == mfx::Json::Null ? true : g_icfg["cloud_shadow"].b;
 	const bool haze_on = g_icfg["haze"].type == mfx::Json::Null ? true : g_icfg["haze"].b;
 	// the game's haze for this frame (lit by the un-shadowed sun and sky, as the game lights its own haze)
-	auto make_haze = [&](const mfx::Light& Lt) {
+	auto make_haze = [&](const mfx::Light&) {
 		mfx::Haze h;
 		if (!haze_on || !g_atm.ok) return h;
 		const double kR = g_atm.HR < 100 ? 1e-3 : 1.0, kM = g_atm.HM < 100 ? 1e-3 : 1.0;   // km or m in the constants
 		const double per_m = 1e-3;   // coefficients are per km
 		h.on = true;
 		h.bR = mfx::V3(g_atm.bR[0], g_atm.bR[1], g_atm.bR[2]) * per_m;
-		h.bMs = mfx::V3(g_atm.bMs[0], g_atm.bMs[1], g_atm.bMs[2]) * per_m;
 		h.bMe = mfx::V3(g_atm.bMe[0], g_atm.bMe[1], g_atm.bMe[2]) * per_m;
-		h.HR = g_atm.HR / kR; h.HM = g_atm.HM / kM; h.g = g_atm.g;
+		h.HR = g_atm.HR / kR; h.HM = g_atm.HM / kM;
 		if (g_atm.fog_dens > 0 && g_atm.fog_vis_km > 0 && g_atm.fog_layer > 0) { h.fog_k = 3.912 / (g_atm.fog_vis_km * 1000.0); h.fog_top = g_atm.fog_layer; }
 		h.cam = mfx::V3(g_cam.pos[0], g_cam.pos[1], g_cam.pos[2]);
-		h.sun_dir = Lt.sun_dir; h.sun = Lt.sun; h.sky = Lt.sky;
-		h.gain = g_icfg["haze_gain"].d(1.0); h.sky_k = g_icfg["haze_sky"].d(1.0);
+		h.exposure = g_exposure;
+		h.gain = g_icfg["haze_gain"].d(1.0);
 		return h;
 	};
 	const mfx::Haze haze_new = make_haze(light_new), haze_classic = make_haze(light_classic);
@@ -1511,7 +1566,42 @@ bool impacts_frame(int stage)
 			for (auto& b : per[si].blobs) { c = c + b.c * b.rho; w += b.rho; }
 			if (w > 0) centres.push_back({g_shots[si].id, c * (1.0 / w)});
 		}
+		// the haze-colour rings: just outside each burst's cloud on screen
+		g_haze_rings.clear(); g_haze_ring_w = cv.W; g_haze_ring_h = cv.H;
+		for (auto& [id, c] : centres) {
+			for (size_t si = 0; si < nshots; si++) {
+				if (!vis[si] || g_shots[si].id != id) continue;
+				double rm = 0;
+				for (auto& b : per[si].blobs) rm = std::max(rm, mfx::len(b.c - c) + 1.0 / std::sqrt(std::max(mfx::sym3_min_eig(b.M), 1e-9)));
+				const mfx::V3 d = c - cv.pos;
+				const double z = mfx::dot(d, cv.fwd);
+				if (z < 1.0) break;
+				const double fx = cv.W * 0.5 / cv.tan_h;
+				const double x = cv.W * 0.5 + mfx::dot(d, cv.right) / z * fx, y = cv.H * 0.5 - mfx::dot(d, cv.up) / z * (cv.H * 0.5 / cv.tan_v);
+				const double r = std::clamp(1.4 * rm / z * fx + 4.0, 6.0, 0.3 * cv.H);
+				// the horizon in this burst's column: where the view ray rises 0.6 degrees (two refinements)
+				const double nx = 2.0 * x / cv.W - 1.0;
+				double ny = 0;
+				bool hz_ok = cv.up.y > 0.2;
+				for (int it = 0; it < 3 && hz_ok; it++) {
+					const mfx::V3 ray = cv.fwd + cv.right * (nx * cv.tan_h) + cv.up * (ny * cv.tan_v);
+					const double want = 0.0105 * mfx::len(ray);
+					ny += (want - ray.y) / (cv.up.y * cv.tan_v);
+				}
+				const double hy = cv.H * 0.5 * (1.0 - ny);
+				if (g_icfg["haze_light"].str == "horizon" && hz_ok && hy > 12 && hy < cv.H - 4 && x > 50 && x < cv.W - 50) g_haze_rings.push_back({id, x, hy, r, true});
+				else g_haze_rings.push_back({id, x, y, r, false});
+				break;
+			}
+		}
 		cloud_shade_tick(reinterpret_cast<ID3D11DeviceContext*>(g_last_queue->get_immediate_command_list()->get_native()), centres);
+	}
+	if (g_shot_haze.size() > 64) {   // drop bursts that are gone
+		for (auto it = g_shot_haze.begin(); it != g_shot_haze.end();) {
+			bool live = false;
+			for (auto& sh : g_shots) live |= sh.id == it->first;
+			it = live ? std::next(it) : g_shot_haze.erase(it);
+		}
 	}
 	if (!shade_on) { g_shot_sun.clear(); g_shot_sun_at.clear(); }
 	else if (g_shot_sun.size() > 64) {   // drop bursts that are gone
@@ -1614,10 +1704,17 @@ bool impacts_frame(int stage)
 			}
 		}
 		{   // haze between the camera and each piece of smoke
-			const mfx::Haze& hz = g_shots[si].classic ? haze_classic : haze_new;
+			mfx::Haze hz = g_shots[si].classic ? haze_classic : haze_new;
 			if (hz.on) {
+				auto hit = g_shot_haze.find(g_shots[si].id);
+				if (hit != g_shot_haze.end()) { hz.measured = true; hz.I_hdr = hit->second; }
 				for (auto& t : per[si].tubes) hz.apply((t.a + t.b) * 0.5, t.col, t.em);
 				for (auto& b : per[si].blobs) hz.apply(b.c, b.col, b.em);
+				if (!per[si].blobs.empty()) {
+					const mfx::V3 Tc = hz.trans(per[si].blobs[0].c), d = per[si].blobs[0].c - hz.cam;
+					char t[160]; std::snprintf(t, sizeof t, " #%llu: %.0f m away, alt %.0f (cam %.0f), T %.2f/%.2f/%.2f, exposure %.2f;", (unsigned long long)g_shots[si].id, mfx::len(d), per[si].blobs[0].c.y, hz.cam.y, Tc.x, Tc.y, Tc.z, hz.exposure);
+					g_haze_dbg += t;
+				}
 			}
 		}
 		mfx::merge(all, per[si]);   // the shapes and the frame's billow noise / layering settings
@@ -2631,6 +2728,12 @@ void write_status()
 		              g_atm.ok ? "read" : "not read (yet)", g_atm.bR[0], g_atm.bR[1], g_atm.bR[2], g_atm.HR, g_atm.bMs[0], g_atm.bMe[0], g_atm.HM, g_atm.g,
 		              g_atm.fog_dens, g_atm.fog_sig, g_atm.fog_vis_km, g_atm.fog_layer, g_atm.vol_shadow > 0.5 ? "on" : "off");
 		s += b;
+		{
+			std::string hl;
+			for (auto& [id, c] : g_shot_haze) { char t[64]; std::snprintf(t, sizeof t, " #%llu=%.2f/%.2f/%.2f", (unsigned long long)id, c.x, c.y, c.z); hl += t; }
+			s += "haze radiance behind each burst (HDR scene):"; s += hl.empty() ? " -" : hl; s += "\n";
+			s += "haze along the view:" + g_haze_dbg_last + "\n";
+		}
 		std::snprintf(b, sizeof b, "cloud shadow: volume %s, %llu readings; share of the sun reaching each burst (1 = no cloud in the way):",
 		              g_shvol.ok ? "found" : "not found (yet)", (unsigned long long)g_shade_reads);
 		s += b; s += tl.empty() ? " -" : tl; s += "\n";
