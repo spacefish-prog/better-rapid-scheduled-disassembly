@@ -18,12 +18,18 @@ package.preload["socket"] = function()
 			sendto = function(_, data, host, port) rec("udp", string.format("%s|%s|%s", host, tostring(port), data)); return #data end}
 	end}
 end
+-- PHASE: "menu" (DCS started, no mission: no map; the real terrain module crashes DCS here) or "mission". Any terrain or
+-- export read outside a mission is recorded as "menu" (tests/check.py: there must be none)
+PHASE = "menu"
+local function world(what) if PHASE ~= "mission" then rec("menu", what) end end
 -- MFX_SHORE: a coastline along x = 300 - DCS's surface type says sea below it and land above (heights 0 / 5)
 package.preload["terrain"] = function()
+	world("require terrain")
 	if os.getenv("MFX_SHORE") then
-		return {GetHeight = function(x) return x < 300 and 0 or 5 end, GetSurfaceType = function(x) return x < 300 and "sea" or "land" end}
+		return {GetHeight = function(x) world("GetHeight"); return x < 300 and 0 or 5 end,
+			GetSurfaceType = function(x) world("GetSurfaceType"); return x < 300 and "sea" or "land" end}
 	end
-	return {GetHeight = function() return 0 end}
+	return {GetHeight = function() world("GetHeight"); return 0 end}
 end
 
 -- the logic file lives where the loader looks: <writedir>Scripts\MissileFX\mfx_logic.lua (a flat file name here)
@@ -48,6 +54,7 @@ log = {INFO = 0, write = function(_, _, msg) rec("log", msg); if os.getenv("MFX_
 local T = 0
 local cb
 DCS = {setUserCallbacks = function(c) cb = c end, getModelTime = function() return T end, getRealTime = function() return T end,
+	getMissionFilename = function() return PHASE == "mission" and "C:\\Missions\\test.miz" or "" end,
 	getCurrentMission = function()
 		if os.getenv("MFX_NO_MISSION") then return nil end
 		return {mission = {date = {Day = 21, Year = 2026, Month = 6}, start_time = 43200, theatre = "Caucasus"}}
@@ -78,10 +85,16 @@ local CAM = {p = {x = os.getenv("MFX_CAM_FAR") and 200000 or 0, y = 2000, z = 0}
 	x = {x = 0.6, y = 0.0, z = 0.8}, y = {x = 0, y = 1, z = 0}, z = {x = -0.8, y = 0, z = 0.6}}
 Export = {
 	-- MFX_HILLY: a sloped plane, different along x and z (a transposed grid shows), well above sea level
-	LoGetAltitude = os.getenv("MFX_HILLY") and function(x, z) return 200 + 0.1 * x + 0.05 * z end
-		or os.getenv("MFX_SHORE") and function(x) return x < 300 and 0 or 5 end or function() return 0 end,
+	-- (no map at the menu: the export's altitude answers nothing, so the hook would fall back to the terrain module)
+	LoGetAltitude = function(x, z)
+		world("LoGetAltitude")
+		if PHASE ~= "mission" then return nil end
+		if os.getenv("MFX_HILLY") then return 200 + 0.1 * x + 0.05 * z end
+		if os.getenv("MFX_SHORE") then return x < 300 and 0 or 5 end
+		return 0
+	end,
 	LoGetCameraPosition = function() return CAM end,
-	LoGetWorldObjects = function() return OBJ end,
+	LoGetWorldObjects = function() world("LoGetWorldObjects"); return OBJ end,
 	LoLoCoordinatesToGeoCoordinates = function(x, z) return {latitude = 42.25, longitude = 41.75} end,
 }
 
@@ -93,6 +106,10 @@ if os.getenv("MFX_SECOND_LOADER") then   -- a second loader copy must stay idle
 	cb = first
 end
 assert(cb, "hook did not register callbacks")
+-- the main menu after DCS start: frames run, no map (2026-12-02: a terrain read here crashed DCS)
+for f = 1, 120 do T = f * 0.01; cb.onSimulationFrame() end
+T = 0
+PHASE = "mission"
 cb.onMissionLoadEnd(); cb.onSimulationStart()
 
 local dt = 1 / 60
@@ -124,6 +141,10 @@ for f = 1, 900 do   -- 15 s
 	if f == 560 then put(LOGIC_AT, "this is not lua (((") end                   -- broken save: refused
 	cb.onSimulationFrame()
 end
+
+-- back to the menu after the mission: frames run again with no map
+cb.onSimulationStop(); PHASE = "menu"
+for f = 1, 120 do cb.onSimulationFrame() end
 
 local function q(s) return string.format("%q", s) end
 print(string.format('{"meta": {"sam_v": [%.17g, %.17g, %.17g], "aam_v": [%.17g, %.17g, %.17g], "wind": [%g, %g], "cam": [%g, %g, %g], "frames": 900}}',

@@ -75,19 +75,34 @@ end
 
 -- ---------------------------------------------------------------- the world
 -- terrain height under (x, z): the export API when it answers, else the terrain module, else sea level
-local has_terrain, terrain = pcall(require, "terrain")
-if not has_terrain then terrain = nil end
+-- the terrain module is loaded on first use with a map loaded, never at DCS start or the menu
+local terrain, terrain_tried = nil, false
+local function terrain_mod()
+	if not terrain_tried and cb.ready then
+		terrain_tried = true
+		local ok, t = pcall(require, "terrain")
+		terrain = ok and type(t) == "table" and t or nil
+	end
+	return terrain
+end
+-- Only with a mission's map loaded (2026-12-02: at the main menu the terrain module's height read crashed DCS itself,
+-- an access violation no pcall can catch). cb.ready is worked out at the start of every frame (world_ready, below);
+-- without a map: sea level, no surface types, no ground grid.
 local function terrain_height(x, z)
+	if not cb.ready then return 0 end
 	local h = Export and Export.LoGetAltitude and Export.LoGetAltitude(x, z)
-	if h == nil and terrain and terrain.GetHeight then h = terrain.GetHeight(x, z) end
+	local tm = h == nil and terrain_mod()
+	if tm and tm.GetHeight then h = tm.GetHeight(x, z) end
 	return h or 0
 end
 -- is (x, z) water? The terrain module's surface type when it answers, else "at sea level". Every new answer is logged
 -- once (what DCS really returns, per map), so a shoreline that splashes wrong can be traced
 local WATER_WORDS = {"water", "sea", "lake", "river", "ocean", "shallow"}
 local function terrain_water(x, z)
-	if terrain and terrain.GetSurfaceType then
-		local ok, st = pcall(terrain.GetSurfaceType, x, z)
+	if not cb.ready then return false end
+	local tm = terrain_mod()
+	if tm and tm.GetSurfaceType then
+		local ok, st = pcall(tm.GetSurfaceType, x, z)
 		if ok and st ~= nil then
 			cb.surfaces = cb.surfaces or {}
 			local key = type(st) .. ":" .. tostring(st)
@@ -108,6 +123,7 @@ end
 -- parse_ground): water = at the centre (what older renderers read), mask = n*n of 0/1, water at each grid point (lead
 -- 2026-12-02: over a shoreline, splashes on the land were water)
 local function ground_block(x, z)
+	if not cb.ready then return "" end
 	local n, step = math.floor(MFX.ground_grid_n or 0), MFX.ground_grid_m or 0
 	if n < 1 then return "" end
 	n = math.min(n, 9)
@@ -385,7 +401,19 @@ local function track_missiles(t, cam)
 end
 
 -- ---------------------------------------------------------------- callbacks
+-- is a mission's world loaded? cb.in_mission: true from onMissionLoadEnd to onSimulationStop, false from DCS start
+-- (frames also run at the main menu); nil = not known (handed over by an older logic version mid-flight): then the
+-- mission file name alone decides. A mission is always loaded from a file, so an empty name = no mission (also covers
+-- a menu background scene, should DCS ever report its load as a mission load).
+local function world_ready()
+	if cb.in_mission == false then return false end
+	if not (DCS and DCS.getMissionFilename) then return cb.in_mission == true end
+	local ok, fn = pcall(DCS.getMissionFilename)
+	return ok and type(fn) == "string" and fn ~= ""
+end
 function cb.onSimulationFrame()
+	cb.ready = world_ready()
+	if not cb.ready then return end   -- at the menu: nothing at all (no terrain, no mission scripting, no export reads)
 	local ok, err = pcall(function()
 		cb.frame = (cb.frame or 0) + 1
 		keep_recorder(cb.frame)
@@ -404,12 +432,13 @@ local function forget_mission()
 	cb.recorder_on = false; cb.env = nil; cb.flying = {}; cb.mis = nil
 end
 function cb.onSimulationStart() cb.recorder_on = false; cb.recorder_tries = 0 end
-function cb.onMissionLoadEnd() forget_mission(); cb.recorder_tries = 0 end
-function cb.onSimulationStop() forget_mission() end
+function cb.onMissionLoadEnd() forget_mission(); cb.recorder_tries = 0; cb.in_mission = true end
+function cb.onSimulationStop() forget_mission(); cb.in_mission = false; cb.ready = false end
 
 -- handover between logic versions (live reload): missiles in flight and the sequence numbers carry on
 function cb.mfx_export()
-	return {flying = cb.flying, ev_seq = cb.ev_seq, cam_seq = cb.cam_seq, env = cb.env, recorder_on = cb.recorder_on}
+	return {flying = cb.flying, ev_seq = cb.ev_seq, cam_seq = cb.cam_seq, env = cb.env, recorder_on = cb.recorder_on,
+		in_mission = cb.in_mission}
 end
 -- pre-release logic versions hand over their missiles as `bal` = {p, t, t0, v, name, lvl3}
 local function from_old(bal)
@@ -426,6 +455,7 @@ function cb.mfx_import(s)
 	cb.flying = s.flying or from_old(s.bal)
 	cb.ev_seq = s.ev_seq; cb.cam_seq = s.cam_seq
 	cb.env = s.env or s.state
+	cb.in_mission = s.in_mission   -- nil from an older version: the mission file name decides (world_ready)
 	if s.recorder_on ~= nil then cb.recorder_on = s.recorder_on else cb.recorder_on = s.injected end
 	-- the loader copies the old version's plain fields across first: an older version's frame count and recorder tries
 	-- carry on under the new names, its other old-name fields go, and each version logs its warnings once
@@ -435,5 +465,7 @@ function cb.mfx_import(s)
 end
 function cb.mfx_shutdown() if cb.udp then pcall(cb.udp.close, cb.udp); cb.udp = nil end end
 
+if cb.in_mission == nil then cb.in_mission = false end   -- a fresh start: no mission until onMissionLoadEnd (an import, which
+-- runs after this, carries the old version's state over)
 L("missile_fx logic ready (camera -> UDP " .. MFX.cam_port .. ", bursts -> " .. EVENTS_FILE .. ")")
 return cb

@@ -35,6 +35,8 @@ def run(**env):
     logs = [l["log"] for l in lines[1:] if "log" in l]
     udp = [l["udp"] for l in lines[1:] if "udp" in l]
     second = [l["meta2"] for l in lines[1:] if "meta2" in l]
+    menu = [l["menu"] for l in lines[1:] if "menu" in l]
+    check(menu == [], "no terrain or export reads outside a mission (the main menu: DCS crashes) - " + (", ".join(sorted(set(menu))) or "none"))
     evs = open(ev_path).read().splitlines() if os.path.exists(ev_path) else []
     return meta, logs, udp, evs, second
 
