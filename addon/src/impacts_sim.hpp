@@ -251,6 +251,15 @@ struct Shot {
 	double slow_s = 0;
 	double slow(double age) const { return slow_s > 0 ? age / std::sqrt(1.0 + age / slow_s) : age; }
 	V3 drift(double age) const { return in.wind * age; }
+	// how far the smoke has lifted, as a multiple of each kind's own rate (the project lead 2026-12-02: the cloud
+	// "hovering too long" - its rise stalled with its expansion after slow_s): rise_k x, stalling after rise_slow_s
+	// instead (0 = with the expansion, as before)
+	double rise_k = 1.0, rise_slow_s = 0;
+	double lift(double age) const
+	{
+		const double t = rise_slow_s > 0 ? rise_slow_s : slow_s;
+		return rise_k * (t > 0 ? age / std::sqrt(1.0 + age / t) : age);
+	}
 	// how much of the cloud is left at age/life = k: classic thins from the start; long-lived smoke holds its body for
 	// the first ~35 % of its life (expansion alone thins it), then dissipates smoothly to nothing
 	double fade(double k) const
@@ -677,6 +686,7 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 		C.st = read_slices(co["stretch"], co["carry_s"].d(0.35));
 	}
 	S.slow_s = cfg["smoke_slow_s"].d(0.0);
+	S.rise_k = cfg["smoke_rise"].d(1.0); S.rise_slow_s = cfg["smoke_rise_slow_s"].d(0.0);
 	const Json& bl = cfg["billow"];
 	for (int i = 0; i < 8192; i++) S.billow_off.push_back(rng.normal3());
 	for (int i = 0; i < 8192; i++) S.billow_sz.push_back(rng.uni(bl["size"].lo(0.35), bl["size"].hi(0.65)));
@@ -1383,8 +1393,8 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				const double kf = std::clamp(0.5 * (pc.t[i0] + t1) / std::max(pc.fade_s, 1e-3), 0.0, 1.0);
 				dens *= kf * kf * (3.0 - 2.0 * kf);
 				const double s0 = std::max(0.0, age - pc.t[i0]), s1 = std::max(0.0, age - t1);
-				const V3 a0 = pc.p[i0] + S.drift(s0) + V3(0, 0.3 * S.slow(s0), 0);
-				const V3 a1 = (live ? pc.at(te) : pc.p[i1]) + S.drift(s1) + V3(0, 0.3 * S.slow(s1), 0);
+				const V3 a0 = pc.p[i0] + S.drift(s0) + V3(0, 0.3 * S.lift(s0), 0);
+				const V3 a1 = (live ? pc.at(te) : pc.p[i1]) + S.drift(s1) + V3(0, 0.3 * S.lift(s1), 0);
 				if (dens * r < TRAIL_FAINT) { prev = NO_TUBE; continue; }   // spread too thin to show (and wide: costly)
 				V3 em = (age <= pc.burn && since < 0.2) ? HOT * (0.6 * dens * (1.0 - since / 0.2)) : V3();   // lit by the flame
 				tube(a0, a1, r, dens, tcol, em);
@@ -1568,7 +1578,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		std::vector<V3> cs;
 		for (int i = 0; i < n_sl; i++) {
 			double k = n_sl > 1 ? double(i) / (n_sl - 1) : 0.0;
-			cs.push_back(S.p0 + carry(S.V, age, slice_tau(d.st, k)) + V3(0, 0.6 * S.slow(age), 0) + S.drift(age));
+			cs.push_back(S.p0 + carry(S.V, age, slice_tau(d.st, k)) + V3(0, 0.6 * S.lift(age), 0) + S.drift(age));
 		}
 		for (int i = 0; i < n_sl; i++) {
 			double k = n_sl > 1 ? double(i) / (n_sl - 1) : 0.0;
@@ -1605,7 +1615,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		std::vector<V3> cs;
 		for (int i = 0; i < n_sl; i++) {
 			double k = n_sl > 1 ? double(i) / (n_sl - 1) : 0.0;
-			cs.push_back(S.p0 + carry(S.V, age, slice_tau(b.st, k)) + V3(0, 0.8 * S.slow(age), 0) + S.drift(age));
+			cs.push_back(S.p0 + carry(S.V, age, slice_tau(b.st, k)) + V3(0, 0.8 * S.lift(age), 0) + S.drift(age));
 		}
 		for (int i = 0; i < n_sl; i++) {
 			double k = n_sl > 1 ? double(i) / (n_sl - 1) : 0.0;
@@ -1707,8 +1717,8 @@ inline void shot_bounds(const Shot& S, double age, V3& lo, V3& hi)
 	if (S.disc.on) tau_max = std::max(tau_max, S.disc.st.tau1);
 	if (S.ball.on) tau_max = std::max(tau_max, S.ball.st.tau1);
 	if (S.column.on) tau_max = std::max(tau_max, S.column.st.tau1);
-	add(S.p0 + carry(S.V, age, tau_max) + V3(0, 0.8 * S.slow(age), 0));
-	add(S.p0 + V3(0, 0.8 * S.slow(age), 0));
+	add(S.p0 + carry(S.V, age, tau_max) + V3(0, 0.8 * S.lift(age), 0));
+	add(S.p0 + V3(0, 0.8 * S.lift(age), 0));
 	if (S.disc.on) margin = std::max(margin, 3.0 * (S.disc.R + S.disc.grow * S.slow(age)) + S.disc.th * 3);
 	if (S.ball.on) margin = std::max(margin, 3.0 * (S.ball.R * (1 + S.ball.spread) + S.ball.grow * S.slow(age)));
 	if (S.column.on) margin = std::max(margin, 3.0 * (S.column.r + 0.4 * S.slow(age)) + S.column.L);
@@ -1719,7 +1729,7 @@ inline void shot_bounds(const Shot& S, double age, V3& lo, V3& hi)
 			const double end = std::min(age, pc.burn);
 			for (size_t k = 0; k < pc.t.size() && pc.t[k] <= end; k += 4) add(pc.p[k]);
 			add(pc.at(end));
-			margin = std::max(margin, 3.0 * (pc.r0 + pc.grow * S.slow(age)) + 0.3 * S.slow(age) + pc.flame_l + 3.0 * pc.head_w);
+			margin = std::max(margin, 3.0 * (pc.r0 + pc.grow * S.slow(age)) + 0.3 * S.lift(age) + pc.flame_l + 3.0 * pc.head_w);
 			continue;
 		}
 		if (pc.kind == Piece::Chunk) {

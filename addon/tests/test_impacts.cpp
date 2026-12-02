@@ -216,7 +216,7 @@ int main(int argc, char** argv)
 		Prims P = primitives(X, 1.5, cfg, 0), Q = P;
 		Q.nz.on = 0;
 		CHECK(P.nz.on > 0.5, "billow noise is not configured");
-		V3 c = X.p0 + carry(X.V, 1.5, 0.08) + V3(0, 1.2, 0);
+		V3 c = X.p0 + carry(X.V, 1.5, 0.08) + V3(0, 0.8 * X.lift(1.5), 0);
 		V3 side = norm(cross(X.axis, V3(0, 1, 0))), up = norm(cross(side, X.axis));
 		V3 cam = c - side * 400.0;
 		Rng rr(3);
@@ -277,7 +277,7 @@ int main(int argc, char** argv)
 		// a shape swap changes MANY pixels at once; a drifting crisp edge changes a few, a little
 		double worst = 0, worst_age = 0, worst_frac = 0, frac_age = 0;
 		for (double age = 2.0; age < 40.0; age += 0.37) {
-			V3 c = X.p0 + carry(X.V, age, 0.08) + V3(0, 0.8 * X.slow(age), 0) + X.drift(age);
+			V3 c = X.p0 + carry(X.V, age, 0.08) + V3(0, 0.8 * X.lift(age), 0) + X.drift(age);
 			V3 cam = c - side * 900.0;
 			// the cloud's billows only: a fast trail's tip legitimately sweeps a crisp edge across a pixel in one frame
 			Prims A = primitives(X, age, cfg, 0), B = primitives(X, age + 1.0 / 60.0, cfg, 0);
@@ -306,7 +306,7 @@ int main(int argc, char** argv)
 		Prims P = primitives(X, 1.5, cfg, 1), Q = P;
 		Q.nz.relief = 0;
 		CHECK(P.nz.relief > 0, "relief not configured");
-		V3 c = X.p0 + carry(X.V, 1.5, 0.08) + V3(0, 1.2, 0);
+		V3 c = X.p0 + carry(X.V, 1.5, 0.08) + V3(0, 0.8 * X.lift(1.5), 0);
 		V3 side = norm(cross(X.axis, V3(0, 1, 0))), up = norm(cross(side, X.axis));
 		V3 cam = c - side * 400.0;
 		// detail = fine-scale contrast: mean brightness difference between neighbouring pixels 0.4 m apart, in the body
@@ -356,7 +356,7 @@ int main(int argc, char** argv)
 		// optical depth straight through the ball's middle, at 1.5 s
 		auto tau_mid = [&](const Shot& X) {
 			Prims P = primitives(X, 1.5, cfg, 0);
-			V3 c = X.p0 + carry(X.V, 1.5, 0.08) + V3(0, 1.2, 0);
+			V3 c = X.p0 + carry(X.V, 1.5, 0.08) + V3(0, 0.8 * X.lift(1.5), 0);
 			V3 side = norm(cross(X.axis, V3(0, 1, 0)));
 			V3 o = c - side * 2000.0;
 			double t = 0;
