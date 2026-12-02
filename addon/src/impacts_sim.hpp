@@ -979,6 +979,60 @@ inline V3 soft_clip(const V3& c, double knee = 0.7, double top = 0.95)
 	return c * (m2 / m);
 }
 
+// haze between the camera and the smoke (the project lead 2026-12-02: "the explosion clouds aren't partially occluded by
+// haze"): our smoke is drawn after the game has hazed its scene, so a distant burst kept full contrast. Air thins out
+// with height (Rayleigh: small molecules, scatter blue; Mie: aerosols, white, forward-peaked), each with its own
+// extinction per metre at sea level and scale height, as the game uses them; an optional ground fog layer on top.
+// The smoke's colour fades by the transmittance T and the haze's own light is added: col T + (1 - T) S, where S is
+// the light the haze scatters towards the camera (sun by each phase function, plus the sky). Colours are display
+// values, so S's brightness is tuned by eye (gain) against the game's own haze.
+struct Haze {
+	bool on = false;
+	V3 bR, bMs, bMe;                 // per metre at sea level: Rayleigh (scatter = extinction), Mie scatter / extinction
+	double HR = 8000, HM = 1200;     // scale heights (m)
+	double g = 0.8;                  // Mie asymmetry
+	double fog_k = 0, fog_top = 0;   // ground fog: extinction per metre below fog_top (m above sea level), 0 = none
+	V3 cam, sun_dir, sun, sky;       // camera (m, y = altitude), unit vector to the sun, light in our colour units
+	double gain = 1.0, sky_k = 1.0;
+	// transmittance and the haze's own light from the camera to p
+	void path(const V3& p, V3& T, V3& S) const
+	{
+		const V3 d = p - cam;
+		const double L = len(d);
+		if (L < 1.0) { T = V3(1, 1, 1); S = V3(0, 0, 0); return; }
+		const double h0 = std::max(cam.y, 0.0), h1 = std::max(p.y, 0.0), dh = h1 - h0;
+		auto od = [&](double H) {   // integral of exp(-h/H) along the straight path (flat earth: fine to tens of km)
+			if (std::fabs(dh) < 1e-3 * H) return L * std::exp(-0.5 * (h0 + h1) / H);
+			return L * H / dh * (std::exp(-h0 / H) - std::exp(-h1 / H));
+		};
+		const double oR = od(HR), oM = od(HM);
+		double ofog = 0;
+		if (fog_k > 0 && fog_top > 0) {   // the part of the path below the fog top
+			const double lo = std::min(h0, h1), hi = std::max(h0, h1);
+			const double frac = hi <= fog_top ? 1.0 : (lo >= fog_top ? 0.0 : (fog_top - lo) / std::max(hi - lo, 1e-6));
+			ofog = fog_k * L * frac;
+		}
+		const V3 tR = bR * oR, tMs = bMs * oM, tMe = bMe * oM;
+		const V3 tau = tR + tMe + V3(ofog, ofog, ofog);
+		T = V3(std::exp(-tau.x), std::exp(-tau.y), std::exp(-tau.z));
+		const double mu = dot(d * (1.0 / L), sun_dir);
+		const double pR = 0.1875 * (1 + mu * mu);   // pi x Rayleigh phase
+		const double gg = g * g, pM = std::min(4.0, 0.375 * (1 - gg) / (2 + gg) * (1 + mu * mu) / std::pow(1 + gg - 2 * g * mu, 1.5));   // pi x Cornette-Shanks
+		const V3 amb = sky * sky_k;
+		const V3 lR = sun * pR + amb, lM = sun * pM + amb, lF = sun * 0.25 + amb;
+		auto ch = [&](double r, double ms, double f, double t, double a, double b, double c) { return t > 1e-9 ? (r * a + ms * b + f * c) / t : 0.0; };
+		S = V3(ch(tR.x, tMs.x, ofog, tau.x, lR.x, lM.x, lF.x), ch(tR.y, tMs.y, ofog, tau.y, lR.y, lM.y, lF.y), ch(tR.z, tMs.z, ofog, tau.z, lR.z, lM.z, lF.z)) * gain;
+	}
+	void apply(const V3& p, V3& col, V3& em) const
+	{
+		if (!on) return;
+		V3 T, S;
+		path(p, T, S);
+		col = soft_clip(mul(col, T) + mul(V3(1, 1, 1) - T, S));
+		em = mul(em, T);
+	}
+};
+
 struct Light {
 	V3 sun, sky, smoke_alb, soot_alb, sun_dir;
 	explicit Light(const Json& cfg)

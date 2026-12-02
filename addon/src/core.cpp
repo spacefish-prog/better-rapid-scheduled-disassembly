@@ -40,7 +40,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 80 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 81 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -1293,10 +1293,13 @@ bool cloud_occlusion_wanted();
 // DCS lights its own scene with. A 2x2x2 sample at each burst's centre is copied every few frames and read a few
 // frames later, without waiting; the volume's place in the world comes from DCS's view constants the same way.
 struct ShadeFrac { float x, y, z; };
-struct ShadeRead { ID3D11Buffer* cb = nullptr; UINT cb_size = 0; ID3D11Texture3D* tx = nullptr; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+struct ShadeRead { ID3D11Buffer* cb6 = nullptr; UINT cb6_size = 0; ID3D11Buffer* cb = nullptr; UINT cb_size = 0; ID3D11Texture3D* tx = nullptr; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
                    uint64_t frame = 0; bool pending = false, has_tex = false; std::vector<uint64_t> ids; std::vector<ShadeFrac> frac; };
 ShadeRead g_sh[4];
 int g_sh_i = 0;
+// the game's atmosphere for this frame (per-frame constants): haze coefficients, fog layer, whether its cloud shadow volume is on
+struct AtmNow { bool ok = false; double bR[3] = {}, HR = 0, bMs[3] = {}, HM = 0, bMe[3] = {}, g = 0, fog_dens = 0, fog_sig = 0, fog_vis_km = 0, fog_layer = 0, vol_shadow = 0; uint64_t frame = 0; } g_atm;
+const UINT ATM_SLOT = 6, ATM_SIZE_MIN = 304;
 struct ShadeVol { bool ok = false; double origin[3] = {}, scale[3] = {}, off[3] = {}; uint64_t frame = 0; } g_shvol;
 std::unordered_map<uint64_t, float> g_shot_sun;      // burst id -> share of the sun that reaches it (1 = no cloud in the way)
 std::unordered_map<uint64_t, double> g_shot_sun_at;  // when its last reading came in (s)
@@ -1332,6 +1335,23 @@ void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<uint
 			}
 			ctx->Unmap(rb.tx, 0);
 		}
+		if (rb.cb6 && ctx->Map(rb.cb6, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) == S_OK) {
+			float f[76];
+			std::memcpy(f, m.pData, sizeof f);
+			ctx->Unmap(rb.cb6, 0);
+			// layout (floats): 31 cloud shadow volume on; 32-34 Rayleigh, 35 its scale height; 36-38 Mie scatter, 39 its
+			// scale height; 40-42 Mie extinction, 43 Mie g; 66 fog density factor, 67 fog extinction, 69 fog visibility km,
+			// 70 fog layer height
+			AtmNow a;
+			a.vol_shadow = f[31];
+			for (int k = 0; k < 3; k++) { a.bR[k] = f[32 + k]; a.bMs[k] = f[36 + k]; a.bMe[k] = f[40 + k]; }
+			a.HR = f[35]; a.HM = f[39]; a.g = f[43];
+			a.fog_dens = f[66]; a.fog_sig = f[67]; a.fog_vis_km = f[69]; a.fog_layer = f[70];
+			bool ok = true;
+			for (int k = 0; k < 3; k++) ok = ok && std::isfinite(a.bR[k]) && a.bR[k] > 0 && a.bR[k] < 1 && std::isfinite(a.bMe[k]) && a.bMe[k] >= 0 && a.bMe[k] < 10 && std::isfinite(a.bMs[k]) && a.bMs[k] >= 0;
+			ok = ok && std::isfinite(a.HR) && a.HR > 0.5 && a.HR < 20000 && std::isfinite(a.HM) && a.HM > 0.05 && a.HM < 20000 && std::isfinite(a.g) && std::fabs(a.g) < 1;
+			if (ok) { a.ok = true; a.frame = g_frame; g_atm = a; }
+		}
 		if (rb.cb && ctx->Map(rb.cb, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) == S_OK) {
 			float o[3], c[3], sc[3], of[3];
 			const unsigned char* p = static_cast<const unsigned char*>(m.pData);
@@ -1350,6 +1370,24 @@ void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<uint
 	const int every = std::max(1, int(g_icfg["cloud_shadow_every"].d(6)));
 	ShadeRead& rb = g_sh[g_sh_i];
 	if (g_frame % uint64_t(every) != 0 || rb.pending || !g_dev) return;
+	{   // the per-frame constants: haze, fog, cloud shadow switch
+		ID3D11Buffer* b6 = nullptr;
+		ctx->PSGetConstantBuffers(ATM_SLOT, 1, &b6);
+		if (b6) {
+			D3D11_BUFFER_DESC bd6; b6->GetDesc(&bd6);
+			if (bd6.ByteWidth >= ATM_SIZE_MIN && bd6.ByteWidth <= 16384) {
+				if (!rb.cb6 || rb.cb6_size != bd6.ByteWidth) {
+					if (rb.cb6) { rb.cb6->Release(); rb.cb6 = nullptr; }
+					D3D11_BUFFER_DESC sd{bd6.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+					if (FAILED(g_dev->CreateBuffer(&sd, nullptr, &rb.cb6))) rb.cb6 = nullptr;
+					rb.cb6_size = bd6.ByteWidth;
+				}
+				if (rb.cb6) ctx->CopyResource(rb.cb6, b6);
+			}
+			b6->Release();
+		}
+	}
+	if (g_atm.ok && g_frame > g_atm.frame + 600) g_atm.ok = false;
 	ID3D11Buffer* b7 = nullptr;
 	ctx->PSGetConstantBuffers(SHADE_VIEW_SLOT, 1, &b7);
 	if (!b7) return;
@@ -1365,7 +1403,7 @@ void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<uint
 	b7->Release();
 	rb.ids.clear(); rb.frac.clear(); rb.has_tex = false;
 	ID3D11ShaderResourceView* v = nullptr;
-	if (g_shvol.ok && !centres.empty()) ctx->PSGetShaderResources(SHADE_TEX_SLOT, 1, &v);
+	if (g_shvol.ok && !centres.empty() && g_atm.ok && g_atm.vol_shadow > 0.5) ctx->PSGetShaderResources(SHADE_TEX_SLOT, 1, &v);
 	if (v) {
 		ID3D11Resource* r = nullptr;
 		v->GetResource(&r);
@@ -1431,6 +1469,25 @@ bool impacts_frame(int stage)
 	std::vector<mfx::Prims> per(nshots);
 	std::vector<char> vis(nshots, 0);
 	const bool shade_on = g_icfg["cloud_shadow"].type == mfx::Json::Null ? true : g_icfg["cloud_shadow"].b;
+	const bool haze_on = g_icfg["haze"].type == mfx::Json::Null ? true : g_icfg["haze"].b;
+	// the game's haze for this frame (lit by the un-shadowed sun and sky, as the game lights its own haze)
+	auto make_haze = [&](const mfx::Light& Lt) {
+		mfx::Haze h;
+		if (!haze_on || !g_atm.ok) return h;
+		const double kR = g_atm.HR < 100 ? 1e-3 : 1.0, kM = g_atm.HM < 100 ? 1e-3 : 1.0;   // km or m in the constants
+		const double per_m = 1e-3;   // coefficients are per km
+		h.on = true;
+		h.bR = mfx::V3(g_atm.bR[0], g_atm.bR[1], g_atm.bR[2]) * per_m;
+		h.bMs = mfx::V3(g_atm.bMs[0], g_atm.bMs[1], g_atm.bMs[2]) * per_m;
+		h.bMe = mfx::V3(g_atm.bMe[0], g_atm.bMe[1], g_atm.bMe[2]) * per_m;
+		h.HR = g_atm.HR / kR; h.HM = g_atm.HM / kM; h.g = g_atm.g;
+		if (g_atm.fog_dens > 0 && g_atm.fog_vis_km > 0 && g_atm.fog_layer > 0) { h.fog_k = 3.912 / (g_atm.fog_vis_km * 1000.0); h.fog_top = g_atm.fog_layer; }
+		h.cam = mfx::V3(g_cam.pos[0], g_cam.pos[1], g_cam.pos[2]);
+		h.sun_dir = Lt.sun_dir; h.sun = Lt.sun; h.sky = Lt.sky;
+		h.gain = g_icfg["haze_gain"].d(1.0); h.sky_k = g_icfg["haze_sky"].d(1.0);
+		return h;
+	};
+	const mfx::Haze haze_new = make_haze(light_new), haze_classic = make_haze(light_classic);
 	const double shade_k = std::clamp(g_icfg["cloud_shadow_strength"].d(1.0), 0.0, 1.0), shade_sky = std::clamp(g_icfg["cloud_shadow_sky"].d(0.3), 0.0, 1.0);
 	for (size_t si = 0; si < nshots; si++) {
 		auto& s = g_shots[si];
@@ -1439,13 +1496,13 @@ bool impacts_frame(int stage)
 		if (!mfx::shot_on_screen(s.sim, g_cam.t - s.t0, cv)) { offscreen++; continue; }
 		{   // the clouds' shadow on this burst
 			double sh = 1.0;
-			if (shade_on) { auto it = g_shot_sun.find(s.id); if (it != g_shot_sun.end()) sh = it->second; }
+			if (shade_on && g_atm.ok && g_atm.vol_shadow > 0.5) { auto it = g_shot_sun.find(s.id); if (it != g_shot_sun.end()) sh = it->second; }
 			s.sim.sun_shade = 1.0 - shade_k * (1.0 - sh); s.sim.sky_shade = 1.0 - shade_sky * (1.0 - sh);
 		}
 		per[si] = mfx::primitives(s.sim, g_cam.t - s.t0, cfg, 0);
 		vis[si] = 1;
 	}
-	if (shade_on && (stage == 3 || stage == 4) && g_last_queue) {
+	if ((shade_on || haze_on) && (stage == 3 || stage == 4) && g_last_queue) {
 		std::vector<std::pair<uint64_t, mfx::V3>> centres;
 		for (size_t si = 0; si < nshots; si++) {
 			if (!vis[si]) continue;
@@ -1554,6 +1611,13 @@ bool impacts_frame(int stage)
 				const double rs = T <= 0 ? 0.0 : -std::log(1.0 - T * (1.0 - std::exp(-k))) / k;
 				for (auto& t : per[si].tubes) { t.rho *= rs; t.em = t.em * T; }
 				for (auto& b : per[si].blobs) { b.rho *= rs; b.em = b.em * T; }
+			}
+		}
+		{   // haze between the camera and each piece of smoke
+			const mfx::Haze& hz = g_shots[si].classic ? haze_classic : haze_new;
+			if (hz.on) {
+				for (auto& t : per[si].tubes) hz.apply((t.a + t.b) * 0.5, t.col, t.em);
+				for (auto& b : per[si].blobs) hz.apply(b.c, b.col, b.em);
 			}
 		}
 		mfx::merge(all, per[si]);   // the shapes and the frame's billow noise / layering settings
@@ -2563,6 +2627,10 @@ void write_status()
 	{   // cloud shadow: is DCS's shadow volume found, and each burst's share of the sun
 		std::string tl;
 		for (auto& [id, T] : g_shot_sun) { char t[32]; std::snprintf(t, sizeof t, " #%llu=%.2f", (unsigned long long)id, T); tl += t; }
+		std::snprintf(b, sizeof b, "atmosphere: %s; Rayleigh %.5f %.5f %.5f H %.3f; Mie sca %.5f ext %.5f H %.3f g %.2f; fog density %.3f sigma %.3f vis %.2f km layer %.0f; cloud shadow volume in the game %s\n",
+		              g_atm.ok ? "read" : "not read (yet)", g_atm.bR[0], g_atm.bR[1], g_atm.bR[2], g_atm.HR, g_atm.bMs[0], g_atm.bMe[0], g_atm.HM, g_atm.g,
+		              g_atm.fog_dens, g_atm.fog_sig, g_atm.fog_vis_km, g_atm.fog_layer, g_atm.vol_shadow > 0.5 ? "on" : "off");
+		s += b;
 		std::snprintf(b, sizeof b, "cloud shadow: volume %s, %llu readings; share of the sun reaching each burst (1 = no cloud in the way):",
 		              g_shvol.ok ? "found" : "not found (yet)", (unsigned long long)g_shade_reads);
 		s += b; s += tl.empty() ? " -" : tl; s += "\n";

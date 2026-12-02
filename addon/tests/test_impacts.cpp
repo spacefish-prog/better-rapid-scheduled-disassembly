@@ -473,6 +473,20 @@ int main(int argc, char** argv)
 	// areas and too gray in others")
 	CHECK(lmax > 1.3 * lmin, "no self-shadowing (%.3f..%.3f)", lmin, lmax);
 	CHECK(primitives(R73, R73.life_max + 1, cfg).blobs.empty(), "nothing must be drawn after life_max");
+	{   // haze: nothing at 100 m, most of the way to the haze's own colour at 20 km along the ground, less from high up
+		Haze h; h.on = true;
+		h.bR = V3(5.8e-6, 13.5e-6, 33.1e-6); h.bMs = V3(4e-5, 4e-5, 4e-5); h.bMe = V3(4.4e-5, 4.4e-5, 4.4e-5); h.HR = 8000; h.HM = 1200;
+		h.cam = V3(0, 300, 0); h.sun_dir = norm(V3(0.3, 0.8, 0.2)); h.sun = V3(1.6, 1.41, 1.15); h.sky = V3(0.36, 0.46, 0.66);
+		V3 Tn, Sn, Tf, Sf, Th, Sh;
+		h.path(V3(100, 300, 0), Tn, Sn); h.path(V3(20000, 300, 0), Tf, Sf); h.path(V3(20000, 3300, 0), Th, Sh);
+		CHECK(Tn.x > 0.99 && Tn.z > 0.99, "haze at 100 m must be almost nothing (%.3f %.3f)", Tn.x, Tn.z);
+		CHECK(Tf.y < 0.5 && Tf.z < Tf.x, "20 km of low haze must hide most of the smoke, blue more than red (%.2f %.2f %.2f)", Tf.x, Tf.y, Tf.z);
+		CHECK(Th.y > Tf.y, "a path climbing out of the haze must be clearer (%.2f vs %.2f)", Th.y, Tf.y);
+		V3 c(0.3, 0.3, 0.3), e(1, 1, 1), c2 = c, e2 = e;
+		h.apply(V3(20000, 300, 0), c2, e2);
+		CHECK(c2.y > c.y && e2.y < e.y, "far smoke must lighten towards the haze and its glow dim (%.2f, %.2f)", c2.y, e2.y);
+		std::printf("haze: T at 100 m %.3f, at 20 km low %.2f / %.2f / %.2f, climbing %.2f\n", Tn.y, Tf.x, Tf.y, Tf.z, Th.y);
+	}
 
 	// binning is conservative: every pixel a shape visibly touches lies in a tile the shape was assigned to, for shapes
 	// in front of, beside, straddling, behind and around the camera (near-plane clipping, lead 2026-11-24 cockpit case)
