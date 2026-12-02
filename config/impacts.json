@@ -562,7 +562,7 @@
    "type": "he_frag",
    "a2a": false,
    "runaway": {
-    "_note": "the motor section keeps flying after the warhead goes off (lead 2026-11-28: test footage, 'the rocket motor keeps sending the missile on an uncontrolled randomly corkscrewing pattern past the blast site'). ONLY while its motor still burns: the hook's time since launch must be under motor_end_s (unknown time = never). chance = how often then; Ctrl+Alt+Shift+F11 forces one",
+    "_note": "the motor section keeps flying after the warhead goes off (lead 2026-11-28: test footage, 'the rocket motor keeps sending the missile on an uncontrolled randomly corkscrewing pattern past the blast site'). ONLY while its motor still burns: the hook's time since launch must be under motor_end_s (unknown time = never). chance = how often then; Ctrl+Alt+Shift+F11 forces one, F10 the same SA-2 without",
     "chance": 0.35,
     "motor_end_s": 26.0,
     "_motor_end_note": "seconds after launch the sustainer burns out: ~4 s booster + ~22 s sustainer (V-750 figures, an estimate - DCS's own value is not readable on the box); min_left_s = at least this much burn left, max_burn_s = drawn at most this long",

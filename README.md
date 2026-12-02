@@ -75,7 +75,7 @@ In a mission, hold **Ctrl + Alt + Shift** and press:
 | F7 | SA-6 |
 | F8 | SA-11 |
 | F9 | SA-10 |
-| F10 | dark smoke, for tuning black point |
+| F10 | SA-2, no runaway motor |
 | F11 | SA-2 with its motor still burning: weeeeeeeee! |
 | F12 | saves two frames for bug reports, to `missile_fx\captures\` |
 

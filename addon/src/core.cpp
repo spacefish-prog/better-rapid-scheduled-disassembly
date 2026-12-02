@@ -2719,8 +2719,9 @@ void c_present(command_queue* queue, swapchain* sc)
 	impacts_poll_events();                     // real detonations: every frame, so the flash is not missed
 	impacts_heartbeat();
 	// Ctrl+Alt+Shift + F1..F9: a size ladder of test detonations, smallest to biggest (lead 2026-11-24 "give me
-	// different size explosions on different control alt shift fn hotkeys"); F10 classic look, F11 SA-2 with its runaway
-	// motor (lead 2026-11-28; was a second AIM-54, the same as F6), F12 capture.
+	// different size explosions on different control alt shift fn hotkeys"); F10 SA-2 WITHOUT its runaway motor (lead
+	// 2026-12-02; was the classic look), F11 SA-2 with its runaway motor (lead 2026-11-28; was a second AIM-54, the
+	// same as F6), F12 capture.
 	// "WEAPON KG SPEED RANGE": real warhead mass, typical burst speed, farther out for bigger bursts
 	static const char* const LADDER[11] = {
 		"AIM_9X 9.4 750 250",         // F1  AIM-9X, small continuous-rod
@@ -2732,7 +2733,7 @@ void c_present(command_queue* queue, swapchain* sc)
 		"SA3M9M 59 700 450",          // F7  SA-6, HE-frag
 		"SA9M38 70 850 500",          // F8  SA-11, HE-frag
 		"SA5B55 133 1200 650",        // F9  SA-10, HE-frag
-		"classic",                    // F10 the look before 2026-11-24 'less sooty' (AIM-54)
+		"SA2V755 196 700 600 flight=12 norunaway",   // F10 SA-2, its motor still burning, but no runaway motor
 		"SA2V755 196 700 600 flight=12 runaway",   // F11 SA-2, its motor still burning: the runaway motor, always
 	};
 	static bool fdown[11] = {};
