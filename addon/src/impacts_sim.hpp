@@ -1435,8 +1435,20 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			const double fire_lit = chc["fire_lit_smoke"].d(0.0);
 			const double pd = chc["tumble"]["puff_depth"].d(0.6);
 			size_t prev = NO_TUBE;
-			for (size_t c = 0; c + 1 < cut.size(); c++) {
-				size_t i0 = cut[c], i1 = cut[c + 1];
+			// old smoke needs fewer segments: it has spread wide and soft, and every segment costs the same to make and to
+			// sort into tiles however old it is. Smoke older than trail_merge_s[0] is drawn two segments as one, older
+			// than trail_merge_s[1] four as one - always the same pairs and fours (by place in the trail), so a stretch
+			// of trail changes twice in its life and never back
+			const double merge2 = cfg["trail_merge_s"].lo(0.0), merge4 = cfg["trail_merge_s"].hi(0.0);
+			for (size_t c = 0; c + 1 < cut.size();) {
+				size_t m = 1;
+				if (merge2 > 0)
+					for (size_t mm = 4; mm > 1; mm /= 2) {
+						if (c % mm || c + mm >= cut.size() || pc.t[cut[c + mm]] > te) continue;   // whole, and the piece is past it
+						if (age - pc.t[cut[c + mm]] > (mm == 4 ? std::max(merge4, merge2) : merge2)) { m = mm; break; }
+					}
+				size_t i0 = cut[c], i1 = cut[c + m];
+				c += m;
 				if (pc.t[i0] >= te) break;
 				const bool live = pc.t[i1] > te;   // the segment the piece is still flying through
 				double t1 = live ? te : pc.t[i1];
@@ -1444,7 +1456,9 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				if (since > pc.smoke_s) { prev = NO_TUBE; continue; }
 				double r = trail_r(pc.r0, pc.grow * since / pc.stretch);
 				double dens = pc.smoke * (pc.r0 / r) * (pc.r0 / r) * std::pow(1.0 - since / pc.smoke_s, 1.5) / std::max(pc.r0, 0.2);
-				if (!pc.ph.empty()) {
+				if (m > 1) {
+					if (pc.ph.empty()) dens *= 0.86;   // merged: the puffs' mean (they have long since run together)
+				} else if (!pc.ph.empty()) {
 					// one smoke puff per turn: denser while the burning face sheds into the wake
 					double ph1 = live ? pc.phase_at(te) : pc.ph[i1];
 					dens *= 1.0 + pd * std::cos(0.5 * (pc.ph[i0] + ph1));

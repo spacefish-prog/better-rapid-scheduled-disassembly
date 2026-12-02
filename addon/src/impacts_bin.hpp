@@ -121,10 +121,12 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 	out.tiles_x = (cv.W + tile - 1) / tile;
 	out.tiles_y = (cv.H + tile - 1) / tile;
 	const int nt = out.tiles_x * out.tiles_y;
-	// the tiles' lists are kept from frame to frame (emptied, not freed): 2000 small allocations a frame otherwise
-	static thread_local std::vector<std::vector<uint32_t>> per;
-	if (per.size() < size_t(nt)) per.resize(size_t(nt));
-	for (int i = 0; i < nt; i++) per[size_t(i)].clear();
+	// every (tile, shape) pair goes into ONE list as it is found, and is sorted into the tiles' lists at the end by
+	// counting (no list per tile: 2000 of them, each grown and walked separately, were most of this function's time).
+	// Kept from frame to frame, so nothing is allocated once it has grown
+	static thread_local std::vector<uint64_t> pairs;   // tile << 32 | shape
+	static thread_local std::vector<uint32_t> cnt, cur;
+	pairs.clear();
 	auto rel = [&](const V3& p) { return p - cv.pos; };
 	auto box = [&](const V3& c, const V3& h, int& x0, int& y0, int& x1, int& y1) {
 		double r[4];
@@ -135,8 +137,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 	auto put = [&](uint32_t id, int x0, int y0, int x1, int y1) {
 		for (int y = y0; y <= y1; y++)
 			for (int x = x0; x <= x1; x++) {
-				auto& v = per[size_t(y * out.tiles_x + x)];
-				if (v.size() < max_per_tile) v.push_back(id);
+				pairs.push_back((uint64_t(y * out.tiles_x + x) << 32) | id);
 			}
 	};
 	auto finite3 = [](const V3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
@@ -199,8 +200,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 					const double cx = (x + 0.5) * tile - pa[0], cy = (y + 0.5) * tile - pa[1];
 					const double k = std::clamp((cx * ex + cy * ey) / e2, 0.0, 1.0), dx = cx - k * ex, dy = cy - k * ey;
 					if (dx * dx + dy * dy > reach * reach) continue;
-					auto& v = per[size_t(y * out.tiles_x + x)];
-					if (v.size() < max_per_tile) v.push_back(id);
+					pairs.push_back((uint64_t(y * out.tiles_x + x) << 32) | id);
 					any = true;
 				}
 			if (!any) continue;
@@ -240,12 +240,23 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 	}
 	out.range.assign(size_t(nt) * 2, 0);
 	out.max_per_tile = 0; out.busy_tiles = 0;
+	cnt.assign(size_t(nt), 0);
+	for (uint64_t pr : pairs) cnt[size_t(pr >> 32)]++;
+	cur.resize(size_t(nt));
+	uint32_t total = 0;
 	for (int i = 0; i < nt; i++) {
-		out.max_per_tile = std::max(out.max_per_tile, per[size_t(i)].size());
-		out.busy_tiles += !per[size_t(i)].empty();
-		out.range[size_t(i) * 2] = uint32_t(out.list.size());
-		out.range[size_t(i) * 2 + 1] = uint32_t(per[size_t(i)].size());
-		out.list.insert(out.list.end(), per[size_t(i)].begin(), per[size_t(i)].end());
+		const uint32_t n = uint32_t(std::min<size_t>(cnt[size_t(i)], max_per_tile));   // a tile keeps its first max_per_tile
+		out.max_per_tile = std::max<size_t>(out.max_per_tile, n);
+		out.busy_tiles += n > 0;
+		out.range[size_t(i) * 2] = total;
+		out.range[size_t(i) * 2 + 1] = n;
+		cur[size_t(i)] = total;
+		total += n;
+	}
+	out.list.resize(total);
+	for (uint64_t pr : pairs) {   // in the order found: a tile's list is in the same order as before
+		const size_t ti = size_t(pr >> 32);
+		if (cur[ti] - out.range[ti * 2] < out.range[ti * 2 + 1]) out.list[cur[ti]++] = uint32_t(pr);
 	}
 }
 
