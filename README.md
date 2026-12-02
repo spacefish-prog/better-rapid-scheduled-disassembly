@@ -99,6 +99,7 @@ In a mission, hold **Ctrl + Alt + Shift** and press:
 ## Known issues
 
 - **VR doesn't work.** I'm open to collaborators and testers helping with this.
+- **Large Mission's chug.** Inspite of my best efforts, enormous mission environments with hundreds to thousands of units develop stutters. Mainly effects large MP servers. This might be a reality unless DCS has a way to scan *only* missiles instead of the entire mission environment.
   
 ## Known limits
 
