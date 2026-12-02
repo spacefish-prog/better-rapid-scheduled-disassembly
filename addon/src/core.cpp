@@ -40,7 +40,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 78 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 79 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -1622,16 +1622,21 @@ void probe_read(ID3D11DeviceContext* ctx)
 		const UINT rows = rb.desc.Height;
 		const double tau = g_icfg["cloud_probe_smooth_s"].d(0.25);
 		for (size_t i = 0; i < rb.ids.size(); i++) {
-			double op = 0; int n = 0;
+			// the LOWEST of the samples, not their mean (the project lead 2026-12-02: a burst in front of clouds faded
+			// with the camera's position): DCS refreshes only some of its cloud samples each frame, so with a probe
+			// every Nth frame most of the samples copied never saw the probe and hold all the cloud on the line of
+			// sight, behind the burst too (measured: mean 0.25 clear with a probe every 4th frame, 1.00 every frame, same
+			// burst). A stale sample can only hold more cloud than a fresh one, so the lowest is the one that saw it.
+			double op = 1.0; int n = 0;
 			for (UINT y = 0; y < rows; y++)
 				for (UINT x = 0; x < 2; x++) {
 					const unsigned char* px = static_cast<const unsigned char*>(m.pData) + size_t(y) * m.RowPitch + (i * 2 + x) * (f16 ? 8 : 16);
 					float a;
 					if (f16) { uint16_t h; std::memcpy(&h, px + 6, 2); a = half_to_float(h); } else std::memcpy(&a, px + 12, 4);
-					if (std::isfinite(a)) { op += std::clamp(a, 0.0f, 1.0f); n++; }
+					if (std::isfinite(a)) { op = std::min(op, double(std::clamp(a, 0.0f, 1.0f))); n++; }
 				}
 			if (!n) continue;
-			const float T = float(1.0 - op / n);
+			const float T = float(1.0 - op);
 			auto it = g_shot_T.find(rb.ids[i]);
 			auto at = g_shot_T_at.find(rb.ids[i]);
 			if (it == g_shot_T.end() || at == g_shot_T_at.end()) g_shot_T[rb.ids[i]] = T;   // first reading: at once
