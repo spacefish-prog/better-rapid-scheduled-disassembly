@@ -255,6 +255,8 @@ struct Shot {
 	// "hovering too long" - its rise stalled with its expansion after slow_s): rise_k x, stalling after rise_slow_s
 	// instead (0 = with the expansion, as before)
 	double rise_k = 1.0, rise_slow_s = 0;
+	// how much of the sun / the sky's light reaches this burst (1 = all): set by the caller each frame, e.g. under a cloud
+	double sun_shade = 1.0, sky_shade = 1.0;
 	double lift(double age) const
 	{
 		const double t = rise_slow_s > 0 ? rise_slow_s : slow_s;
@@ -1223,6 +1225,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	P.tubes.reserve(std::min<size_t>(tubes_hint + 64, 8192)); P.blobs.reserve(std::min<size_t>(blobs_hint + 64, 4096));
 	const double ex = cfg["exposure_s"].d(0.0125);
 	Light L(cfg);
+	L.sun = L.sun * S.sun_shade; L.sky = L.sky * S.sky_shade;
 	V3 smoke_c = L.lit(L.smoke_alb), soot_c = L.lit(L.soot_alb);
 	const Json& bc = cfg["billow"];
 	P.layers = int(cfg["smoke_layers"].d(0));
