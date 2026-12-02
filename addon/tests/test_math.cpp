@@ -121,6 +121,19 @@ int main()
 		CHECK(!mfx::scene_size_ok(0, 0, 1920, 1080));
 	}
 
+	// cloud occlusion: time-based easing of the transmittance (independent of frame rate)
+	{
+		double a = 1.0, b = 1.0;
+		for (int f = 0; f < 100; f++) a = mfx::ease_over_time(a, 0.0, 0.01, 0.25);   // 100 fps for 1 s
+		for (int f = 0; f < 30; f++) b = mfx::ease_over_time(b, 0.0, 1.0 / 30, 0.25);  // 30 fps for 1 s
+		CHECK(std::fabs(a - std::exp(-4.0)) < 1e-9 && std::fabs(b - std::exp(-4.0)) < 1e-9);
+		CHECK(mfx::ease_over_time(0.2, 0.8, 0.01, 0.0) == 0.8);                         // tau 0: at once
+		CHECK(mfx::ease_over_time(0.2, 0.8, 0.0, 0.25) == 0.2);                         // no time passed: unchanged
+		double n = 0.5, lo = 1.0, hi = 0.0;
+		for (int f = 0; f < 200; f++) { n = mfx::ease_over_time(n, (f & 1) ? 0.4 : 0.6, 0.01, 0.25); if (f > 100) { lo = std::min(lo, n); hi = std::max(hi, n); } }
+		CHECK(hi - lo < 0.01);                                                          // reading noise +-0.1 -> under 1%
+	}
+
 	std::printf(fails ? "%d FAILED\n" : "math OK\n", fails);
 	return fails ? 1 : 0;
 }

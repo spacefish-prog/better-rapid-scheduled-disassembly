@@ -202,4 +202,14 @@ inline uint64_t pick_hdr_depth(const Map& hdr_draws, const Map& frame_draws, Siz
 	return best;
 }
 
+// Cloud occlusion: ease a burst's measured cloud transmittance towards a new reading over TIME, not per reading.
+// A per-reading ease (0.35) is almost no smoothing at 100+ fps (~3 frames), so the frame-to-frame noise of the reading
+// reached the screen as whole-burst flicker (lead 2026-12-02). dt = seconds since the last reading, tau_s = time
+// constant; tau_s <= 0 takes the new value at once.
+inline double ease_over_time(double cur, double target, double dt, double tau_s)
+{
+	if (!(tau_s > 0) || !(dt > 0)) return tau_s > 0 ? cur : target;
+	return cur + (target - cur) * (1.0 - std::exp(-dt / tau_s));
+}
+
 } // namespace mfx

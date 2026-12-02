@@ -1265,6 +1265,7 @@ uint64_t g_hdr_ok_frame = 0;   // last frame drawn into DCS's HDR scene
 struct ProbeRec { uint64_t id; int x, y; float raw; };
 extern std::vector<ProbeRec> g_probe_next;
 extern std::unordered_map<uint64_t, float> g_shot_T;
+extern std::unordered_map<uint64_t, double> g_shot_T_at;
 bool cloud_occlusion_wanted();
 
 bool impacts_frame(int stage)
@@ -1392,11 +1393,12 @@ bool impacts_frame(int stage)
 		all.blobs.insert(all.blobs.end(), per[si].blobs.begin(), per[si].blobs.end());
 	}
 	g_probe_next.swap(probes_next);
-	if (!occl_on) g_shot_T.clear();
+	if (!occl_on) { g_shot_T.clear(); g_shot_T_at.clear(); }
 	else if (g_shot_T.size() > 64) {   // drop bursts that are gone
 		for (auto it = g_shot_T.begin(); it != g_shot_T.end();) {
 			bool live = false;
 			for (auto& sh : g_shots) live |= sh.id == it->first;
+			if (!live) g_shot_T_at.erase(it->first);
 			it = live ? std::next(it) : g_shot_T.erase(it);
 		}
 	}
@@ -1538,6 +1540,7 @@ void restore_depth(ID3D11DeviceContext* ctx)
 std::vector<ProbeRec> g_probe_next, g_probe_drawn;   // computed by impacts_frame (for the next frame) / written this frame
 uint64_t g_probe_frame = ~0ull;
 std::unordered_map<uint64_t, float> g_shot_T;          // burst id -> transmittance of the cloud in front (1 = clear)
+std::unordered_map<uint64_t, double> g_shot_T_at;      // burst id -> when its last reading came in (s, performance counter)
 struct ProbeReadback { ID3D11Texture2D* tex = nullptr; D3D11_TEXTURE2D_DESC desc{}; uint64_t frame = 0; std::vector<uint64_t> ids; bool pending = false; };
 ProbeReadback g_rb[4];
 int g_rb_i = 0;
@@ -1582,16 +1585,19 @@ void probe_copy(ID3D11DeviceContext* ctx)
 	rb.frame = g_frame; rb.pending = true;
 	g_rb_i = (g_rb_i + 1) % 4;
 }
-// a few frames later, without waiting: each burst's cloud transmittance, eased in
+// a few frames later, without waiting: each burst's cloud transmittance, eased in over time (lead 2026-12-02: eased
+// per reading it was nearly raw at high frame rates, and the reading's frame-to-frame noise flickered the whole burst)
 void probe_read(ID3D11DeviceContext* ctx)
 {
+	LARGE_INTEGER qn; QueryPerformanceCounter(&qn);
+	const double now_s = g_qpf.QuadPart ? double(qn.QuadPart) / double(g_qpf.QuadPart) : 0.0;
 	for (auto& rb : g_rb) {
 		if (!rb.pending || !rb.tex || g_frame < rb.frame + 3) continue;
 		D3D11_MAPPED_SUBRESOURCE m;
 		if (ctx->Map(rb.tex, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) continue;
 		const bool f16 = rb.desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || rb.desc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS;
 		const UINT rows = rb.desc.Height;
-		const float ease = float(g_icfg["cloud_probe_ease"].d(0.35));
+		const double tau = g_icfg["cloud_probe_smooth_s"].d(0.25);
 		for (size_t i = 0; i < rb.ids.size(); i++) {
 			double op = 0; int n = 0;
 			for (UINT y = 0; y < rows; y++)
@@ -1604,8 +1610,10 @@ void probe_read(ID3D11DeviceContext* ctx)
 			if (!n) continue;
 			const float T = float(1.0 - op / n);
 			auto it = g_shot_T.find(rb.ids[i]);
-			if (it == g_shot_T.end()) g_shot_T[rb.ids[i]] = T;   // first reading: at once
-			else it->second += (T - it->second) * ease;
+			auto at = g_shot_T_at.find(rb.ids[i]);
+			if (it == g_shot_T.end() || at == g_shot_T_at.end()) g_shot_T[rb.ids[i]] = T;   // first reading: at once
+			else it->second = float(std::clamp(mfx::ease_over_time(it->second, T, now_s - at->second, tau), 0.0, 1.0));
+			g_shot_T_at[rb.ids[i]] = now_s;
 		}
 		ctx->Unmap(rb.tex, 0);
 		rb.pending = false;
@@ -1660,7 +1668,11 @@ bool ov_dispatch(command_list* cmd, uint32_t, uint32_t, uint32_t)
 				const int sz = int(g_icfg["cloud_probe_px"].d(8));
 				for (auto& p : g_probe_next)
 					if (int(P.size()) < PROBE_MAX) P.push_back({p.x, p.y, sz, p.raw});
-				if (!P.empty()) {
+				// lead 2026-12-02: a probe leaves a small hole in the clouds, and DCS carries the clouds over from frame
+				// to frame, so holes from earlier frames (the probe moves with the burst and the view) showed round the
+				// burst as flicker. Probe only every cloud_probe_every-th frame; the reading is held in between.
+				const int every = std::max(1, int(g_icfg["cloud_probe_every"].d(4)));
+				if (!P.empty() && g_frame % uint64_t(every) == 0) {
 					if (backup_depth(ctx)) {
 						g_restore_pending = true;
 						if (g_ir.probes(ctx, reinterpret_cast<ID3D11Resource*>(g_depth_res), int(g_depth_w), int(g_depth_h), P)) {
@@ -1787,7 +1799,7 @@ void ov_before_draw(command_list* cmd)
 			restore_depth(ctx);   // (normally done already)
 			// refill the probe patches, which DCS's clouds leave without the cloud behind them (before our smoke goes over)
 			if (g_probe_frame == g_frame && !g_probe_drawn.empty() && (g_icfg["cloud_probe_heal"].type == mfx::Json::Null || g_icfg["cloud_probe_heal"].b)) {
-				const int psz = int(g_icfg["cloud_probe_px"].d(8)), m = 2, S = psz + 2 * m + 2;
+				const int psz = int(g_icfg["cloud_probe_px"].d(8)), m = std::clamp(int(g_icfg["cloud_probe_heal_margin"].d(2)), 0, 16), S = psz + 2 * m + 2;
 				std::vector<mfx::ImpactsRenderer::HealWin> Wn;
 				for (auto& p : g_probe_drawn) {
 					const int x = p.x - m - 1, y = p.y - m - 1;
