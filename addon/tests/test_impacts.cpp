@@ -469,7 +469,9 @@ int main(int argc, char** argv)
 	Prims P = primitives(R73, 0.3, cfg);
 	double lmin = 1e9, lmax = 0;
 	for (auto& b : P.blobs) if (b.rho > 0) { double lu = b.col.x + b.col.y + b.col.z; lmin = std::min(lmin, lu); lmax = std::max(lmax, lu); }
-	CHECK(lmax > 1.5 * lmin, "no self-shadowing (%.3f..%.3f)", lmin, lmax);
+	// (1.3x, was 1.5x: the project lead 2026-12-02 wanted less range between lit and shaded smoke - "too white in some
+	// areas and too gray in others")
+	CHECK(lmax > 1.3 * lmin, "no self-shadowing (%.3f..%.3f)", lmin, lmax);
 	CHECK(primitives(R73, R73.life_max + 1, cfg).blobs.empty(), "nothing must be drawn after life_max");
 
 	// binning is conservative: every pixel a shape visibly touches lies in a tile the shape was assigned to, for shapes

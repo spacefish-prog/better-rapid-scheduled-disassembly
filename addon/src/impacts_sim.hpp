@@ -651,7 +651,7 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 		const Json& dc = wt["disc"];
 		auto& d = S.disc;
 		d.on = true;
-		d.R = rng.range(dc["radius_m"]) * scale; d.rise = dc["rise_s"].d(0.15); d.grow = dc["grow_m_per_s"].d(1.4) * scale;
+		d.R = rng.range(dc["radius_m"]) * scale; d.rise = dc["rise_s"].d(0.15); d.grow = dc["grow_m_per_s"].d(1.4) * scale * cfg["cloud_expand"].d(1.0);
 		d.th = dc["thickness_m"].d(0.9) * scale; d.rho = dc["density"].d(3.5); d.life = rng.range(dc["life_s"]); d.roll = roll;
 		d.st = read_slices(dc["stretch"], dc["carry_s"].d(0.35));
 		int nb = int(dc["blobs"].d(14));
@@ -661,7 +661,7 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 		const Json& b = wt["ball"];
 		auto& B = S.ball;
 		B.on = true;
-		B.R = rng.range(b["radius_m"]) * scale; B.rise = b["rise_s"].d(0.08); B.grow = b["grow_m_per_s"].d(1.3) * scale;
+		B.R = rng.range(b["radius_m"]) * scale; B.rise = b["rise_s"].d(0.08); B.grow = b["grow_m_per_s"].d(1.3) * scale * cfg["cloud_expand"].d(1.0);
 		B.rho = b["density"].d(2.5); B.life = rng.range(b["life_s"]) * std::pow(std::max(scale, 1.0), b["life_scale_pow"].d(0.0));
 		B.burn = rng.range(b["burn_s"]) * std::sqrt(scale);
 		B.glow = b["glow"].d(4); B.lumps = int(b["lumps"].d(3)); B.spread = b["lump_spread"].d(0.45);
@@ -980,7 +980,7 @@ struct Light {
 		double az = L["sun_dir_deg"]["azimuth"].d(120) * 0.017453292519943295;
 		double el = L["sun_dir_deg"]["elevation"].d(35) * 0.017453292519943295;
 		sun_dir = V3(std::cos(el) * std::cos(az), std::sin(el), std::cos(el) * std::sin(az));
-		sun_floor = L["sun_floor"].d(0.2); sky_floor = L["sky_floor"].d(0.35);
+		sun_floor = L["sun_floor"].d(0.2); sky_floor = L["sky_floor"].d(0.35); floor_fall = L["sun_floor_fall"].d(0.25);
 		// the mission's real sun, written into the frame's settings by the core from the hook's date / time / place:
 		// its direction, no sunlight below the horizon, warmer near it, and the sky's light falling to night_sky at night
 		const Json& ls = L["live_sun"];
@@ -1015,6 +1015,7 @@ struct Light {
 		}
 	}
 	V3 lit(const V3& alb) const { return soft_clip(mul(alb, sun * 0.6 + sky * 0.9)); }
+	double floor_fall = 0.25;   // how fast that scattered sunlight dies away with the smoke in the way
 	double sun_floor = 0.2, sky_floor = 0.35;   // light that still reaches shadowed smoke (multiple scattering)
 };
 
@@ -1172,7 +1173,7 @@ inline void light_blobs(std::vector<Blob>& bl, const Light& L, int occluder_stri
 				ts += o.rho * blob_integral(bl[i].c, L.sun_dir, o.c, o.M, 1e7);
 				tb += o.rho * blob_integral(bl[i].c, -L.sun_dir, o.c, o.M, 1e7);
 			}
-			V3 sunl = L.sun * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-0.25 * ts));
+			V3 sunl = L.sun * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-L.floor_fall * ts));
 			V3 skyl = L.sky * (L.sky_floor + (1.0 - L.sky_floor) * std::exp(-0.35 * (ts + tb) * 0.5));
 			bl[i].col = soft_clip(mul(bl[i].alb, sunl + skyl));
 		}
@@ -1196,7 +1197,7 @@ inline void light_blobs(std::vector<Blob>& bl, const Light& L, int occluder_stri
 			ts += bl[k].rho * wgt * blob_integral(bl[i].c, L.sun_dir, bl[k].c, bl[k].M, 1e7);
 			tb += bl[k].rho * wgt * blob_integral(bl[i].c, -L.sun_dir, bl[k].c, bl[k].M, 1e7);
 		}
-		V3 sunl = L.sun * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-0.25 * ts));
+		V3 sunl = L.sun * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-L.floor_fall * ts));
 		V3 skyl = L.sky * (L.sky_floor + (1.0 - L.sky_floor) * std::exp(-0.35 * (ts + tb) * 0.5));
 		bl[i].col = soft_clip(mul(bl[i].alb, sunl + skyl));
 	}
@@ -1280,7 +1281,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		const double last_w = nf - std::floor(nf - 1e-9) > 1e-9 ? nf - std::floor(nf - 1e-9) : 1.0;
 		const double sk = n > 1 ? std::sqrt(double(K) / nf) : 1.0;
 		{   // the cluster as one shadow caster: its puffs spread ~spread*sigma round c, so a wider envelope, same smoke
-			const double f = (billow && K > 1) ? std::max(1.0, 1.2 * bc["spread"].d(0.6) * (1.0 + bc["drift_per_s"].d(0.12) * S.slow(age))) : 1.0;
+			const double f = (billow && K > 1) ? std::max(1.0, 1.2 * bc["spread"].d(0.6) * (1.0 + bc["drift_per_s"].d(0.12) * cfg["cloud_expand"].d(1.0) * S.slow(age))) : 1.0;
 			Blob O;
 			O.c = c;
 			make_M(axes, sig * f, O.M);
@@ -1298,7 +1299,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			if (n > 1) {
 				const V3& o = S.billow_off[(idx + j) % S.billow_off.size()];
 				double sz = S.billow_sz[(idx + j) % S.billow_sz.size()];
-				double spread = bc["spread"].d(0.6) * (1.0 + bc["drift_per_s"].d(0.12) * S.slow(age));
+				double spread = bc["spread"].d(0.6) * (1.0 + bc["drift_per_s"].d(0.12) * cfg["cloud_expand"].d(1.0) * S.slow(age));
 				V3 oo = o;
 				if (shell) oo = norm(o) * (bc["shell_radius"].d(1.3) * (0.85 + 0.1 * std::min(len(o), 3.0)));
 				cj = c + axes[0] * (oo.x * sig.x * spread) + axes[1] * (oo.y * sig.y * spread) + axes[2] * (oo.z * sig.z * spread);

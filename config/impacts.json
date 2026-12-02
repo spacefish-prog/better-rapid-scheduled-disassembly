@@ -34,21 +34,15 @@
    0.46,
    0.66
   ],
-  "smoke_albedo": [
-   0.44,
-   0.43,
-   0.41
-  ],
-  "soot_albedo": [
-   0.34,
-   0.32,
-   0.29
-  ],
+  "smoke_albedo": [0.31, 0.32, 0.335],
+  "soot_albedo": [0.22, 0.225, 0.235],
+  "_grey_note": "the project lead 2026-12-02 ('too white in some areas and too gray in others. the explosion should be greyer than a white cloud in the background'): smoke reflects about a third of the light (was 0.44: sunlit old smoke came out cloud-white), slightly blue to cancel the warm sunlight (it read brown); sun_floor 0.5 -> 0.62 and billow.noise relief / shape 0.35 -> 0.25 narrow the range between lit and shaded smoke; sun_floor_fall (was fixed at 0.25) = how fast the scattered sunlight dies away deep in the smoke - lower = a lighter underside.",
   "sun_dir_deg": {
    "azimuth": 120.0,
    "elevation": 35.0
   },
-  "sun_floor": 0.5,
+  "sun_floor": 0.62,
+  "sun_floor_fall": 0.1,
   "sky_floor": 0.9,
   "_floor_note": "light that still reaches shadowed smoke (multiple scattering): sun_floor of the direct sun, sky_floor of the sky. Higher = less black interiors"
  },
@@ -962,11 +956,11 @@
    "_note": "billow erosion + relief from the baked 64^3 Worley texture (NoiseTex): freq = big bulges per billow sigma; amp/edge = how much the bulges thin the billow (core/edge); detail + detail_freq = finer bulges; relief = light and shade across the bulges (a sample a step towards the sun); churn_per_s = how fast it boils",
    "detail": 0.25,
    "detail_freq": 2.3,
-   "relief": 0.35,
+   "relief": 0.25,
    "bulge_m": 1.5,
    "_bulge_note": "two scales: big bulges follow each billow (freq per sigma, its lumpy outline); the fine bulges and their light and shade are at most bulge_m metres, so big clouds carry many small bulges. Fine detail fades out below ~1.5 pixels (no shimmer at distance)",
    "surface": 0.6,
-   "shape": 0.35,
+   "shape": 0.25,
    "crease": 0.25,
    "detail_px": 3.0,
    "_diffuse_note": "the project lead 2026-12-02 ('almost has too much detail so when the eye catches it, it notices sharp edges which ruins the illusion of smoke'): edge 1.2 -> 0.6 (the noise no longer cuts right through a billow's rim), detail 0.5 -> 0.25 (fainter fine bulges), detail_px 1.5 -> 3 (no detail under three pixels). Softer still: edge 0.35, detail 0.15, detail_px 4 - beyond that the billows run together into blotches. Live.",
@@ -1029,6 +1023,8 @@
  "exposure_default": 4.5,
  "exposure_reference": 4.5,
  "smoke_slow_s": 4.0,
+ "cloud_expand": 0.7,
+ "_cloud_expand_note": "the project lead 2026-12-02 ('expanding at slightly too fast a rate ... slow it by about 30%'): scales how fast the explosion cloud (ball / disc) grows and its billows spread apart; 1 = as before. Read when a burst starts.",
  "trail_blend": 0.5,
  "_trail_blend_note": "the project lead 2026-12-02 (hard lines through the streamers; the glow behind the hot point stepped): a trail's segments cross-fade into each other over this fraction of the shorter of two neighbours, so its smoke, width and fire-lit glow change smoothly along it. 0 = hard cuts between segments (the look before). Live.",
  "ground_impact": {
