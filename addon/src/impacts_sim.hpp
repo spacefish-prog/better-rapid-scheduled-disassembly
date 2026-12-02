@@ -694,8 +694,18 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 	if (S.ball.on && cfg["trails_last_with_cloud"].d(0.0) > 0.5)
 		for (auto& pc : S.pieces)
 			if ((pc.kind == Piece::Chunk || pc.kind == Piece::Motor) && pc.smoke_s > 0 && pc.smoke_s < S.ball.life) {
-				pc.stretch = S.ball.life / pc.smoke_s;
-				pc.smoke_s = S.ball.life;
+				// the big pieces' trails only (the project lead 2026-12-02: the thin ones, kept as long as the cloud, were
+				// "a bundle of twigs behind the burst"): small pieces keep their own short trails, the largest get the
+				// cloud's life, sizes between trails_last_size[0] and [1] something in between
+				double k = 1.0;
+				if (pc.kind == Piece::Chunk) {
+					const double s0 = cfg["trails_last_size"].lo(0.55), s1 = std::max(cfg["trails_last_size"].hi(0.9), s0 + 1e-3);
+					k = std::clamp((pc.size - s0) / (s1 - s0), 0.0, 1.0);
+					k = k * k * (3.0 - 2.0 * k);
+				}
+				const double life = pc.smoke_s + (S.ball.life - pc.smoke_s) * k;
+				pc.stretch = life / pc.smoke_s;
+				pc.smoke_s = life;
 			}
 	for (auto& h : S.hits) S.life_max = std::max(S.life_max, h.t + h.life);
 	for (auto& pc : S.pieces) S.life_max = std::max(S.life_max, pc.kind == Piece::Chunk || pc.kind == Piece::Motor ? pc.burn + pc.smoke_s : pc.life);
@@ -1241,9 +1251,11 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	// (0 = never levels off). A long-lived trail left to widen without end covers most of the screen with smoke too
 	// thin to see: 120 000 tile entries and 1.5 ms of GPU at 30-40 s, measured in DCS
 	const double trail_max = cfg["trail_max_radii"].d(0.0);
-	auto trail_r = [&](double r0, double grown) {
+	// (only a trail kept longer than its own life levels off: a short-lived one must spread out and soften as it
+	// fades, or it dies as a thin straight line - the project lead 2026-12-02, "long linear strokes")
+	auto trail_r = [&](double r0, double grown, double stretch) {
 		const double G = (trail_max - 1.0) * r0;
-		return trail_max > 1.0 ? r0 + G * (1.0 - std::exp(-grown / G)) : r0 + grown;
+		return trail_max > 1.0 && stretch > 1.05 ? r0 + G * (1.0 - std::exp(-grown / G)) : r0 + grown;
 	};
 	const double TRAIL_FAINT = 5e-4;   // a trail segment under this optical depth across its middle (x 1.77) is not drawn
 	const size_t NO_TUBE = size_t(-1);
@@ -1365,7 +1377,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				const double t1 = live ? te : pc.t[i1];
 				const double since = age - 0.5 * (pc.t[i0] + t1);
 				if (since > pc.smoke_s) { prev = NO_TUBE; continue; }
-				const double r = trail_r(pc.r0, pc.grow * S.slow(since / pc.stretch));
+				const double r = trail_r(pc.r0, pc.grow * S.slow(since / pc.stretch), pc.stretch);
 				double dens = pc.smoke * (pc.r0 / r) * (pc.r0 / r) * std::pow(1.0 - since / pc.smoke_s, 1.5) / std::max(pc.r0, 0.2);
 				const double kf = std::clamp(0.5 * (pc.t[i0] + t1) / std::max(pc.fade_s, 1e-3), 0.0, 1.0);
 				dens *= kf * kf * (3.0 - 2.0 * kf);
@@ -1438,14 +1450,24 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			// old smoke needs fewer segments: it has spread wide and soft, and every segment costs the same to make and to
 			// sort into tiles however old it is. Smoke older than trail_merge_s[0] is drawn two segments as one, older
 			// than trail_merge_s[1] four as one - always the same pairs and fours (by place in the trail), so a stretch
-			// of trail changes twice in its life and never back
+			// of trail changes twice in its life and never back. Only where it cannot be seen (measured: merging
+			// everything made 60 pixels jump at once, and thin trails went straight - "a bundle of twigs"): the bend
+			// the merged segments had, with how far the smoke has wandered by then, must be small against the
+			// trail's width at that age
 			const double merge2 = cfg["trail_merge_s"].lo(0.0), merge4 = cfg["trail_merge_s"].hi(0.0);
+			const double merge_soft = cfg["trail_merge_bend"].d(0.3);
 			for (size_t c = 0; c + 1 < cut.size();) {
 				size_t m = 1;
 				if (merge2 > 0)
 					for (size_t mm = 4; mm > 1; mm /= 2) {
 						if (c % mm || c + mm >= cut.size() || pc.t[cut[c + mm]] > te) continue;   // whole, and the piece is past it
-						if (age - pc.t[cut[c + mm]] > (mm == 4 ? std::max(merge4, merge2) : merge2)) { m = mm; break; }
+						const double at = mm == 4 ? std::max(merge4, merge2) : merge2;
+						if (age - pc.t[cut[c + mm]] <= at) continue;
+						// judged at the age it merges, not now: the answer never changes
+						const V3 ca = pc.p[cut[c]], cb = pc.p[cut[c + mm]], cu = norm(cb - ca);
+						double sag = 0;
+						for (size_t j = 1; j < mm; j++) { const V3 d = pc.p[cut[c + j]] - ca; sag = std::max(sag, len(d - cu * dot(d, cu))); }
+						if (sag + pc.wig * at < merge_soft * trail_r(pc.r0, pc.grow * at / pc.stretch, pc.stretch)) { m = mm; break; }
 					}
 				size_t i0 = cut[c], i1 = cut[c + m];
 				c += m;
@@ -1454,7 +1476,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				double t1 = live ? te : pc.t[i1];
 				double since = age - 0.5 * (pc.t[i0] + t1);
 				if (since > pc.smoke_s) { prev = NO_TUBE; continue; }
-				double r = trail_r(pc.r0, pc.grow * since / pc.stretch);
+				double r = trail_r(pc.r0, pc.grow * since / pc.stretch, pc.stretch);
 				double dens = pc.smoke * (pc.r0 / r) * (pc.r0 / r) * std::pow(1.0 - since / pc.smoke_s, 1.5) / std::max(pc.r0, 0.2);
 				if (m > 1) {
 					if (pc.ph.empty()) dens *= 0.86;   // merged: the puffs' mean (they have long since run together)
