@@ -73,6 +73,7 @@ struct Piece {
 	enum Kind { Spark, Rod, Chunk, Motor } kind = Spark;
 	std::vector<float> t;
 	std::vector<V3> p;
+	double stretch = 1;   // trails_last_with_cloud: the trail's smoke ages this many times slower (simulate)
 	double life = 0, burn = 0, smoke_s = 0, smoke = 0, glow = 0, width = 0.15, head_w = 0.35, r0 = 0.5, grow = 0.5;
 	double spin = 0, wig = 0.8, wig_f = 0.11;
 	double glow_k = 1, hue = 0.4, streak_k = 1;  // per-piece variation of glows (lead 2026-11-24)
@@ -682,6 +683,16 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 	}
 	if (known) add_runaway(S, *m, cfg);   // last: its own random stream, nothing above changes
 	ground_hits(S, cfg);                  // after every piece flew: cuts paths at the ground; its own random stream
+	// the project lead 2026-12-02: "make the streamers last as long as the cloud" - a burst's smoke trails thin out
+	// over its cloud's life instead of their own shorter one. The smoke goes through the SAME widening and thinning,
+	// only slower (stretch): left to widen at its old rate for three times as long, a trail became a slab of haze
+	// tens of metres across - 5 ms of GPU for 400 000 tile entries where the short trails cost 0.25 ms
+	if (S.ball.on && cfg["trails_last_with_cloud"].d(0.0) > 0.5)
+		for (auto& pc : S.pieces)
+			if ((pc.kind == Piece::Chunk || pc.kind == Piece::Motor) && pc.smoke_s > 0 && pc.smoke_s < S.ball.life) {
+				pc.stretch = S.ball.life / pc.smoke_s;
+				pc.smoke_s = S.ball.life;
+			}
 	for (auto& h : S.hits) S.life_max = std::max(S.life_max, h.t + h.life);
 	for (auto& pc : S.pieces) S.life_max = std::max(S.life_max, pc.kind == Piece::Chunk || pc.kind == Piece::Motor ? pc.burn + pc.smoke_s : pc.life);
 	if (S.disc.on) S.life_max = std::max(S.life_max, S.disc.life);
@@ -1219,6 +1230,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	// segment, cross-fading over trail_blend x the shorter of the two (0 = hard cuts, the look before). The segment a
 	// piece is still flying through starts at no length, so its joint opens from nothing: no pop. prev: the previous
 	// segment's tube (NO_TUBE: none - the trail's first, or the one before was not drawn)
+	const double TRAIL_FAINT = 5e-4;   // a trail segment under this optical depth across its middle (x 1.77) is not drawn
 	const size_t NO_TUBE = size_t(-1);
 	const double trail_blend = std::clamp(cfg["trail_blend"].d(0.5), 0.0, 1.0);
 	auto join = [&](size_t& prev) {
@@ -1338,13 +1350,14 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				const double t1 = live ? te : pc.t[i1];
 				const double since = age - 0.5 * (pc.t[i0] + t1);
 				if (since > pc.smoke_s) { prev = NO_TUBE; continue; }
-				const double r = pc.r0 + pc.grow * S.slow(since);
+				const double r = pc.r0 + pc.grow * S.slow(since / pc.stretch);
 				double dens = pc.smoke * (pc.r0 / r) * (pc.r0 / r) * std::pow(1.0 - since / pc.smoke_s, 1.5) / std::max(pc.r0, 0.2);
 				const double kf = std::clamp(0.5 * (pc.t[i0] + t1) / std::max(pc.fade_s, 1e-3), 0.0, 1.0);
 				dens *= kf * kf * (3.0 - 2.0 * kf);
 				const double s0 = std::max(0.0, age - pc.t[i0]), s1 = std::max(0.0, age - t1);
 				const V3 a0 = pc.p[i0] + S.drift(s0) + V3(0, 0.3 * S.slow(s0), 0);
 				const V3 a1 = (live ? pc.at(te) : pc.p[i1]) + S.drift(s1) + V3(0, 0.3 * S.slow(s1), 0);
+				if (dens * r < TRAIL_FAINT) { prev = NO_TUBE; continue; }   // spread too thin to show (and wide: costly)
 				V3 em = (age <= pc.burn && since < 0.2) ? HOT * (0.6 * dens * (1.0 - since / 0.2)) : V3();   // lit by the flame
 				tube(a0, a1, r, dens, tcol, em);
 				bulges(pc.p[i0], pc.r0, size_t(&pc - S.pieces.data()));
@@ -1409,7 +1422,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				double t1 = live ? te : pc.t[i1];
 				double since = age - 0.5 * (pc.t[i0] + t1);
 				if (since > pc.smoke_s) { prev = NO_TUBE; continue; }
-				double r = pc.r0 + pc.grow * since;
+				double r = pc.r0 + pc.grow * since / pc.stretch;
 				double dens = pc.smoke * (pc.r0 / r) * (pc.r0 / r) * std::pow(1.0 - since / pc.smoke_s, 1.5) / std::max(pc.r0, 0.2);
 				if (!pc.ph.empty()) {
 					// one smoke puff per turn: denser while the burning face sheds into the wake
@@ -1424,6 +1437,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 					double k = std::clamp(0.5 * (pc.t[i0] + t1) / fade_s, 0.0, 1.0);
 					dens *= k * k * (3.0 - 2.0 * k);
 				}
+				if (dens * r < TRAIL_FAINT) { prev = NO_TUBE; continue; }   // spread too thin to show (and wide: costly)
 				double g = std::min(1.0, since / 3.0);
 				V3 em = (fire_lit > 0 && age <= pc.burn && since < 0.25) ? HOT * (fire_lit * dens * (1.0 - since / 0.25)) : V3();
 				tube(wander(i0), live ? pc.at(te) : wander(i1), r, dens, soot_c * (1 - g) + smoke_c * g, em);
