@@ -20,6 +20,7 @@ cbuffer Frame : register(b0)
 	float4 noise3;    // x bulge_m (cap on a bulge's real size, 0 = none), y one pixel's angle (rad), z depth-write opacity, w smoke layering (KBuf sharp, 0 = off)
 	float4 noise4;    // billowing (impacts_sim.hpp Noise): x surface, y shape, z crease, w rim
 	float4 noise5;    // x sharp, y wisp, z wisp_freq, w roll
+	float4 lift;      // x: the relief's lift rolls off towards max(x, the smoke's own colour); 0 = no limit
 };
 
 // DCS's tone curve, measured 2026-11-24 from paired HDR/final captures: final = sRGB(ACESfit(exposure * hdr)).
@@ -245,6 +246,15 @@ void kb_add(inout KB kb, float tau_i, float t_i, float w_i, float3 c_i)
 	kb.mt += tau_i * dt; kb.mtt += tau_i * dt * dt; kb.mww += tau_i * w_i * w_i;
 	kb.ct += c_i * (tau_i * dt);
 }
+// impacts_sim.hpp relief_lift: a sunlit bulge's lift rolls off towards lift.x (or the smoke's own colour if brighter)
+float3 relief_lift(float3 c, float rl)
+{
+	if (rl <= 1.0 || lift.x <= 0) return c * rl;
+	float cm = max(c.r, max(c.g, c.b)), lim = max(lift.x, cm);
+	if (cm <= 1e-6 || lim - cm < 1e-4) return c;
+	float w = lim - cm;
+	return c * ((cm + w * tanh((cm * rl - cm) / w)) / cm);
+}
 float3 kb_colour(KB kb, float lsharp)
 {
 	if (kb.ftau <= 1e-12) return 0;
@@ -305,7 +315,7 @@ PSOut ps_main(VSOut i)
 					[branch] if (q <= 6.0) I *= blob_erosion(d * tp - B.c, q, B.m0, B.m1, B.seed, B.churn, rl, tp, d, aa);   // camera at the origin
 					else I = 0.0;
 				}
-				tau += I * B.rho; kb_add(kb, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), B.col * rl); em += B.em * I; wsum += I;
+				tau += I * B.rho; kb_add(kb, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), relief_lift(B.col, rl)); em += B.em * I; wsum += I;
 				zt += I * B.rho * tp; zw += I * B.rho;
 			}
 		}
@@ -319,7 +329,7 @@ PSOut ps_main(VSOut i)
 				float rl = 1.0;
 				[branch] if (noise.w >= 0.5 && T.nz.w > 0 && (I * T.rho >= 1e-3 || I * max(T.em.x, max(T.em.y, T.em.z)) >= 1e-3))
 					I *= tube_erosion(d * tp - T.a, tq, T.nz, rl, tp);
-				tau += I * T.rho; kb_add(kb, I * T.rho, tp, T.s, T.col * rl); em += T.em * I; wsum += I;
+				tau += I * T.rho; kb_add(kb, I * T.rho, tp, T.s, relief_lift(T.col, rl)); em += T.em * I; wsum += I;
 				zt += I * T.rho * tp; zw += I * T.rho;
 			}
 		}

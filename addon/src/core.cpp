@@ -40,7 +40,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 83 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 84 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -1639,7 +1639,7 @@ bool impacts_frame(int stage)
 		auto& s = g_shots[si];
 		auto& P = per[si];
 		mfx::Light light = s.classic ? light_classic : light_new;
-		light.sun = light.sun * s.sim.sun_shade; light.sky = light.sky * s.sim.sky_shade;   // under a cloud
+		light.shade(s.sim.sun_shade, s.sim.sky_shade);   // under a cloud
 		if (s.lit_frame == 0) {   // a new burst: lit now, so it never shows unlit
 			mfx::light_blobs(P.blobs, light, 1, 0, &P.occ);
 			for (auto& b : P.blobs) store(s, b.slot, b.col);

@@ -742,6 +742,7 @@ struct Blob { V3 c; double M[3][3]; double rho; V3 alb, col, em; double seed = -
 // (impacts.hlsl blob_erosion) is a line-for-line copy; keep the two identical.
 constexpr double EROSION_Q_CUT = 6.0;   // see blob_erosion
 struct Noise { double amp = 0, edge = 0, freq = 1.6, on = 0, detail = 0, detail_freq = 3.1, relief = 0; V3 sun;
+               double lift_top = 0;   // the relief's lift rolls off towards max(lift_top, the smoke's own colour); 0 = no limit (Light::top)
                double lod_bias = 0;   // log2(config "detail_px"): the finest bulge detail drawn, in pixels (blob_erosion lod_of)
                double bulge_m = 0, pix_ang = 0;   // bulge_m: cap on a bulge's real size; pix_ang: one pixel's angle (0 = no fade)
                // billowing, not cotton pads (lead 2026-11-28: "looks like someone painted them on with cotton pads instead
@@ -1051,6 +1052,8 @@ struct Light {
 		double el = L["sun_dir_deg"]["elevation"].d(35) * 0.017453292519943295;
 		sun_dir = V3(std::cos(el) * std::cos(az), std::sin(el), std::cos(el) * std::sin(az));
 		sun_floor = L["sun_floor"].d(0.2); sky_floor = L["sky_floor"].d(0.35); floor_fall = L["sun_floor_fall"].d(0.25);
+		knee = L["smoke_knee"].d(0.7); top = std::max(L["smoke_top"].d(0.95), knee + 0.01);
+		overcast = L["overcast_light"].d(0.0);
 		// the mission's real sun, written into the frame's settings by the core from the hook's date / time / place:
 		// its direction, no sunlight below the horizon, warmer near it, and the sky's light falling to night_sky at night
 		const Json& ls = L["live_sun"];
@@ -1084,7 +1087,22 @@ struct Light {
 			}
 		}
 	}
-	V3 lit(const V3& alb) const { return soft_clip(mul(alb, sun * 0.6 + sky * 0.9)); }
+	V3 lit(const V3& alb) const { return clip(mul(alb, sun * 0.6 + sky * 0.9)); }
+	// the brightest smoke rolls off from knee towards top (display values): a greyer smoke without sunlit sides that
+	// blow out cloud-white (the project lead 2026-12-02)
+	V3 clip(const V3& c) const { return soft_clip(c, knee, top); }
+	double knee = 0.7, top = 0.95;
+	// under a cloud's shadow (the project lead 2026-12-02: shadowed smoke read "like a flak explosion under clouds"):
+	// the sunlight the cloud takes away comes back in part as the cloud's own flat, neutral light, overcast x its
+	// brightness, lighting the smoke from all round as the sky does
+	double overcast = 0.0;
+	void shade(double sun_shade, double sky_shade)
+	{
+		const V3 lost = sun * (1.0 - sun_shade);
+		const double l = 0.2126 * lost.x + 0.7152 * lost.y + 0.0722 * lost.z;
+		sun = sun * sun_shade;
+		sky = sky * sky_shade + V3(l, l, l) * overcast;
+	}
 	double floor_fall = 0.25;   // how fast that scattered sunlight dies away with the smoke in the way
 	double sun_floor = 0.2, sky_floor = 0.35;   // light that still reaches shadowed smoke (multiple scattering)
 };
@@ -1245,7 +1263,7 @@ inline void light_blobs(std::vector<Blob>& bl, const Light& L, int occluder_stri
 			}
 			V3 sunl = L.sun * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-L.floor_fall * ts));
 			V3 skyl = L.sky * (L.sky_floor + (1.0 - L.sky_floor) * std::exp(-0.35 * (ts + tb) * 0.5));
-			bl[i].col = soft_clip(mul(bl[i].alb, sunl + skyl));
+			bl[i].col = L.clip(mul(bl[i].alb, sunl + skyl));
 		}
 		return;
 	}
@@ -1269,7 +1287,7 @@ inline void light_blobs(std::vector<Blob>& bl, const Light& L, int occluder_stri
 		}
 		V3 sunl = L.sun * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-L.floor_fall * ts));
 		V3 skyl = L.sky * (L.sky_floor + (1.0 - L.sky_floor) * std::exp(-0.35 * (ts + tb) * 0.5));
-		bl[i].col = soft_clip(mul(bl[i].alb, sunl + skyl));
+		bl[i].col = L.clip(mul(bl[i].alb, sunl + skyl));
 	}
 }
 
@@ -1283,7 +1301,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	P.tubes.reserve(std::min<size_t>(tubes_hint + 64, 8192)); P.blobs.reserve(std::min<size_t>(blobs_hint + 64, 4096));
 	const double ex = cfg["exposure_s"].d(0.0125);
 	Light L(cfg);
-	L.sun = L.sun * S.sun_shade; L.sky = L.sky * S.sky_shade;
+	L.shade(S.sun_shade, S.sky_shade);
 	V3 smoke_c = L.lit(L.smoke_alb), soot_c = L.lit(L.soot_alb);
 	const Json& bc = cfg["billow"];
 	P.layers = int(cfg["smoke_layers"].d(0));
@@ -1301,6 +1319,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		P.nz.relief = bn["relief"].d(0); P.nz.sun = L.sun_dir; P.nz.bulge_m = bn["bulge_m"].d(0);
 		P.nz.surface = bn["surface"].d(0); P.nz.shape = bn["shape"].d(0); P.nz.crease = bn["crease"].d(0); P.nz.rim = bn["rim"].d(0);
 		P.nz.lod_bias = std::log2(std::clamp(bn["detail_px"].d(1.5), 0.25, 16.0));
+		P.nz.lift_top = L.top < 0.949 ? L.top : 0.0;
 		P.nz.sharp = bn["sharp"].d(0); P.nz.wisp = bn["wisp"].d(0); P.nz.wisp_freq = bn["wisp_freq"].d(2.4); P.nz.roll = bn["roll"].d(0);
 	}
 	size_t counter = 0;
@@ -1852,6 +1871,16 @@ inline bool noise_shows(double I, double rho, const V3& em) { return I * rho >= 
 // ---------------------------------------------------------------- CPU reference of the GPU per-pixel shading
 // (impacts.hlsl implements exactly this; test_impacts.cpp compares it with the Python bench)
 struct Shaded { V3 col; double trans; double depth; };
+// the relief's light on a sunlit bulge (rl > 1) rolls off towards top - or the smoke's own colour, if haze has already
+// made it brighter - so the bulges of a grey smoke cannot lift it cloud-white (the project lead 2026-12-02). As the shader.
+inline V3 relief_lift(const V3& c, double rl, double top)
+{
+	if (rl <= 1.0 || top <= 0) return c * rl;
+	const double cm = std::max({c.x, c.y, c.z}), lim = std::max(top, cm);
+	if (cm <= 1e-6 || lim - cm < 1e-4) return c;
+	const double w = lim - cm, m2 = cm + w * std::tanh((cm * rl - cm) / w);
+	return c * (m2 / cm);
+}
 inline Shaded shade(const V3& o, const V3& d, double zmax, const Prims& P)
 {
 	double tau = 0, wt = 0, wz = 0;
@@ -1862,7 +1891,7 @@ inline Shaded shade(const V3& o, const V3& d, double zmax, const Prims& P)
 		double I = tube_integral(o, d, t.a, t.b, t.s, zmax, &tr, t.ja, t.jb, &q);
 		if (I <= 0) continue;   // as the shader: nothing from this one
 		if (t.nk > 0 && noise_shows(I, t.rho, t.em)) I *= tube_erosion(o + d * tr - t.a, q, t, P.nz, &rel, tr);
-		tau += I * t.rho; kb.add(I * t.rho, tr, t.s, t.col * rel); em += t.em * I; wt += I; wz += I * tr;
+		tau += I * t.rho; kb.add(I * t.rho, tr, t.s, relief_lift(t.col, rel, P.nz.lift_top)); em += t.em * I; wt += I; wz += I * tr;
 	}
 	for (auto& b : P.blobs) {
 		double tp, q, aa;
@@ -1870,7 +1899,7 @@ inline Shaded shade(const V3& o, const V3& d, double zmax, const Prims& P)
 		if (I <= 0) continue;
 		double rel = 1.0;
 		if (b.seed >= 0 && noise_shows(I, b.rho, b.em)) I *= blob_erosion(o + d * tp - b.c, q, b.M, b.seed, b.churn, P.nz, &rel, tp, d, aa);
-		tau += I * b.rho; kb.add(I * b.rho, tp, 1.0 / std::sqrt(2.0 * std::max(aa, 1e-12)), b.col * rel); em += b.em * I; wt += I; wz += I * tp;
+		tau += I * b.rho; kb.add(I * b.rho, tp, 1.0 / std::sqrt(2.0 * std::max(aa, 1e-12)), relief_lift(b.col, rel, P.nz.lift_top)); em += b.em * I; wt += I; wz += I * tp;
 	}
 	double a = 1.0 - std::exp(-tau);
 	V3 smoke = tau > 1e-9 ? soft_clip(kb.colour()) * a : V3();   // as the shader: relief can lift lit bulges past white

@@ -143,6 +143,7 @@ public:
 			f.noise3[3] = B.layers > 0 ? float(B.layer_sharp) : 0.0f;
 			f.noise4[0] = float(B.nz.surface); f.noise4[1] = float(B.nz.shape); f.noise4[2] = float(B.nz.crease); f.noise4[3] = float(B.nz.rim);
 			f.noise5[0] = float(B.nz.sharp); f.noise5[1] = float(B.nz.wisp); f.noise5[2] = float(B.nz.wisp_freq); f.noise5[3] = float(B.nz.roll);
+			f.lift[0] = float(B.nz.lift_top); f.lift[1] = f.lift[2] = f.lift[3] = 0.0f;
 			D3D11_MAPPED_SUBRESOURCE m;
 			if (FAILED(ctx->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) ok = false;
 			else { std::memcpy(m.pData, &f, sizeof f); ctx->Unmap(cb_, 0); }

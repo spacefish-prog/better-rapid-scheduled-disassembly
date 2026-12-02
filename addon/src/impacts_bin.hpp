@@ -11,8 +11,8 @@ namespace mfx {
 
 struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; float n[4]; };   // p0, p1: joint widths at a, b; n: a smoke trail's bulges (Tube::no, nk; nk 0 = smooth)
 struct GBlob { float c[3]; float rho; float m0[4]; float m1[4]; float col[3]; float p0; float em[3]; float p1; };   // p0: seed; rolling billows: (m1[2], m1[3], p1) = their turn; else p1: churn
-struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; };
-static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 208, "GPU struct layout");
+struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; float lift[4]; };
+static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 224, "GPU struct layout");
 
 struct CamView {          // this frame's camera: DCS's own rotation + projection, Lua world position
 	V3 pos, fwd, right, up;
