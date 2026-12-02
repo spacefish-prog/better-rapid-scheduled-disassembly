@@ -651,7 +651,13 @@ int main(int argc, char** argv)
 			ShotIn::Ground junk;
 			CHECK(!parse_terrain_packet("MFXT1 1 2", junk) && !parse_terrain_packet("MFXT1 1 2 g 150 3 1 2", junk) &&
 			      !parse_terrain_packet("MFXC1 1 2 g 0 1 0 1", junk), "short or foreign terrain packets must be rejected");
-			std::printf("terrain packets: sea level and hills, worst height error %.3f m\n", worst);
+			// line 3: a shoreline along x = 300 (sea below): the water mask from DCS's surface type at every grid point
+			const size_t nl2 = ts.find('\n', nl + 1);
+			ShotIn::Ground shore;
+			CHECK(nl2 != std::string::npos && parse_terrain_packet(ts.substr(nl2 + 1).c_str(), shore) && shore.wm.size() == 81 &&
+			      shore.water_at(100, 440) && shore.water_at(-500, 0) && !shore.water_at(400, 440) && !shore.water_at(900, 900),
+			      "shoreline terrain packet: water mask not decoded (sea below x = 300)");
+			std::printf("terrain packets: sea level, hills and a shoreline, worst height error %.3f m\n", worst);
 		}
 	}
 
@@ -1016,6 +1022,30 @@ int main(int argc, char** argv)
 			Cam c{};
 			CHECK(parse_cam_packet("MFXC1 3 1 0 2000 0 1 0 0 0 1 0 0 0 1 123.5", c, sq) && c.has_ground && c.ground == 123.5, "camera packet's ground");
 			CHECK(parse_cam_packet("MFXC1 3 1 0 2000 0 1 0 0 0 1 0 0 0 1", c, sq) && !c.has_ground, "camera packet with no ground");
+		}
+		{   // a burst over a shoreline (lead 2026-12-02: splashes on the land were water): each splash by where it struck
+			ShotIn in; in.weapon = "SA5B55"; in.kg = 133; in.pos = V3(-75, 60, 0); in.vel = V3(0, -60, 400); in.seed = 4;   // on the coast (water_at's 0.5 line)
+			in.ground.n = 9; in.ground.step = 150; in.ground.h.assign(81, 0.0); in.ground.wm.resize(81);
+			for (int i = 0; i < 9; i++) for (int j = 0; j < 9; j++) in.ground.wm[i * 9 + j] = (i - 4) * 150 < 0;   // sea at x < 0
+			in.ground.water = false;   // the centre's flag alone would make every splash dust
+			Shot S = simulate(in, cfg);
+			int wet = 0, dry = 0, wrong = 0;
+			for (auto& h : S.hits) { (h.water ? wet : dry)++; if (h.water != in.ground.water_at(h.p.x, h.p.z)) wrong++; }
+			CHECK(wet > 3 && dry > 3 && wrong == 0, "shoreline burst: %d water splashes, %d dust, %d on the wrong side", wet, dry, wrong);
+			const Json& gi = cfg["ground_impact"];
+			const V3 wa(gi["water_albedo"][0].d(), gi["water_albedo"][1].d(), gi["water_albedo"][2].d());
+			const V3 da(gi["dust_albedo"][0].d(), gi["dust_albedo"][1].d(), gi["dust_albedo"][2].d());
+			int bw = 0, bd = 0;
+			for (double age = 0; age < 3; age += 0.1) {
+				Prims P = primitives(S, age, cfg, 0);
+				for (auto& b : P.blobs) { if (len(b.alb - wa) < 1e-9) bw++; if (len(b.alb - da) < 1e-9) bd++; }
+			}
+			CHECK(bw > 0 && bd > 0, "shoreline burst draws %d water and %d dust puffs: both kinds expected", bw, bd);
+			ShotIn::Ground g;
+			CHECK(parse_ground("g 150 3 0 0 0 0 0 0 0 0 0 1 m 01010", g) && g.known() && g.water && g.wm.empty(),
+			      "a short water mask must leave the centre flag alone in charge");
+			CHECK(parse_ground("g 150 3 0 0 0 0 0 0 0 0 0 0 m 111000000", g) && g.wm.size() == 9 && !g.water && g.water_at(-150, 0) && !g.water_at(150, 0),
+			      "a 3 x 3 water mask (x-major) decoded wrong");
 		}
 		{   // splash puffs keep their colour-cache slot for life (lead 2026-12-02: small water splashes looked like dirt -
 			// a splash starting or settling shifted the others' slots onto other puffs' cached colours, e.g. the flash's black)

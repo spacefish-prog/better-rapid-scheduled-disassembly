@@ -77,10 +77,11 @@ open(os.path.join(ROOT, "addon", "tests", "data", "lua_geo.txt"), "w").write("\n
 
 # bursts: the four missile air bursts, nothing for the bomb or for the missile that only left the export
 ev = [l.split() for l in evs]
-# 14 fields, then the ground block: "g 150.0 9" + 81 terrain heights + the water flag (the harness's terrain is sea level)
-check(len(ev) == 4 and all(len(e) == 14 + 3 + 81 + 1 for e in ev), f"four bursts, 14 fields + a 9 x 9 ground block each (got {len(ev)})")
-check(all(e[14:17] == ["g", "150.0", "9"] and all(h == "0.0" for h in e[17:98]) and e[98] == "1" for e in ev),
-      "ground block: a 9 x 9 grid 150 m apart, the terrain's heights, water at sea level")
+# 14 fields, then the ground block: "g 150.0 9" + 81 terrain heights + the water flag + "m" and the water mask (the
+# harness's terrain is sea level)
+check(len(ev) == 4 and all(len(e) == 14 + 3 + 81 + 1 + 2 for e in ev), f"four bursts, 14 fields + a 9 x 9 ground block each (got {len(ev)})")
+check(all(e[14:17] == ["g", "150.0", "9"] and all(h == "0.0" for h in e[17:98]) and e[98] == "1" and e[99:] == ["m", "1" * 81] for e in ev),
+      "ground block: a 9 x 9 grid 150 m apart, the terrain's heights, water at sea level, at every grid point")
 by = {e[10]: e for e in ev}
 check(set(by) == {"SA-6_3M9", "SA5B55", "AIM_120C", "SA2V755"}, f"SAM, SA-10, AIM-120 and SA-2 bursts, names made safe ({sorted(by)})")
 check(not any("MK_82" in l or "AIM_9X" in l for l in evs), "no burst for the bomb's ground impact or the missile that only left the export")
@@ -107,8 +108,8 @@ open(os.path.join(ROOT, "addon", "tests", "data", "lua_events.txt"), "w").write(
 
 # the terrain for test bursts: every 30 frames, the burst grid centred 550 m ahead of the camera (level)
 ter = [d.split() for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXT1")]
-check(len(ter) == 30 and all(len(t) == 3 + 3 + 81 + 1 for t in ter), f"a terrain packet every 30 frames, a 9 x 9 grid each ({len(ter)} in 900 frames)")
-check(all(t[1:6] == ["330.0", "440.0", "g", "150.0", "9"] and all(h == "0.0" for h in t[6:87]) and t[87] == "1" for t in ter),
+check(len(ter) == 30 and all(len(t) == 3 + 3 + 81 + 1 + 2 for t in ter), f"a terrain packet every 30 frames, a 9 x 9 grid each ({len(ter)} in 900 frames)")
+check(all(t[1:6] == ["330.0", "440.0", "g", "150.0", "9"] and all(h == "0.0" for h in t[6:87]) and t[87] == "1" and t[88:] == ["m", "1" * 81] for t in ter),
       "terrain packet: centred 550 m ahead of the camera along its level forward, sea level = water")
 
 
@@ -121,13 +122,29 @@ def grid_ok(cx, cz, f, hs, step=150.0, n=9):
 hill = lambda x, z: 200 + 0.1 * x + 0.05 * z
 _, logs_h, udp_h, evs_h, _ = run(MFX_CORE_ALIVE="1", MFX_HILLY="1")
 ter_h = [d.split() for h, p, d in (u.split("|", 2) for u in udp_h) if d.startswith("MFXT1")]
-check(len(ter_h) == 30 and all(grid_ok(float(t[1]), float(t[2]), hill, t[6:87]) and t[87] == "0" for t in ter_h),
+check(len(ter_h) == 30 and all(grid_ok(float(t[1]), float(t[2]), hill, t[6:87]) and t[87] == "0" and t[89] == "0" * 81 for t in ter_h),
       "hilly terrain packet: the terrain's heights at every grid point, x-major, not water")
 ev_h = [l.split() for l in evs_h]
-check(len(ev_h) == 4 and all(grid_ok(float(e[2]), float(e[4]), hill, e[17:98]) and e[98] == "0" for e in ev_h),
+check(len(ev_h) == 4 and all(grid_ok(float(e[2]), float(e[4]), hill, e[17:98]) and e[98] == "0" and e[100] == "0" * 81 for e in ev_h),
       "hilly burst ground blocks: the terrain's heights round each burst, x-major, not water")
+
+# a shoreline (lead 2026-12-02: splashes on the land were water): DCS's surface type at every grid point - sea below
+# x = 300, land above - and each new surface answer logged once
+def mask_ok(cx, cz, m, step=150.0, n=9):
+    half = (n - 1) / 2
+    return len(m) == n * n and all(m[i * n + j] == ("1" if cx + (i - half) * step < 300 else "0") for i in range(n) for j in range(n))
+
+
+_, logs_s, udp_s, evs_s2, _ = run(MFX_CORE_ALIVE="1", MFX_SHORE="1")
+ter_s = [d.split() for h, p, d in (u.split("|", 2) for u in udp_s) if d.startswith("MFXT1")]
+ev_s = [l.split() for l in evs_s2]
+check(len(ter_s) == 30 and all(mask_ok(float(t[1]), float(t[2]), t[89]) and "0" in t[89] and "1" in t[89] for t in ter_s),
+      "shoreline terrain packet: water at the sea grid points, land at the others")
+check(len(ev_s) == 4 and all(mask_ok(float(e[2]), float(e[4]), e[100]) for e in ev_s), "shoreline burst ground blocks: water mask from DCS's surface type")
+check(sum("terrain surface type seen: string:sea" in l for l in logs_s) == 1 and sum("terrain surface type seen: string:land" in l for l in logs_s) == 1,
+      "each surface type DCS answers is logged once")
 data = os.path.join(ROOT, "addon", "tests", "data")
-open(os.path.join(data, "lua_terrain.txt"), "w").write(" ".join(ter[0]) + "\n" + " ".join(ter_h[0]) + "\n")
+open(os.path.join(data, "lua_terrain.txt"), "w").write(" ".join(ter[0]) + "\n" + " ".join(ter_h[0]) + "\n" + " ".join(ter_s[0]) + "\n")
 
 # ---------------------------------------------------------------- renderer not running / switched off / far away
 _, _, udp_n, evs_n, _ = run()

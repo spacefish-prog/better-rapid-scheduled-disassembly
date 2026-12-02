@@ -124,8 +124,21 @@ struct ShotIn {
 		int n = 0;
 		double step = 0, cx = 0, cz = 0;
 		std::vector<double> h;
-		bool water = false;
+		bool water = false;            // at the centre (and everywhere, without a mask)
+		std::vector<uint8_t> wm;       // optional: water at each grid point (x-major, like h); empty = `water` everywhere
 		bool known() const { return n > 0 && h.size() == size_t(n) * size_t(n); }
+		// is (x, z) water? Over a shoreline the grid points disagree: the nearer side wins (bilinear >= 0.5)
+		bool water_at(double x, double z) const
+		{
+			if (wm.size() != h.size()) return water;
+			if (n == 1 || step <= 0) return wm[0] != 0;
+			const double half = 0.5 * (n - 1);
+			const double fx = std::clamp((x - cx) / step + half, 0.0, double(n - 1)), fz = std::clamp((z - cz) / step + half, 0.0, double(n - 1));
+			const int i = std::min(int(fx), n - 2), j = std::min(int(fz), n - 2);
+			const double a = fx - i, b = fz - j;
+			const double w = (wm[i * n + j] * (1 - b) + wm[i * n + j + 1] * b) * (1 - a) + (wm[(i + 1) * n + j] * (1 - b) + wm[(i + 1) * n + j + 1] * b) * a;
+			return w >= 0.5;
+		}
 		double at(double x, double z) const   // bilinear; past the grid's edge, its edge
 		{
 			if (n == 1 || step <= 0) return h[0];
@@ -138,7 +151,8 @@ struct ShotIn {
 	} ground;
 };
 
-// the optional ground block after an event line's 14 fields: "g step n h(0,0) h(0,1) .. h(n-1,n-1) water"
+// the optional ground block after an event line's 14 fields: "g step n h(0,0) h(0,1) .. h(n-1,n-1) water [m mask]"
+// (mask: n*n characters 0/1, water at each grid point; newer hooks)
 inline bool parse_ground(const char* s, ShotIn::Ground& g)
 {
 	while (*s == ' ' || *s == '\t') s++;
@@ -160,6 +174,16 @@ inline bool parse_ground(const char* s, ShotIn::Ground& g)
 	p = e;
 	const long w = std::strtol(p, &e, 10);
 	g.water = e != p && w == 1;
+	g.wm.clear();
+	p = e;
+	while (*p == ' ' || *p == '\t') p++;
+	if (p[0] == 'm' && (p[1] == ' ' || p[1] == '\t')) {
+		p += 2;
+		while (*p == ' ' || *p == '\t') p++;
+		std::vector<uint8_t> wm;
+		while ((*p == '0' || *p == '1') && wm.size() < size_t(n * n)) wm.push_back(uint8_t(*p++ - '0'));
+		if (wm.size() == size_t(n * n) && !(*p == '0' || *p == '1')) g.wm = std::move(wm);   // a bad mask: the centre flag only
+	}
 	g.n = int(n); g.step = step; g.h = std::move(h);
 	return true;
 }
@@ -236,7 +260,7 @@ struct Shot {
 	std::vector<double> trail_phase;  // 4 per entry
 	// a glowing piece that came down on the ground (ground_hits): when and where, how big (m), how long its dust stays,
 	// and whether it puffs billowing dust (big) or a plain puff
-	struct Hit { double t; V3 p; double r, life; bool big; };
+	struct Hit { double t; V3 p; double r, life; bool big, water = false; };
 	std::vector<Hit> hits;
 	double life_max = 0;              // after this nothing is drawn
 };
@@ -490,8 +514,9 @@ inline void ground_hits(Shot& S, const Json& cfg)
 			}
 			// a faster piece throws up more
 			r *= std::clamp(std::sqrt(speed / std::max(gi["ref_speed_ms"].d(250.0), 1.0)), 0.5, 1.6);
-			const double life = rng.range(G.water ? gi["water_life_s"] : gi["dust_life_s"], 3.0) * (big ? 1.0 : 0.5);
-			if (r > 0.05) S.hits.push_back({th, ph, r, life, big});
+			const bool wet = G.water_at(ph.x, ph.z);   // where it struck: over a shoreline, some on land, some in the water
+			const double life = rng.range(wet ? gi["water_life_s"] : gi["dust_life_s"], 3.0) * (big ? 1.0 : 0.5);
+			if (r > 0.05) S.hits.push_back({th, ph, r, life, big, wet});
 			break;
 		}
 	}
@@ -1114,11 +1139,13 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		const Json& gi = cfg["ground_impact"];
 		static const V3 up3[3] = {V3(1, 0, 0), V3(0, 1, 0), V3(0, 0, 1)};
 		auto arr = [](const Json& a, V3 def) { return a.type == Json::Arr && a.arr.size() >= 3 ? V3(a[0].d(), a[1].d(), a[2].d()) : def; };
-		const bool water = S.in.ground.water;
-		const V3 alb = water ? arr(gi["water_albedo"], V3(0.82, 0.85, 0.88)) : arr(gi["dust_albedo"], V3(0.42, 0.37, 0.30));
+		const V3 alb_w = arr(gi["water_albedo"], V3(0.82, 0.85, 0.88)), alb_d = arr(gi["dust_albedo"], V3(0.42, 0.37, 0.30));
 		const double throw_s = std::max(gi["throw_s"].d(0.12), 1e-3), grow = gi["grow_m_per_s"].d(0.8), rise = gi["rise_m_per_s"].d(0.6);
-		const double dens = gi["density"].d(0.8) * (water ? gi["water_density"].d(0.7) : 1.0), tall = water ? gi["water_height"].d(1.4) : gi["height"].d(0.55);
+		const double dens_d = gi["density"].d(0.8), dens_w = dens_d * gi["water_density"].d(0.7);
+		const double tall_d = gi["height"].d(0.55), tall_w = gi["water_height"].d(1.4);
 		for (auto& h : S.hits) {
+			const V3& alb = h.water ? alb_w : alb_d;   // each splash by where it struck (water spray or dust)
+			const double dens = h.water ? dens_w : dens_d, tall = h.water ? tall_w : tall_d;
 			const double a = age - h.t;
 			// not drawn now (not yet struck / settled): it still holds its puff slots, as blob() would take them - the
 			// renderer caches each puff's colour by slot, and a shifting slot showed another puff's colour (a dark flash

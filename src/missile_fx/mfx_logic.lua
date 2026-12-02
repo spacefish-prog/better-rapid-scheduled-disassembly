@@ -7,9 +7,9 @@
 --   * every ~2 s: where and when the mission is, for the real sun (lead 2026-11-28: at night our smoke was lit like
 --     noon). Same port. "MFXG1 lat lon year month day seconds_of_day utc_offset_h" (mfx_math.hpp parse_geo_packet)
 --   * every ~0.5 s: the terrain ahead of the camera, for the renderer's test bursts. Same port. "MFXT1 cx cz g step n
---     heights.. water" (impacts_sim.hpp parse_terrain_packet; the g block as in an event line, centred on cx cz)
+--     heights.. water m mask" (impacts_sim.hpp parse_terrain_packet; the g block as in an event line, centred on cx cz)
 --   * every missile that bursts in the air: one line appended to mfx_events.txt beside this file,
---     "seq model_t x y z vx vy vz kg a2a weapon wind_x wind_z flight_s [g step n heights.. water]" (addon/src/impacts_sim.hpp
+--     "seq model_t x y z vx vy vz kg a2a weapon wind_x wind_z flight_s [g step n heights.. water m mask]" (addon/src/impacts_sim.hpp
 --     parse_event_line; flight_s = seconds since launch, -1 unknown: a motor still burning can run away after the burst;
 --     the g block = the terrain round the burst, where falling pieces strike the ground) - only
 --     while the renderer's heartbeat (mfx_core_alive.txt) is fresh; otherwise DCS's own explosion is all there is.
@@ -82,24 +82,44 @@ local function terrain_height(x, z)
 	if h == nil and terrain and terrain.GetHeight then h = terrain.GetHeight(x, z) end
 	return h or 0
 end
--- is (x, z) water? The terrain module's surface type when it answers, else "at sea level"
+-- is (x, z) water? The terrain module's surface type when it answers, else "at sea level". Every new answer is logged
+-- once (what DCS really returns, per map), so a shoreline that splashes wrong can be traced
+local WATER_WORDS = {"water", "sea", "lake", "river", "ocean", "shallow"}
 local function terrain_water(x, z)
 	if terrain and terrain.GetSurfaceType then
 		local ok, st = pcall(terrain.GetSurfaceType, x, z)
-		if ok and type(st) == "string" then st = string.lower(st); return st:find("water", 1, true) ~= nil or st:find("sea", 1, true) ~= nil end
+		if ok and st ~= nil then
+			cb.surfaces = cb.surfaces or {}
+			local key = type(st) .. ":" .. tostring(st)
+			if not cb.surfaces[key] and (cb.surfaces_n or 0) < 20 then
+				cb.surfaces[key] = true; cb.surfaces_n = (cb.surfaces_n or 0) + 1
+				L("terrain surface type seen: " .. key)
+			end
+			if type(st) == "string" then
+				st = string.lower(st)
+				for _, w in ipairs(WATER_WORDS) do if st:find(w, 1, true) then return true end end
+				return false
+			end
+		end
 	end
 	return terrain_height(x, z) <= 0.5
 end
--- the ground block of a burst line: "g step n h(0,0) h(0,1) .. h(n-1,n-1) water" (x-major; impacts_sim.hpp parse_ground)
+-- the ground block of a burst line: "g step n h(0,0) h(0,1) .. h(n-1,n-1) water m mask" (x-major; impacts_sim.hpp
+-- parse_ground): water = at the centre (what older renderers read), mask = n*n of 0/1, water at each grid point (lead
+-- 2026-12-02: over a shoreline, splashes on the land were water)
 local function ground_block(x, z)
 	local n, step = math.floor(MFX.ground_grid_n or 0), MFX.ground_grid_m or 0
 	if n < 1 then return "" end
 	n = math.min(n, 9)
-	local half, hs = (n - 1) / 2, {}
+	local half, hs, wm = (n - 1) / 2, {}, {}
 	for i = 0, n - 1 do
-		for j = 0, n - 1 do hs[#hs + 1] = string.format("%.1f", terrain_height(x + (i - half) * step, z + (j - half) * step)) end
+		for j = 0, n - 1 do
+			local px, pz = x + (i - half) * step, z + (j - half) * step
+			hs[#hs + 1] = string.format("%.1f", terrain_height(px, pz))
+			wm[#wm + 1] = terrain_water(px, pz) and "1" or "0"
+		end
 	end
-	return string.format(" g %.1f %d %s %d", step, n, table.concat(hs, " "), terrain_water(x, z) and 1 or 0)
+	return string.format(" g %.1f %d %s %d m %s", step, n, table.concat(hs, " "), terrain_water(x, z) and 1 or 0, table.concat(wm))
 end
 
 -- exported "weapons" that never make a missile air burst: decoys and ejected debris, and ballistic missiles (which
