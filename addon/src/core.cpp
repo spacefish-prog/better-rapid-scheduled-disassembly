@@ -1343,15 +1343,15 @@ extern std::unordered_map<uint64_t, double> g_shot_T_at;
 bool cloud_occlusion_wanted();
 
 // cloud shadow on the smoke (the project lead 2026-12-02: "the smoke isn't shadowed by clouds ... 3 bursts in different
-// light, all illuminated the same"): how much sun the clouds let through at each burst, from the cloud shadow volume
-// DCS lights its own scene with. A 2x2x2 sample at each burst's centre is copied every few frames and read a few
-// frames later, without waiting; the volume's place in the world comes from DCS's view constants the same way.
+// light, all illuminated the same"): how much sun the clouds let through at each burst, from the cloud shadow the
+// game lights its own scene with, sampled at each burst's centre every few frames and read a few frames later,
+// without waiting.
 struct ShadeFrac { float x, y, z; };
 struct ShadeRead { ID3D11Buffer* cb6 = nullptr; UINT cb6_size = 0; ID3D11Buffer* cb = nullptr; UINT cb_size = 0; ID3D11Texture3D* tx = nullptr; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
                    uint64_t frame = 0; bool pending = false, has_tex = false; std::vector<uint64_t> ids; std::vector<ShadeFrac> frac; };
 ShadeRead g_sh[4];
 int g_sh_i = 0;
-// the game's atmosphere for this frame (per-frame constants): haze coefficients, fog layer, whether its cloud shadow volume is on
+// the game's atmosphere for this frame: haze coefficients, fog layer, whether its cloud shadow is on
 struct AtmNow { bool ok = false; double bR[3] = {}, HR = 0, bMs[3] = {}, HM = 0, bMe[3] = {}, g = 0, fog_dens = 0, fog_sig = 0, fog_vis_km = 0, fog_layer = 0, vol_shadow = 0; uint64_t frame = 0; } g_atm;
 const UINT ATM_SLOT = 6, ATM_SIZE_MIN = 304;
 struct ShadeVol { bool ok = false; double origin[3] = {}, scale[3] = {}, off[3] = {}; uint64_t frame = 0; } g_shvol;
@@ -1393,9 +1393,6 @@ void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<uint
 			float f[76];
 			std::memcpy(f, m.pData, sizeof f);
 			ctx->Unmap(rb.cb6, 0);
-			// layout (floats): 31 cloud shadow volume on; 32-34 Rayleigh, 35 its scale height; 36-38 Mie scatter, 39 its
-			// scale height; 40-42 Mie extinction, 43 Mie g; 66 fog density factor, 67 fog extinction, 69 fog visibility km,
-			// 70 fog layer height
 			AtmNow a;
 			a.vol_shadow = f[31];
 			for (int k = 0; k < 3; k++) { a.bR[k] = f[32 + k]; a.bMs[k] = f[36 + k]; a.bMe[k] = f[40 + k]; }
@@ -2723,10 +2720,10 @@ void write_status()
 		              (unsigned long long)(g_probe_frame == ~0ull ? 0 : g_probe_frame));
 		s += b; s += tl.empty() ? " -" : tl; s += "\n";
 	}
-	{   // cloud shadow: is DCS's shadow volume found, and each burst's share of the sun
+	{   // cloud shadow: found, and each burst's share of the sun
 		std::string tl;
 		for (auto& [id, T] : g_shot_sun) { char t[32]; std::snprintf(t, sizeof t, " #%llu=%.2f", (unsigned long long)id, T); tl += t; }
-		std::snprintf(b, sizeof b, "atmosphere: %s; Rayleigh %.5f %.5f %.5f H %.3f; Mie sca %.5f ext %.5f H %.3f g %.2f; fog density %.3f sigma %.3f vis %.2f km layer %.0f; cloud shadow volume in the game %s\n",
+		std::snprintf(b, sizeof b, "atmosphere: %s; Rayleigh %.5f %.5f %.5f H %.3f; Mie sca %.5f ext %.5f H %.3f g %.2f; fog density %.3f sigma %.3f vis %.2f km layer %.0f; cloud shadow in the game %s\n",
 		              g_atm.ok ? "read" : "not read (yet)", g_atm.bR[0], g_atm.bR[1], g_atm.bR[2], g_atm.HR, g_atm.bMs[0], g_atm.bMe[0], g_atm.HM, g_atm.g,
 		              g_atm.fog_dens, g_atm.fog_sig, g_atm.fog_vis_km, g_atm.fog_layer, g_atm.vol_shadow > 0.5 ? "on" : "off");
 		s += b;
