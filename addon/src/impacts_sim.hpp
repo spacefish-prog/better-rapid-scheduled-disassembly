@@ -1092,6 +1092,31 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		}
 	};
 
+	// pieces that came down on the ground (ground_hits): a small puff of dust where it struck (no flash) - wider than tall, thrown up quickly, rising a little, spreading, drifting with the wind and
+	// settling away; over water a whiter, taller spray. Big pieces (chunks, the runaway motor) billow; sparks just puff
+	// drawn FIRST: its puff slots (the renderer's per-puff colour cache) then start at 0 and never move, however many
+	// puffs the rest of the burst has at this age
+	if (!S.hits.empty()) {
+		const Json& gi = cfg["ground_impact"];
+		static const V3 up3[3] = {V3(1, 0, 0), V3(0, 1, 0), V3(0, 0, 1)};
+		auto arr = [](const Json& a, V3 def) { return a.type == Json::Arr && a.arr.size() >= 3 ? V3(a[0].d(), a[1].d(), a[2].d()) : def; };
+		const bool water = S.in.ground.water;
+		const V3 alb = water ? arr(gi["water_albedo"], V3(0.82, 0.85, 0.88)) : arr(gi["dust_albedo"], V3(0.42, 0.37, 0.30));
+		const double throw_s = std::max(gi["throw_s"].d(0.12), 1e-3), grow = gi["grow_m_per_s"].d(0.8), rise = gi["rise_m_per_s"].d(0.6);
+		const double dens = gi["density"].d(0.8) * (water ? gi["water_density"].d(0.7) : 1.0), tall = water ? gi["water_height"].d(1.4) : gi["height"].d(0.55);
+		for (auto& h : S.hits) {
+			const double a = age - h.t;
+			// not drawn now (not yet struck / settled): it still holds its puff slots, as blob() would take them - the
+			// renderer caches each puff's colour by slot, and a shifting slot showed another puff's colour (a dark flash
+			// slot or a shadowed one: small splashes over water looked like dirt, lead 2026-12-02)
+			if (a < 0 || a > h.life) { counter += (h.big && K > 1) ? size_t(std::min(int(std::lround(K * 0.5)), 64)) : 1; continue; }
+			const double r = h.r * (0.3 + 0.7 * (1.0 - std::exp(-a / throw_s))) + grow * S.slow(a), sy = r * tall;
+			const double rho = dens * h.r * h.r * h.r / (r * r * std::max(sy, 0.05)) * S.fade(a / h.life);
+			const V3 c = h.p + V3(0, 0.75 * sy + rise * S.slow(a), 0) + S.in.wind * a;
+			blob(c, up3, V3(r, sy, r), rho, alb, {}, h.big, 0.5);   // k_mul 0.5: the slot count reserved above
+		}
+	}
+
 	// continuous-rod ring
 	std::vector<const Piece*> rods;
 	for (auto& pc : S.pieces) if (pc.kind == Piece::Rod) rods.push_back(&pc);
@@ -1359,26 +1384,6 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			blob(c, ax3, V3(rr * (1 - 0.4 * k), rr * (1 - 0.4 * k), Lc * 0.5 / std::sqrt(double(n_sl))),
 			     co.rho * std::pow(1 - k_age, 1.5) * (1 - hot) / n_sl, soot_aged,
 			     (WHITE * hot + HOT * (1 - hot)) * (co.glow * std::pow(hot, 1.5) / n_sl));
-		}
-	}
-
-	// pieces that came down on the ground (ground_hits): a small puff of dust where it struck (no flash) - wider than tall, thrown up quickly, rising a little, spreading, drifting with the wind and
-	// settling away; over water a whiter, taller spray. Big pieces (chunks, the runaway motor) billow; sparks just puff
-	if (!S.hits.empty()) {
-		const Json& gi = cfg["ground_impact"];
-		static const V3 up3[3] = {V3(1, 0, 0), V3(0, 1, 0), V3(0, 0, 1)};
-		auto arr = [](const Json& a, V3 def) { return a.type == Json::Arr && a.arr.size() >= 3 ? V3(a[0].d(), a[1].d(), a[2].d()) : def; };
-		const bool water = S.in.ground.water;
-		const V3 alb = water ? arr(gi["water_albedo"], V3(0.82, 0.85, 0.88)) : arr(gi["dust_albedo"], V3(0.42, 0.37, 0.30));
-		const double throw_s = std::max(gi["throw_s"].d(0.12), 1e-3), grow = gi["grow_m_per_s"].d(0.8), rise = gi["rise_m_per_s"].d(0.6);
-		const double dens = gi["density"].d(0.8) * (water ? gi["water_density"].d(0.7) : 1.0), tall = water ? gi["water_height"].d(1.4) : gi["height"].d(0.55);
-		for (auto& h : S.hits) {
-			const double a = age - h.t;
-			if (a < 0 || a > h.life) continue;
-			const double r = h.r * (0.3 + 0.7 * (1.0 - std::exp(-a / throw_s))) + grow * S.slow(a), sy = r * tall;
-			const double rho = dens * h.r * h.r * h.r / (r * r * std::max(sy, 0.05)) * S.fade(a / h.life);
-			const V3 c = h.p + V3(0, 0.75 * sy + rise * S.slow(a), 0) + S.in.wind * a;
-			blob(c, up3, V3(r, sy, r), rho, alb, {}, h.big, 0.5);
 		}
 	}
 

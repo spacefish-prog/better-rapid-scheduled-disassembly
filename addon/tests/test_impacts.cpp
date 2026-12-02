@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 using namespace mfx;
@@ -989,6 +990,28 @@ int main(int argc, char** argv)
 			Cam c{};
 			CHECK(parse_cam_packet("MFXC1 3 1 0 2000 0 1 0 0 0 1 0 0 0 1 123.5", c, sq) && c.has_ground && c.ground == 123.5, "camera packet's ground");
 			CHECK(parse_cam_packet("MFXC1 3 1 0 2000 0 1 0 0 0 1 0 0 0 1", c, sq) && !c.has_ground, "camera packet with no ground");
+		}
+		{   // splash puffs keep their colour-cache slot for life (lead 2026-12-02: small water splashes looked like dirt -
+			// a splash starting or settling shifted the others' slots onto other puffs' cached colours, e.g. the flash's black)
+			ShotIn in; in.weapon = "SA5B55"; in.kg = 133; in.pos = V3(0, 80, 0); in.vel = V3(400, -50, 0); in.seed = 11;
+			in.ground.n = 1; in.ground.h = {0}; in.ground.water = true;
+			Shot S = simulate(in, cfg);
+			const Json& wj = cfg["ground_impact"]["water_albedo"];
+			const V3 wa(wj[0].d(), wj[1].d(), wj[2].d());
+			std::map<uint32_t, V3> first;   // slot -> where its puff was first seen (less the wind drift)
+			int moved = 0, drawn = 0;
+			for (double age = 0; age < S.life_max; age += 0.01) {
+				Prims P = primitives(S, age, cfg, 0);
+				for (auto& b : P.blobs) {
+					if (len(b.alb - wa) > 1e-9 || b.seed >= 0) continue;   // the small (smooth) splashes; a big one's billows spread
+					drawn++;
+					const V3 at = b.c - S.in.wind * age;
+					auto it = first.find(b.slot);
+					if (it == first.end()) first[b.slot] = at;
+					else if (std::fabs(it->second.x - at.x) + std::fabs(it->second.z - at.z) > 0.5) moved++;
+				}
+			}
+			CHECK(drawn > 100 && moved == 0, "small splash puffs: %d draws, %d took another puff's slot", drawn, moved);
 		}
 		std::printf("ground impacts: %d over 10 low SA-10 bursts (cap %zu each)\n", n_hits, cap);
 	}
