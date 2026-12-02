@@ -85,6 +85,9 @@ struct LiveSun { bool ok = false; double el = 0, az = 0; mfx::Geo g; uint64_t ti
 // sky light follows DCS's atmosphere at dusk and dawn (lead 2026-11-28: "twilight values ... look overly black now as we
 // don't model the atmosphere the same as DCS does")
 struct LiveSky { bool ok = false; double r = 0, g = 0, b = 0; int n = 0; uint64_t tick = 0; } g_sky;
+// the terrain ahead of the camera, from the hook (MFXT1, ~every 0.5 s): where test bursts strike the ground
+mfx::ShotIn::Ground g_test_ground;
+uint64_t g_test_ground_tick = 0;
 void udp_drain()
 {
 	const uint64_t f = g_frame_for_udp();
@@ -108,11 +111,20 @@ void udp_drain()
 		}
 	}
 	if (g_udp == INVALID_SOCKET) return;
-	char buf[512];
+	char buf[2048];   // the terrain packet: a 9 x 9 grid, ~600 bytes
 	for (int i = 0; i < 512; i++) {
 		int n = recvfrom(g_udp, buf, int(sizeof buf) - 1, 0, nullptr, nullptr);
 		if (n <= 0) break;
 		buf[n] = 0;
+		if (std::strncmp(buf, "MFXT1 ", 6) == 0) {
+			mfx::ShotIn::Ground g;
+			if (mfx::parse_terrain_packet(buf, g)) {
+				if (!g_test_ground.known()) logf("test bursts: terrain from the hook (%d x %d, %.0f m apart)", g.n, g.n, g.step);
+				g_test_ground = std::move(g);
+				g_test_ground_tick = GetTickCount64();
+			}
+			continue;
+		}
 		if (std::strncmp(buf, "MFXG1 ", 6) == 0) {
 			mfx::Geo g;
 			if (mfx::parse_geo_packet(buf, g)) {
@@ -925,11 +937,16 @@ void impacts_trigger(const char* spec, bool classic = false)
 	in.kg = kg;
 	in.weapon = weapon;
 	// the ground: the hook's terrain height under the camera, taken as flat round the burst (a test burst near the
-	// ground shows pieces striking it); "noground" = none. Water as the hook decides it when the terrain cannot say:
-	// at sea level (the camera packet carries only the height) - test splashes over the sea were dust (lead 2026-12-02)
-	if (g_cam.has_ground && !(spec && std::strstr(spec, "noground"))) {
-		in.ground.n = 1; in.ground.h = {g_cam.ground}; in.ground.cx = in.pos.x; in.ground.cz = in.pos.z;
-		in.ground.water = g_cam.ground <= 0.5;
+	// ground shows pieces striking it); "noground" = none. Better: the hook's terrain grid ahead of the camera, when a
+	// fresh one has come (lead 2026-12-02: on hills a flat plane under the camera did not work). Water, with only the
+	// height under the camera: at sea level, as the hook decides it when the terrain cannot say
+	if (!(spec && std::strstr(spec, "noground"))) {
+		if (g_test_ground.known() && GetTickCount64() - g_test_ground_tick < 3000) {
+			in.ground = g_test_ground;
+		} else if (g_cam.has_ground) {
+			in.ground.n = 1; in.ground.h = {g_cam.ground}; in.ground.cx = in.pos.x; in.ground.cz = in.pos.z;
+			in.ground.water = g_cam.ground <= 0.5;
+		}
 	}
 	// optional words after the numbers: "flight=S" seconds since launch (a test burst otherwise has none: no runaway
 	// motor), "runaway" = the runaway motor always when it can happen, "norunaway" = never

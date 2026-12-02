@@ -585,8 +585,8 @@ int main(int argc, char** argv)
 			else CHECK(ei.flight_s == -1, "%s: already flying when the hook started, launch time must be unknown (%.2f)", ei.weapon.c_str(), ei.flight_s);
 			if (ei.weapon == "SA-6_3M9") CHECK(X.key == "SA-6" && X.kg_drawn == 59 && ei.a2a_hint == 0, "SA-6 event -> %s %.0f kg", X.key.c_str(), X.kg_drawn);
 			CHECK(!X.pieces.empty() && X.life_max > 1, "event shot %s draws nothing", ei.weapon.c_str());
-			// the hook's ground block reaches the sim: 5 x 5, 400 m apart, centred on the burst, sea level (water)
-			CHECK(ei.ground.known() && ei.ground.n == 5 && ei.ground.step == 400 && ei.ground.water && ei.ground.cx == ei.pos.x &&
+			// the hook's ground block reaches the sim: 9 x 9, 150 m apart, centred on the burst, sea level (water)
+			CHECK(ei.ground.known() && ei.ground.n == 9 && ei.ground.step == 150 && ei.ground.water && ei.ground.cx == ei.pos.x &&
 			      ei.ground.cz == ei.pos.z && ei.ground.at(ei.pos.x, ei.pos.z) == 0, "%s: the hook's ground block did not arrive", ei.weapon.c_str());
 		}
 		CHECK(parsed == 4, "parsed %d of the 4 Lua events", parsed);
@@ -627,6 +627,32 @@ int main(int argc, char** argv)
 		CHECK(!parse_cam_packet("MFXC1 1 2 3", junk, sq) && !parse_cam_packet("MFXC1 1 nan 0 0 0 0 0 0 0 0 0 0 0 0", junk, sq),
 		      "short or non-finite camera packets must be rejected");
 		std::printf("camera packets: %d parsed\n", parsed);
+	}
+
+	// cross-language seam: the REAL hook's terrain packets for test bursts (tests/check.py: line 1 sea level, line 2 a
+	// sloped plane 200 + 0.1 x + 0.05 z) parse into a grid that gives the terrain's height anywhere on it
+	{
+		std::string ts = slurp((std::string(root) + "/addon/tests/data/lua_terrain.txt").c_str());
+		const size_t nl = ts.find('\n');
+		CHECK(nl != std::string::npos, "addon/tests/data/lua_terrain.txt missing (python3 tests/check.py)");
+		if (nl != std::string::npos) {
+			ShotIn::Ground sea, hill;
+			CHECK(parse_terrain_packet(ts.substr(0, nl).c_str(), sea) && sea.known() && sea.n == 9 && sea.step == 150 && sea.water &&
+			      sea.cx == 330 && sea.cz == 440 && sea.at(330, 440) == 0, "sea-level terrain packet decoded wrong");
+			const bool ok = parse_terrain_packet(ts.substr(nl + 1).c_str(), hill) && hill.known() && !hill.water;
+			CHECK(ok, "hilly terrain packet not parsed");
+			double worst = 0;
+			Rng r(5);
+			for (int i = 0; ok && i < 2000; i++) {
+				const double x = hill.cx + r.uni(-600, 600), z = hill.cz + r.uni(-600, 600);
+				worst = std::max(worst, std::fabs(hill.at(x, z) - (200 + 0.1 * x + 0.05 * z)));
+			}
+			CHECK(worst < 0.1, "hilly terrain packet: height off by %.2f m somewhere on the grid", worst);
+			ShotIn::Ground junk;
+			CHECK(!parse_terrain_packet("MFXT1 1 2", junk) && !parse_terrain_packet("MFXT1 1 2 g 150 3 1 2", junk) &&
+			      !parse_terrain_packet("MFXC1 1 2 g 0 1 0 1", junk), "short or foreign terrain packets must be rejected");
+			std::printf("terrain packets: sea level and hills, worst height error %.3f m\n", worst);
+		}
 	}
 
 	{   // the real sun (lead 2026-11-28: at night our smoke was lit like noon) - solar position against known cases

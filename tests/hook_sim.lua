@@ -71,7 +71,8 @@ local OBJ = {}
 local CAM = {p = {x = os.getenv("MFX_CAM_FAR") and 200000 or 0, y = 2000, z = 0},
 	x = {x = 0.6, y = 0.0, z = 0.8}, y = {x = 0, y = 1, z = 0}, z = {x = -0.8, y = 0, z = 0.6}}
 Export = {
-	LoGetAltitude = function() return 0 end,
+	-- MFX_HILLY: a sloped plane, different along x and z (a transposed grid shows), well above sea level
+	LoGetAltitude = os.getenv("MFX_HILLY") and function(x, z) return 200 + 0.1 * x + 0.05 * z end or function() return 0 end,
 	LoGetCameraPosition = function() return CAM end,
 	LoGetWorldObjects = function() return OBJ end,
 	LoLoCoordinatesToGeoCoordinates = function(x, z) return {latitude = 42.25, longitude = 41.75} end,

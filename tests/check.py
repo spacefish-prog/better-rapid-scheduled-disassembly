@@ -77,10 +77,10 @@ open(os.path.join(ROOT, "addon", "tests", "data", "lua_geo.txt"), "w").write("\n
 
 # bursts: the four missile air bursts, nothing for the bomb or for the missile that only left the export
 ev = [l.split() for l in evs]
-# 14 fields, then the ground block: "g 400.0 5" + 25 terrain heights + the water flag (the harness's terrain is sea level)
-check(len(ev) == 4 and all(len(e) == 14 + 3 + 25 + 1 for e in ev), f"four bursts, 14 fields + a 5 x 5 ground block each (got {len(ev)})")
-check(all(e[14:17] == ["g", "400.0", "5"] and all(h == "0.0" for h in e[17:42]) and e[42] == "1" for e in ev),
-      "ground block: a 5 x 5 grid 400 m apart, the terrain's heights, water at sea level")
+# 14 fields, then the ground block: "g 150.0 9" + 81 terrain heights + the water flag (the harness's terrain is sea level)
+check(len(ev) == 4 and all(len(e) == 14 + 3 + 81 + 1 for e in ev), f"four bursts, 14 fields + a 9 x 9 ground block each (got {len(ev)})")
+check(all(e[14:17] == ["g", "150.0", "9"] and all(h == "0.0" for h in e[17:98]) and e[98] == "1" for e in ev),
+      "ground block: a 9 x 9 grid 150 m apart, the terrain's heights, water at sea level")
 by = {e[10]: e for e in ev}
 check(set(by) == {"SA-6_3M9", "SA5B55", "AIM_120C", "SA2V755"}, f"SAM, SA-10, AIM-120 and SA-2 bursts, names made safe ({sorted(by)})")
 check(not any("MK_82" in l or "AIM_9X" in l for l in evs), "no burst for the bomb's ground impact or the missile that only left the export")
@@ -104,6 +104,30 @@ if len(by) == 4:
     check(all(abs(float(e[11]) - meta["wind"][0]) < 0.01 and abs(float(e[12]) - meta["wind"][1]) < 0.01 for e in ev),
           "every burst carries the mission wind")
 open(os.path.join(ROOT, "addon", "tests", "data", "lua_events.txt"), "w").write("\n".join(evs) + "\n")
+
+# the terrain for test bursts: every 30 frames, the burst grid centred 550 m ahead of the camera (level)
+ter = [d.split() for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXT1")]
+check(len(ter) == 30 and all(len(t) == 3 + 3 + 81 + 1 for t in ter), f"a terrain packet every 30 frames, a 9 x 9 grid each ({len(ter)} in 900 frames)")
+check(all(t[1:6] == ["330.0", "440.0", "g", "150.0", "9"] and all(h == "0.0" for h in t[6:87]) and t[87] == "1" for t in ter),
+      "terrain packet: centred 550 m ahead of the camera along its level forward, sea level = water")
+
+
+def grid_ok(cx, cz, f, hs, step=150.0, n=9):
+    half = (n - 1) / 2
+    return all(abs(float(hs[i * n + j]) - f(cx + (i - half) * step, cz + (j - half) * step)) < 0.06 for i in range(n) for j in range(n))
+
+
+# hilly terrain: the grids carry the terrain's real heights, x-major, and no water off sea level
+hill = lambda x, z: 200 + 0.1 * x + 0.05 * z
+_, logs_h, udp_h, evs_h, _ = run(MFX_CORE_ALIVE="1", MFX_HILLY="1")
+ter_h = [d.split() for h, p, d in (u.split("|", 2) for u in udp_h) if d.startswith("MFXT1")]
+check(len(ter_h) == 30 and all(grid_ok(float(t[1]), float(t[2]), hill, t[6:87]) and t[87] == "0" for t in ter_h),
+      "hilly terrain packet: the terrain's heights at every grid point, x-major, not water")
+ev_h = [l.split() for l in evs_h]
+check(len(ev_h) == 4 and all(grid_ok(float(e[2]), float(e[4]), hill, e[17:98]) and e[98] == "0" for e in ev_h),
+      "hilly burst ground blocks: the terrain's heights round each burst, x-major, not water")
+data = os.path.join(ROOT, "addon", "tests", "data")
+open(os.path.join(data, "lua_terrain.txt"), "w").write(" ".join(ter[0]) + "\n" + " ".join(ter_h[0]) + "\n")
 
 # ---------------------------------------------------------------- renderer not running / switched off / far away
 _, _, udp_n, evs_n, _ = run()

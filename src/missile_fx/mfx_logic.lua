@@ -6,6 +6,8 @@
 --     DCS). Format: "MFXC1 seq model_t px py pz fx fy fz ux uy uz rx ry rz ground" (addon/src/mfx_math.hpp parse_cam_packet)
 --   * every ~2 s: where and when the mission is, for the real sun (lead 2026-11-28: at night our smoke was lit like
 --     noon). Same port. "MFXG1 lat lon year month day seconds_of_day utc_offset_h" (mfx_math.hpp parse_geo_packet)
+--   * every ~0.5 s: the terrain ahead of the camera, for the renderer's test bursts. Same port. "MFXT1 cx cz g step n
+--     heights.. water" (impacts_sim.hpp parse_terrain_packet; the g block as in an event line, centred on cx cz)
 --   * every missile that bursts in the air: one line appended to mfx_events.txt beside this file,
 --     "seq model_t x y z vx vy vz kg a2a weapon wind_x wind_z flight_s [g step n heights.. water]" (addon/src/impacts_sim.hpp
 --     parse_event_line; flight_s = seconds since launch, -1 unknown: a motor still burning can run away after the burst;
@@ -26,8 +28,14 @@ local MFX = {
 	-- (the renderer applies the air-to-air factor itself)
 	fallback_kg_a2a = 3, fallback_kg = 50,
 	-- the ground round each burst, for pieces that come down on it (a small impact where they strike): an n x n grid of
-	-- terrain heights, step metres apart, centred on the burst. 0 = send no ground (nothing strikes it)
-	ground_grid_n = 5, ground_grid_m = 400,
+	-- terrain heights, step metres apart, centred on the burst (at most 9). 0 = send no ground (nothing strikes it).
+	-- Most pieces land within ~300 m, a few out to ~1.2 km: 9 x 150 m follows hills and gullies over +-600 m (lead
+	-- 2026-12-02: hills did not work); past the grid the edge height. 81 height lookups once per burst
+	ground_grid_n = 9, ground_grid_m = 150,
+	-- test bursts (Ctrl+Alt+Shift+F1..F11, 450..650 m ahead of the camera): the same grid, centred test_ground_ahead_m
+	-- ahead of the camera (level), sent every test_ground_frames simulation frames ("MFXT1 cx cz g ..."). 0 = off
+	-- (test bursts then take the height under the camera as flat)
+	test_ground_ahead_m = 550, test_ground_frames = 30,
 	-- the mission clock's offset from UTC by map (hours), for the sun's position. The maps' real local standard time -
 	-- not checked against DCS for every map (the renderer logs the sun it works out: "sun: elevation ..." in mfx.log).
 	-- A map not listed uses its longitude / 15.
@@ -213,6 +221,21 @@ local function send_camera(c, t)
 	pcall(u.sendto, u, string.format("MFXC1 %d %.4f %.3f %.3f %.3f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.7f %.1f", cb.cam_seq, t,
 		c.p.x, c.p.y, c.p.z, c.x.x, c.x.y, c.x.z, c.y.x, c.y.y, c.y.z, c.z.x, c.z.y, c.z.z, terrain_height(c.p.x, c.p.z)), "127.0.0.1", MFX.cam_port)
 end
+-- the terrain where test bursts go off (the renderer makes those itself, the hook never sees them): the burst grid,
+-- centred ahead of the camera, refreshed every test_ground_frames frames
+local function send_test_ground(c)
+	local ahead = MFX.test_ground_ahead_m or 0
+	if ahead <= 0 then return end
+	local fx, fz = c.x.x, c.x.z
+	local fl = math.sqrt(fx * fx + fz * fz)
+	if fl > 0.1 then fx, fz = fx / fl, fz / fl else fx, fz = 0, 0 end   -- looking straight down: under the camera
+	local x, z = c.p.x + fx * ahead, c.p.z + fz * ahead
+	local g = ground_block(x, z)
+	if g == "" then return end
+	local u = udp()
+	if not u then return end
+	pcall(u.sendto, u, string.format("MFXT1 %.1f %.1f%s", x, z, g), "127.0.0.1", MFX.cam_port)
+end
 -- the mission's date / start time / map, read once per mission (DCS.getCurrentMission copies the whole mission table)
 local function mission_clock()
 	if cb.mis == nil then
@@ -351,6 +374,8 @@ function cb.onSimulationFrame()
 		local t = DCS.getModelTime()
 		send_camera(cam, t)
 		if cb.frame % 120 == 2 then send_geo(cam, t) end
+		local tg = math.floor(MFX.test_ground_frames or 0)
+		if tg > 0 and cb.frame % tg == 1 then send_test_ground(cam) end
 		track_missiles(t, cam)
 	end)
 	if not ok and not cb.err_logged then cb.err_logged = true; L("frame error: " .. tostring(err)) end

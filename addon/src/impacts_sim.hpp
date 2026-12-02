@@ -164,6 +164,20 @@ inline bool parse_ground(const char* s, ShotIn::Ground& g)
 	return true;
 }
 
+// the hook's terrain ahead of the camera, for test bursts (mfx_logic.lua send_test_ground, ~every 0.5 s on the camera
+// port): "MFXT1 cx cz g step n h(0,0) .. h(n-1,n-1) water" - the event line's ground block, centred on (cx, cz)
+inline bool parse_terrain_packet(const char* s, ShotIn::Ground& g)
+{
+	double cx, cz;
+	int off = -1;
+	if (std::sscanf(s, "MFXT1 %lf %lf%n", &cx, &cz, &off) != 2 || off <= 0 || !std::isfinite(cx) || !std::isfinite(cz)) return false;
+	ShotIn::Ground t;
+	if (!parse_ground(s + off, t)) return false;
+	t.cx = cx; t.cz = cz;
+	g = std::move(t);
+	return true;
+}
+
 // one line of mfx_events.txt as mfx_logic.lua writes it: "seq model_t x y z vx vy vz kg a2a weapon [wind_x wind_z [flight_s]]"
 inline bool parse_event_line(const char* line, ShotIn& in, double& t, unsigned long long& seq)
 {
