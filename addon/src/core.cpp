@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -40,7 +41,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 84 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 85 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -185,6 +186,21 @@ struct Cand { uint32_t hits = 0; int lay = -1; int perm = -1; float vfov = 0, ne
 std::map<CandKey, Cand> g_cands;
 int g_learn_left = LEARN_FRAMES;
 int g_learn_round = 0;
+// learning back-off (a player's 4K multiplayer flight, 2026-12-02: the camera was never found, and a failed round
+// restarted at once, so every constant-buffer write DCS made was scanned for the whole flight): after LEARN_FAILS_MAX
+// failed rounds in a row the next round waits LEARN_BACKOFF_S; the hook's camera coming back after a gap (a mission
+// load) clears it
+constexpr int LEARN_FAILS_MAX = 3;
+constexpr double LEARN_BACKOFF_S = 60.0;
+int g_learn_fails = 0;
+uint64_t g_learn_wait_until = 0;   // GetTickCount64() before which no new round starts (0 = none)
+// diagnostics (config "diag_every_s" > 0): time in our constant-buffer hooks (lock wait included) and frame times
+std::atomic<int64_t> g_diag_buf_ticks{0}, g_diag_buf_calls{0};
+struct DiagTimer {
+	LARGE_INTEGER t0;
+	DiagTimer() { QueryPerformanceCounter(&t0); }
+	~DiagTimer() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); g_diag_buf_ticks += t1.QuadPart - t0.QuadPart; g_diag_buf_calls++; }
+};
 
 // Watched matrix locations. DCS keeps the main projection and the main view rotation in DIFFERENT buffers, and the
 // projection's buffer is rewritten many times per frame by cockpit-display / mirror passes (seen live 2026-11-24).
@@ -820,6 +836,7 @@ std::string shot_label(const mfx::Json& cfg, const std::string& weapon)
 uint64_t g_shot_seed = 0;
 bool g_imp_off = false, g_imp_debug = false;
 double g_imp_ms = 0;
+double g_diag_imp_sum = 0;   // our drawing time summed over the diagnostics window (frames that drew)
 double g_imp_stage[5] = {};   // of g_imp_ms: shapes, lighting, tiles, shader check, upload + draw
 double g_win_frame_ms = 0, g_win_cpu_ms = 0;   // worst frame interval / our worst CPU time since the last perf line
 // DCS's memory (private bytes, GB): logged so a leak - ours or anyone's - shows as a climb over a session
@@ -1764,6 +1781,7 @@ bool impacts_frame(int stage)
 	QueryPerformanceCounter(&t1);
 	g_imp_ms = 1000.0 * double(t1.QuadPart - t0.QuadPart) / double(g_qpf.QuadPart);
 	g_win_cpu_ms = std::max(g_win_cpu_ms, g_imp_ms);
+	g_diag_imp_sum += g_imp_ms;
 	{
 		auto st = [&](const LARGE_INTEGER& a, const LARGE_INTEGER& b) { return 1000.0 * double(b.QuadPart - a.QuadPart) / double(g_qpf.QuadPart); };
 		g_imp_stage[0] = st(t0, tp); g_imp_stage[1] = st(tp, tl); g_imp_stage[2] = st(tl, tb); g_imp_stage[3] = st(tb, te); g_imp_stage[4] = st(te, t1);
@@ -2510,7 +2528,10 @@ void on_buffer_bytes(uint64_t res, const unsigned char* src, uint64_t off, uint6
 	const bool learning = g_learn_left > 0 && g_cam_ok;
 	if (!learning && !watched(res)) return;
 	n = std::min<uint64_t>(n, MAX_CB);
-	std::vector<unsigned char> local(src, src + n);  // one sequential read of (possibly write-combined) memory
+	// one sequential read of (possibly write-combined) memory, into a buffer kept between calls (no allocation per
+	// write: DCS writes thousands of constant buffers a frame)
+	static std::vector<unsigned char> local;
+	local.assign(src, src + n);
 	if (learning) scan_learn(res, local.data(), off, n);
 	bool any = false;
 	for (auto& cb : g_cambufs) {
@@ -2541,7 +2562,7 @@ void on_buffer_bytes(uint64_t res, const unsigned char* src, uint64_t off, uint6
 		}
 		if (match) { ms.ok = true; ms.res = res; ms.off = rel_off; ms.bytes = local; }
 	}
-	if (any && g_snaps.size() < 16) g_snaps.push_back({res, g_snap_order++, std::move(local)});
+	if (any && g_snaps.size() < 16) g_snaps.push_back({res, g_snap_order++, local});
 }
 
 void finish_learning()
@@ -2580,8 +2601,15 @@ void finish_learning()
 		}
 		for (auto& c : g_cambufs)
 			logf("watching %s %llx+%u (lay %d perm %d, %u hits)", c.kind ? "view" : "proj", (unsigned long long)c.res, c.off, c.lay, c.perm, c.hits);
+		g_learn_fails = 0;
 	} else {
-		if (g_learn_round % 60 == 0) logf("no camera buffer found this round - relearning in %d frames (logged every 60th round)", RELEARN_AFTER);
+		g_learn_fails++;
+		if (g_learn_fails >= LEARN_FAILS_MAX) {
+			g_learn_wait_until = GetTickCount64() + uint64_t(LEARN_BACKOFF_S * 1000.0);
+			if (g_learn_fails == LEARN_FAILS_MAX || g_learn_round % 60 == 0)
+				logf("no camera buffer found in %d rounds - next try in %.0f s (no effects until then)", g_learn_fails, LEARN_BACKOFF_S);
+		}
+		else if (g_learn_round % 60 == 0) logf("no camera buffer found this round - relearning (logged every 60th round)");
 	}
 	g_cands.clear();
 	g_st = Stats{};
@@ -2860,6 +2888,7 @@ void c_destroy_swapchain(swapchain*, bool) {}
 void c_map(device*, resource r, uint64_t off, uint64_t size, map_access, void** data)
 {
 	if (!data || !*data) return;
+	DiagTimer dt;
 	std::lock_guard<std::mutex> lk(g_mx);
 	if (!(g_learn_left > 0 && g_cam_ok) && !watched(r.handle)) return;
 	uint64_t total = 0;
@@ -2872,6 +2901,7 @@ void c_map(device*, resource r, uint64_t off, uint64_t size, map_access, void** 
 
 void c_unmap(device*, resource r)
 {
+	DiagTimer dt;
 	std::lock_guard<std::mutex> lk(g_mx);
 	auto it = g_mapped.find(r.handle);
 	if (it == g_mapped.end()) return;
@@ -2882,6 +2912,7 @@ void c_unmap(device*, resource r)
 
 void c_update(const void* data, resource r, uint64_t off, uint64_t size)
 {
+	DiagTimer dt;
 	std::lock_guard<std::mutex> lk(g_mx);
 	if (!(g_learn_left > 0 && g_cam_ok) && !watched(r.handle)) return;
 	uint64_t total = 0;
@@ -2945,6 +2976,35 @@ void c_present(command_queue* queue, swapchain* sc)
 		}
 		prev = q;
 		g_spawned_this_frame = 0;
+		{   // diagnostics: once every diag_every_s (config; 0 = off), even with nothing drawn
+			static LARGE_INTEGER win0{};
+			static int64_t buf_t0 = 0, buf_c0 = 0, frames = 0, frame_buf_prev = 0;
+			static double worst_ms = 0, worst_buf_ms = 0;
+			const double every = g_icfg_ok ? g_icfg["diag_every_s"].d(0) : 0;
+			const int64_t bt = g_diag_buf_ticks.load(), bc = g_diag_buf_calls.load();
+			if (every > 0 && g_qpf.QuadPart) {
+				if (!win0.QuadPart) { win0 = q; buf_t0 = bt; buf_c0 = bc; frame_buf_prev = bt; }
+				else {
+					frames++;
+					const double fb = 1000.0 * double(bt - frame_buf_prev) / double(g_qpf.QuadPart);
+					worst_buf_ms = std::max(worst_buf_ms, fb);
+					frame_buf_prev = bt;
+					const double win_s = double(q.QuadPart - win0.QuadPart) / double(g_qpf.QuadPart);
+					static LARGE_INTEGER pf{};
+					if (pf.QuadPart) worst_ms = std::max(worst_ms, 1000.0 * double(q.QuadPart - pf.QuadPart) / double(g_qpf.QuadPart));
+					pf = q;
+					if (win_s >= every && frames > 0) {
+						const double buf_ms = 1000.0 * double(bt - buf_t0) / double(g_qpf.QuadPart);
+						const char* lstate = g_learn_left > 0 ? (g_cam_ok ? "learning" : "waiting for the hook's camera")
+						                   : (g_learn_wait_until ? "paused after failed rounds" : (g_cambufs.empty() ? "no camera" : "camera found"));
+						logf("diag %.1f s: %lld frames, avg %.1f ms, worst %.1f ms; our buffer hooks %.2f ms/frame avg (%lld calls/frame), worst frame %.2f ms; our drawing %.2f ms/frame avg; camera %s (round %d, %d failed in a row); bursts %u; DCS memory %.1f GB",
+						     win_s, (long long)frames, 1000.0 * win_s / double(frames), worst_ms, buf_ms / double(frames), (long long)((bc - buf_c0) / frames), worst_buf_ms,
+						     g_diag_imp_sum / double(frames), lstate, g_learn_round, g_learn_fails, unsigned(g_shots.size()), process_private_gb());
+						win0 = q; buf_t0 = bt; buf_c0 = bc; frames = 0; worst_ms = 0; worst_buf_ms = 0; g_diag_imp_sum = 0;
+					}
+				}
+			}
+		}
 	}
 	harvest_shots();
 	g_frame++;
@@ -2971,7 +3031,12 @@ void c_present(command_queue* queue, swapchain* sc)
 	if (ID3D11Texture2D* bbt = native_back_buffer(sc)) { g_bb_res = reinterpret_cast<uint64_t>(static_cast<ID3D11Resource*>(bbt)); bbt->Release(); }
 	g_cam_ok = read_cam(g_cam);
 	if (g_cam_ok) {
+		const bool was_stale = g_cam_stale > 30;
 		g_cam_stale = g_cam.updates == g_cam_last_updates ? g_cam_stale + 1 : 0;
+		if (was_stale && g_cam_stale == 0 && (g_learn_fails || g_learn_wait_until)) {   // the camera is back (a mission load): try at once
+			g_learn_fails = 0; g_learn_wait_until = 0;
+			logf("camera back from the hook - learning again");
+		}
 		g_cam_last_updates = g_cam.updates;
 		if (g_cam_stale > 30) g_cam_ok = false;  // hook not updating (menus, pause)
 	}
@@ -2982,8 +3047,11 @@ void c_present(command_queue* queue, swapchain* sc)
 	} else {
 		bool alive = false;
 		for (auto& c : g_cambufs) alive |= g_frame - c.last_frame < RELEARN_AFTER;
-		if (!alive) {
-			if (g_learn_round % 60 == 0) logf("camera buffer(s) not written for %d frames - relearning (logged every 60th round)", RELEARN_AFTER);
+		if (!alive && g_learn_wait_until && GetTickCount64() < g_learn_wait_until) {
+			// backing off after failed rounds: nothing scanned
+		} else if (!alive) {
+			g_learn_wait_until = 0;
+			if (g_learn_round % 60 == 0 && !g_learn_fails) logf("camera buffer(s) not written for %d frames - relearning (logged every 60th round)", RELEARN_AFTER);
 			g_cambufs.clear();
 			g_learn_left = LEARN_FRAMES;
 			g_learn_round++;

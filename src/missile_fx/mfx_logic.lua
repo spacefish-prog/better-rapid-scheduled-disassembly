@@ -36,6 +36,9 @@ local MFX = {
 	-- ahead of the camera (level), sent every test_ground_frames simulation frames ("MFXT1 cx cz g ..."). 0 = off
 	-- (test bursts then take the height under the camera as flat)
 	test_ground_ahead_m = 550, test_ground_frames = 30,
+	-- diagnostics: every diag_every_s seconds a "diag" line in dcs.log - time this hook takes per frame, how much of it
+	-- is the export's world-object list, how many objects it holds, and the memory that list allocates (0 = off)
+	diag_every_s = 0,
 	-- the mission clock's offset from UTC by map (hours), for the sun's position. The maps' real local standard time -
 	-- not checked against DCS for every map (the renderer logs the sun it works out: "sun: elevation ..." in mfx.log).
 	-- A map not listed uses its longitude / 15.
@@ -379,9 +382,18 @@ local function is_missile(obj)
 	return ty ~= nil and ty.level1 == 4 and ty.level2 == 4 and obj.Position ~= nil and not never_bursts(obj.Name)
 end
 
+-- diagnostics clock: DCS's real time (seconds), else the C clock
+local function diag_clock()
+	local ok, t = pcall(DCS.getRealTime)
+	if ok and type(t) == "number" then return t end
+	return os.clock()
+end
 local function track_missiles(t, cam)
 	if not Export.LoGetWorldObjects then return end
+	local d = cb.diag
+	local c0, m0 = d and diag_clock(), d and collectgarbage("count")
 	local objects = Export.LoGetWorldObjects()
+	local c1, m1 = d and diag_clock(), d and collectgarbage("count")
 	if not objects then
 		if not cb.export_warned then cb.export_warned = true; L("the server does not export objects: no missile bursts") end
 		return
@@ -392,8 +404,17 @@ local function track_missiles(t, cam)
 	local launched_now = cb.tracked == true
 	cb.tracked = true
 	local present = {}
+	local n_obj, n_msl = 0, 0
 	for id, obj in pairs(objects) do
-		if is_missile(obj) then present[id] = true; follow(id, obj, t, launched_now) end
+		n_obj = n_obj + 1
+		if is_missile(obj) then present[id] = true; n_msl = n_msl + 1; follow(id, obj, t, launched_now) end
+	end
+	if d then
+		local c2 = diag_clock()
+		d.get = d.get + (c1 - c0); d.loop = d.loop + (c2 - c1)
+		d.get_worst = math.max(d.get_worst, c1 - c0)
+		if m1 >= m0 then d.alloc_kb = d.alloc_kb + (m1 - m0) else d.gc_runs = d.gc_runs + 1 end   -- shrank: a collection ran inside
+		d.obj = math.max(d.obj, n_obj); d.msl = math.max(d.msl, n_msl)
 	end
 	for id, m in pairs(cb.flying) do
 		if not present[id] then cb.flying[id] = nil; vanished(m, t, cam) end
@@ -411,9 +432,31 @@ local function world_ready()
 	local ok, fn = pcall(DCS.getMissionFilename)
 	return ok and type(fn) == "string" and fn ~= ""
 end
+local function diag_begin()
+	local every = tonumber(MFX.diag_every_s) or 0
+	if every <= 0 then cb.diag = nil; return nil end
+	local now = diag_clock()
+	if not cb.diag then cb.diag = {t0 = now, frames = 0, total = 0, worst = 0, get = 0, loop = 0, get_worst = 0, alloc_kb = 0, gc_runs = 0, obj = 0, msl = 0} end
+	return now
+end
+local function diag_end(f0)
+	local d = cb.diag
+	if not d or not f0 then return end
+	local now = diag_clock()
+	d.frames = d.frames + 1; d.total = d.total + (now - f0); d.worst = math.max(d.worst, now - f0)
+	local win = now - d.t0
+	if win >= (tonumber(MFX.diag_every_s) or 0) and d.frames > 0 then
+		local n = d.frames
+		L(string.format("diag %.1f s: %d frames; this hook %.2f ms/frame avg, worst %.2f ms; world-object list %.2f ms/frame avg (DCS building it %.2f, our pass %.2f), worst %.2f ms; up to %d objects, %d missiles; the list allocates %.1f MB/s; Lua memory %.0f MB; collections seen during the list %d",
+			win, n, 1000 * d.total / n, 1000 * d.worst, 1000 * (d.get + d.loop) / n, 1000 * d.get / n, 1000 * d.loop / n, 1000 * d.get_worst,
+			d.obj, d.msl, d.alloc_kb / 1024 / math.max(win, 1e-3), collectgarbage("count") / 1024, d.gc_runs))
+		cb.diag = nil
+	end
+end
 function cb.onSimulationFrame()
 	cb.ready = world_ready()
 	if not cb.ready then return end   -- at the menu: nothing at all (no terrain, no mission scripting, no export reads)
+	local f0 = diag_begin()
 	local ok, err = pcall(function()
 		cb.frame = (cb.frame or 0) + 1
 		keep_recorder(cb.frame)
@@ -427,6 +470,7 @@ function cb.onSimulationFrame()
 		track_missiles(t, cam)
 	end)
 	if not ok and not cb.err_logged then cb.err_logged = true; L("frame error: " .. tostring(err)) end
+	diag_end(f0)
 end
 local function forget_mission()
 	cb.recorder_on = false; cb.env = nil; cb.flying = {}; cb.mis = nil

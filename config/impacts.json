@@ -1013,6 +1013,8 @@
  "haze_gain": 1.0,
  "haze_light": "around",
  "_haze_note": "the project lead 2026-12-02 ('the explosion clouds aren't partially occluded by haze', 'a distant smudge'): smoke fades into the haze between it and the camera as the game hazes its own scene: the air's transmittance from the game's live haze coefficients (and its fog layer), and the haze's own light taken from the game's HDR scene in a ring just outside each burst (what the game shows behind it, already hazed), added in HDR (not display) values; haze_light \"horizon\" takes it from just above the horizon instead (too blue: the burst became a pale blue ghost in front of terrain). haze_gain scales that added light (1 = as measured). haze false = off (live).",
+ "diag_every_s": 0,
+ "_diag_note": "diagnostics: every diag_every_s seconds a \"diag\" line in mfx.log, even with nothing drawn: frame times, the time our constant-buffer hooks take, our drawing time, and the camera search state (0 = off; the diagnostic package sets 5).",
  "cloud_shadow": true,
  "cloud_shadow_strength": 0.85,
  "cloud_shadow_sky": 0.3,

@@ -166,6 +166,13 @@ check(not any("MFXG1" in u for u in udp_nm) and sum("MFXC1" in u for u in udp_nm
       "no mission data (multiplayer client): no geo packets, the camera unaffected, said once in the log")
 check(len(evs2) == 4 and sum("MFXC1" in u for u in udp2) == 900, "with two loaders installed, still one packet per frame and one line per burst")
 
+# ---------------------------------------------------------------- diagnostics
+_, logs_d, udp_d, evs_d, _ = run(MFX_CORE_ALIVE="1", MFX_DIAG="1")
+diag = [l for l in logs_d if l.startswith("diag ")]
+check(len(diag) >= 5 and all("world-object list" in l and "objects" in l for l in diag), f"diagnostics on: a diag line every 2 s ({len(diag)} lines)")
+check(len(evs_d) == 4 and sum("MFXC1" in u for u in udp_d) == 900, "diagnostics on: bursts and camera unchanged")
+check(not any(l.startswith("diag ") for l in logs), "diagnostics off by default: no diag lines")
+
 if fails:
     print(f"{len(fails)} FAILED")
     sys.exit(1)

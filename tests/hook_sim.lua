@@ -39,6 +39,11 @@ local LOGIC_AT = DIR .. "mfx_logic.lua"
 local MT = {}
 local function put(path, text) local f = assert(io.open(path, "w")); f:write(text); f:close(); MT[path] = (MT[path] or 0) + 1 end
 local lf = assert(io.open(logic_path)); local LOGIC_SRC = lf:read("*a"); lf:close()
+if os.getenv("MFX_DIAG") then   -- diagnostics on, every 2 s of real time
+	local n
+	LOGIC_SRC, n = LOGIC_SRC:gsub("\tdiag_every_s = 0,", "\tdiag_every_s = 2,")
+	assert(n == 1, "diag_every_s default not found")
+end
 put(LOGIC_AT, LOGIC_SRC)
 os.remove(DIR .. "mfx_events.txt")
 if os.getenv("MFX_AIRBURST_OFF") then put(DIR .. "mfx_airburst.txt", "off\n") else os.remove(DIR .. "mfx_airburst.txt") end
