@@ -41,7 +41,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 85 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 86 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -1015,6 +1015,108 @@ bool lua_dir_find()
 	return false;
 }
 
+// ---------------------------------------------------------------- the game's own burst, for bursts we draw
+// When we draw a missile's air burst, the game's own fireball and smoke puff for that same burst are left out, so the
+// two do not stack; the missile's smoke trail and every other explosion are drawn as usual. A game burst effect that
+// starts within hide_game_burst_window_s of a burst the hook sent us is taken to be that burst, and is left out until
+// it ends. No burst from the hook (renderer off, hook off, a multiplayer server without object export) = nothing is
+// left out.
+// Config: hide_game_burst (true/false, live), hide_game_burst_window_s.
+struct GameFx { uint64_t last_frame = 0; double born_t = 0; bool claimed = false; bool matched = false; };
+std::mutex g_gfx_mx;
+std::unordered_map<uint64_t, GameFx> g_gfx;     // particle data -> its effect's state
+std::unordered_map<uint64_t, bool> g_gfx_vs;    // vertex shader -> draws game burst effects? (checked once each)
+std::vector<double> g_gfx_wanted;               // model times of our bursts not yet matched to an effect
+uint32_t g_gfx_hidden = 0, g_gfx_unmatched = 0;
+bool gfx_on() { return g_icfg_ok && (g_icfg["hide_game_burst"].type == mfx::Json::Null || g_icfg["hide_game_burst"].b); }
+double gfx_window() { const double w = g_icfg["hide_game_burst_window_s"].d(0.35); return w > 0 ? w : 0.35; }
+// pair our bursts with effects that started near the same model time (closest first); g_gfx_mx held
+void gfx_match()
+{
+	const double win = gfx_window();
+	for (size_t i = 0; i < g_gfx_wanted.size();) {
+		const double t = g_gfx_wanted[i];
+		GameFx* best = nullptr;
+		for (auto& [k, e] : g_gfx)
+			if (!e.matched && e.last_frame + 2 >= g_frame && std::fabs(e.born_t - t) <= win && (!best || std::fabs(e.born_t - t) < std::fabs(best->born_t - t))) best = &e;
+		if (best) {
+			best->matched = best->claimed = true;
+			g_gfx_hidden++;
+			logf("game burst: left out the game's effect for our burst at %.2f s (effect started %+.0f ms from it)", t, (best->born_t - t) * 1000.0);
+			g_gfx_wanted.erase(g_gfx_wanted.begin() + i);
+		} else if (g_cam.t - t > win) {
+			g_gfx_unmatched++;
+			logf("game burst: no game effect started near our burst at %.2f s - nothing left out", t);
+			g_gfx_wanted.erase(g_gfx_wanted.begin() + i);
+		} else i++;
+	}
+}
+void gfx_want(double t)
+{
+	if (!gfx_on()) return;
+	std::lock_guard<std::mutex> lk(g_gfx_mx);
+	g_gfx_wanted.push_back(t);
+	gfx_match();
+}
+bool gfx_is_burst_shader(ID3D11DeviceContext* ctx)
+{
+	ID3D11GeometryShader* gs = nullptr; ctx->GSGetShader(&gs, nullptr, nullptr);
+	if (!gs) return false;
+	gs->Release();
+	bool ok = false;
+	ID3D11ShaderResourceView* sv = nullptr; ctx->VSGetShaderResources(0, 1, &sv);
+	if (sv) {
+		ID3D11Resource* r = nullptr; sv->GetResource(&r);
+		D3D11_RESOURCE_DIMENSION dm = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+		if (r) r->GetType(&dm);
+		if (dm == D3D11_RESOURCE_DIMENSION_BUFFER) {
+			D3D11_BUFFER_DESC d; static_cast<ID3D11Buffer*>(r)->GetDesc(&d);
+			ok = (d.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) && d.StructureByteStride == 84 && (d.BindFlags & D3D11_BIND_UNORDERED_ACCESS);
+		}
+		if (r) r->Release();
+		sv->Release();
+	}
+	if (ok) {
+		ID3D11BlendState* bs = nullptr; float bf[4]; UINT sm;
+		ctx->OMGetBlendState(&bs, bf, &sm);
+		ok = false;
+		if (bs) { D3D11_BLEND_DESC d; bs->GetDesc(&d); bs->Release();
+			ok = d.RenderTarget[0].BlendEnable && d.RenderTarget[0].SrcBlend == D3D11_BLEND_ONE && d.RenderTarget[0].DestBlend == D3D11_BLEND_SRC_ALPHA; }
+	}
+	return ok;
+}
+// before a non-indexed draw: true = leave it out (a game burst effect matched to one of our bursts)
+bool gfx_skip(command_list* cmd)
+{
+	if (!cmd || !g_last_queue || cmd != g_last_queue->get_immediate_command_list() || !gfx_on()) return false;
+	auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+	D3D11_PRIMITIVE_TOPOLOGY tp; ctx->IAGetPrimitiveTopology(&tp);
+	if (tp != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST) return false;
+	ID3D11VertexShader* vs = nullptr; ctx->VSGetShader(&vs, nullptr, nullptr);
+	if (!vs) return false;
+	const uint64_t vk = reinterpret_cast<uint64_t>(vs);
+	vs->Release();
+	std::lock_guard<std::mutex> lk(g_gfx_mx);
+	auto it = g_gfx_vs.find(vk);
+	if (it == g_gfx_vs.end()) {
+		const bool b = gfx_is_burst_shader(ctx);
+		it = g_gfx_vs.emplace(vk, b).first;
+		if (b) logf("game burst: recognised the game's burst effect");
+	}
+	if (!it->second) return false;
+	ID3D11ShaderResourceView* sv = nullptr; ctx->VSGetShaderResources(0, 1, &sv);
+	if (!sv) return false;
+	ID3D11Resource* r = nullptr; sv->GetResource(&r); sv->Release();
+	const uint64_t key = reinterpret_cast<uint64_t>(r);
+	if (r) r->Release();
+	GameFx& e = g_gfx[key];
+	if (e.last_frame == 0 || e.last_frame + 10 < g_frame) { e = GameFx{}; e.born_t = g_cam.t; }   // a new effect (or the data reused for one)
+	e.last_frame = g_frame;
+	if (!g_gfx_wanted.empty()) gfx_match();
+	if (g_gfx.size() > 256) for (auto i = g_gfx.begin(); i != g_gfx.end();) i = i->second.last_frame + 600 < g_frame ? g_gfx.erase(i) : std::next(i);
+	return e.claimed;
+}
+
 void impacts_spawn_event(const char* line)
 {
 	unsigned long long seq = 0;
@@ -1028,6 +1130,7 @@ void impacts_spawn_event(const char* line)
 	if (late > 3.0 || late < -1.0) { logf("impacts: DCS detonation %s skipped: %.2f s from now (stale or another mission)", weapon, late); return; }
 	in.seed = (seq + 1) * 0x9E3779B97F4A7C15ull ^ uint64_t(std::llround(t * 1000.0)) ^ (++g_shot_seed << 32);
 	spawn_shot(in, g_icfg, t, false);
+	gfx_want(t);   // the game's own burst effect for this burst is left out (see above)
 	g_ev_count++;
 	char b[220];
 	std::snprintf(b, sizeof b, "DCS %s %.1f kg, %.0f m/s (%s)", weapon, kg, mfx::len(in.vel), shot_label(g_icfg, in.weapon).c_str());
@@ -2242,7 +2345,7 @@ void ov_before_draw(command_list* cmd)
 	if (stage != "overlay" || g_ov_rt != g_bb_res || g_ov_ds == 0 || g_ov_ds == g_depth_res) return;
 	g_drawn_this_frame = impacts_frame(1);
 }
-bool ov_draw(command_list* c, uint32_t n, uint32_t inst, uint32_t, uint32_t) { g_cur_count = n; g_cur_inst = inst; g_cur_indexed = false; ov_before_draw(c); return false; }
+bool ov_draw(command_list* c, uint32_t n, uint32_t inst, uint32_t, uint32_t) { g_cur_count = n; g_cur_inst = inst; g_cur_indexed = false; ov_before_draw(c); return gfx_skip(c); }
 bool ov_draw_indexed(command_list* c, uint32_t n, uint32_t inst, uint32_t, int32_t, uint32_t) { g_cur_count = n; g_cur_inst = inst; g_cur_indexed = true; ov_before_draw(c); return false; }
 
 void calib_capture(ID3D11DeviceContext* ctx)
