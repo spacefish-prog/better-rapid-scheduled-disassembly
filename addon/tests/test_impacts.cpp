@@ -1071,8 +1071,11 @@ int main(int argc, char** argv)
 			CHECK(!motor(simulate(in, cfg)), "an SA-10 grew a runaway motor (only missiles with a runaway block)");
 			Shot A = sa2(12, 1, 9), B = sa2(12, 0, 9);
 			CHECK(A.pieces.size() == B.pieces.size() + 1, "runaway changed the piece count beyond the motor itself");
-			bool same = true;
-			for (size_t i = 0; i < B.pieces.size() && same; i++) same = len(A.pieces[i].p.back() - B.pieces[i].p.back()) == 0;
+			// compared without the motor itself: pieces added after it (hot bits) sit one place later in A
+			std::vector<const Piece*> ao;
+			for (auto& p : A.pieces) if (p.kind != Piece::Motor) ao.push_back(&p);
+			bool same = ao.size() == B.pieces.size();
+			for (size_t i = 0; i < B.pieces.size() && same; i++) same = len(ao[i]->p.back() - B.pieces[i].p.back()) == 0;
 			CHECK(same, "the runaway changed other pieces of the burst (its own random stream)");
 		}
 		int n_run = 0;
@@ -1147,7 +1150,7 @@ int main(int argc, char** argv)
 				// the path is the same up to the ground (the cut keeps every sample above it, then the crossing point)
 				for (size_t k = 0; k + 1 < a.p.size() && same; k++) same = len(a.p[k] - b.p[k]) == 0;
 				if (a.p.size() < b.p.size()) {
-					const double end = (a.kind == Piece::Spark || a.kind == Piece::Rod) ? a.life : a.burn;
+					const double end = (a.kind == Piece::Spark || a.kind == Piece::Rod) ? a.life : a.glow_t();   // (an ember tail flies on past its burn)
 					sane_cut &= std::fabs(a.p.back().y - 1000) < 1e-6 && end == double(a.t.back()) && a.t.size() == a.p.size() &&
 					            (a.ph.empty() || a.ph.size() == a.p.size());
 				}

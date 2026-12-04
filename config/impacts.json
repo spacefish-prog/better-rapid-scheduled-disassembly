@@ -72,7 +72,9 @@
     "width_m": 0.2,
     "drag": 0.012
    },
+   "hot_bits": {"count": [15, 30], "count_scale_pow": 1.0, "speed_ms": [50, 250], "inherit": [0.1, 0.5], "drag": 0.03, "life_s": [1.5, 4.0], "glow": 2.5, "width_m": 0.15, "hue": [0.35, 0.7], "streak": 1.0, "wobble": 3.0, "_note": "the project lead 2026-12-04: small bits of hot debris, no smoke: thrown out of the blast slower and heavier than the sparks (speed_ms, plus inherit x the missile's velocity), they arc and fall (drag) while cooling from orange to deep red and fading over life_s. count scales with the warhead (count_scale_pow). Live."},
    "chunks": {
+    "ember_tail": {"chance": 0.35, "extend": [1.5, 3.0], "_note": "the project lead 2026-12-04: with this chance a burning piece's hot head keeps glowing and falling for extend x its burn after its smoke stops (same smoke, a longer burn), cooling and fading out. Live."},
     "count": [
      8,
      18
@@ -200,7 +202,9 @@
     "width_m": 0.2,
     "drag": 0.01
    },
+   "hot_bits": {"count": [15, 30], "count_scale_pow": 1.0, "speed_ms": [50, 250], "inherit": [0.1, 0.5], "drag": 0.03, "life_s": [1.5, 4.0], "glow": 2.5, "width_m": 0.15, "hue": [0.35, 0.7], "streak": 1.0, "wobble": 3.0, "_note": "the project lead 2026-12-04: small bits of hot debris, no smoke: thrown out of the blast slower and heavier than the sparks (speed_ms, plus inherit x the missile's velocity), they arc and fall (drag) while cooling from orange to deep red and fading over life_s. count scales with the warhead (count_scale_pow). Live."},
    "chunks": {
+    "ember_tail": {"chance": 0.35, "extend": [1.5, 3.0], "_note": "the project lead 2026-12-04: with this chance a burning piece's hot head keeps glowing and falling for extend x its burn after its smoke stops (same smoke, a longer burn), cooling and fading out. Live."},
     "count": [
      6,
      12
@@ -361,7 +365,9 @@
     "width_m": 0.2,
     "drag": 0.01
    },
+   "hot_bits": {"count": [15, 30], "count_scale_pow": 1.0, "speed_ms": [50, 250], "inherit": [0.1, 0.5], "drag": 0.03, "life_s": [1.5, 4.0], "glow": 2.5, "width_m": 0.15, "hue": [0.35, 0.7], "streak": 1.0, "wobble": 3.0, "_note": "the project lead 2026-12-04: small bits of hot debris, no smoke: thrown out of the blast slower and heavier than the sparks (speed_ms, plus inherit x the missile's velocity), they arc and fall (drag) while cooling from orange to deep red and fading over life_s. count scales with the warhead (count_scale_pow). Live."},
    "chunks": {
+    "ember_tail": {"chance": 0.35, "extend": [1.5, 3.0], "_note": "the project lead 2026-12-04: with this chance a burning piece's hot head keeps glowing and falling for extend x its burn after its smoke stops (same smoke, a longer burn), cooling and fading out. Live."},
     "count": [
      10,
      24
@@ -1048,6 +1054,7 @@
   "smoke": 0.16,
   "smoke_s": [2.0, 3.5],
   "smooth_trail": true,
+  "ember_tail": {"chance": 0.5, "extend": [1.5, 3.0]},
   "_note": "the project lead 2026-12-04: with this chance, a missile's burst (from the game, not a test burst) throws one brief, fast burning piece that carries straight on along the missile's path and burns out. inherit = the share of the missile's velocity it keeps; burn_s = how long it burns; drag small = it stays fast; hue 0 white-hot .. 1 deep red; trail_* / smoke / smoke_s = its thin smoke trail; smooth_trail (lead 2026-12-04: 'pig tails' looked unrealistic) = one even tube that spreads and thins into haze as it grows, without the puff beading and bulges of tumbling scrap. min_speed_ms: slower missiles throw none. All live."
  },
  "hide_game_burst": true,

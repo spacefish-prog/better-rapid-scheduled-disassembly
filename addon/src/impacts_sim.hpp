@@ -83,6 +83,10 @@ struct Piece {
 	double glow_k = 1, hue = 0.4, streak_k = 1;  // per-piece variation of glows (lead 2026-11-24)
 	double size = 1;  // chunks: 0..1 relative size (1 = heaviest section)
 	bool smooth = false;  // a smooth trail (the streamer, lead 2026-12-04): no puff beading, no bulges - it spreads into haze
+	// ember tail (lead 2026-12-04): the hot head keeps glowing and falling until glow_end after its smoke stops at burn
+	// (the same smoke, a longer burn); <= burn = none
+	double glow_end = -1;
+	double glow_t() const { return glow_end > burn ? glow_end : burn; }
 	// tumbling (lead 2026-11-24 "nothing tumbles"): spin rate (Hz at speed), lift as a fraction of drag, and the
 	// spin phase (rad) at each kept path sample; empty = not tumbling
 	double tumble_f = 0, lift = 0;
@@ -454,6 +458,15 @@ inline bool add_runaway(Shot& S, const Json& m, const Json& cfg)
 	return true;
 }
 
+// ember tail (lead 2026-12-04): with "ember_tail.chance", a burning piece's hot head glows on for "extend" x its burn
+// after its smoke stops. Its own random stream (seed, piece): nothing else in the shot changes
+inline void roll_ember_tail(Piece& pc, const Json& et, uint64_t seed, uint64_t k)
+{
+	if (et.type != Json::Obj) return;
+	Rng r(seed ^ (0xE3B7A11Full + k * 0x9E3779B97F4A7C15ull));
+	if (r.u01() < et["chance"].d(0.0)) pc.glow_end = pc.burn * std::max(1.0, r.range(et["extend"], 2.0));
+}
+
 // a missile's burst (lead 2026-12-04): with "streamer.chance", a brief, fast burning piece carries straight on out of
 // the blast along the missile's path and burns out. Real bursts only (not test bursts); its own random stream, so
 // nothing else in the shot changes
@@ -480,9 +493,35 @@ inline bool add_streamer(Shot& S, const Json& cfg)
 	pc.wig = 0; pc.wig_f = 0.11;   // straight: no wander
 	pc.smooth = st["smooth_trail"].type == Json::Null || st["smooth_trail"].b;   // smoke that spreads, not a twisted rope
 	const V3 kick = norm(rng.normal3()) * rng.range(st["kick_ms"], 10.0);   // the blast knocks it a little off line
-	integrate(pc, S.p0, S.V * rng.range(st["inherit"], 0.9) + kick, st["drag"].d(0.002), pc.burn, &rng, 0.0, 0.0);
+	roll_ember_tail(pc, st["ember_tail"], S.in.seed, 999);
+	integrate(pc, S.p0, S.V * rng.range(st["inherit"], 0.9) + kick, st["drag"].d(0.002), pc.glow_t(), &rng, 0.0, 0.0);
 	S.pieces.push_back(std::move(pc));
 	return true;
+}
+
+// hot debris (lead 2026-12-04: "more bits of hot debris ... no smoke, just sparks"): small glowing bits thrown out of
+// the blast, slower and heavier than the sparks, that arc and fall while they cool from orange to deep red and fade.
+// Per warhead type ("hot_bits"); its own random stream, so nothing else in the shot changes
+inline void add_hot_bits(Shot& S, const Json& cfg)
+{
+	const Json& hb = cfg["warhead_types"][S.type]["hot_bits"];
+	if (hb.type != Json::Obj) return;
+	Rng rng(S.in.seed ^ 0x40B175E1D5ull);
+	const double big = std::max(S.scale, 1.0);
+	const int n = int(std::lround(rng.range(hb["count"]) * std::pow(big, hb["count_scale_pow"].d(1.0))));
+	for (int i = 0; i < n; i++) {
+		Piece pc;
+		pc.kind = Piece::Spark;
+		pc.life = rng.range(hb["life_s"], 2.5);
+		pc.glow = hb["glow"].d(2.5) * rng.uni(0.6, 1.3);
+		pc.glow_k = 1.0;
+		pc.width = hb["width_m"].d(0.15) * rng.uni(0.7, 1.3);
+		pc.hue = rng.range(hb["hue"], 0.5);
+		pc.streak_k = hb["streak"].d(1.0);
+		const V3 v = S.V * rng.range(hb["inherit"], 0.3) + norm(rng.normal3()) * rng.range(hb["speed_ms"], 120.0);
+		integrate(pc, S.p0, v, hb["drag"].d(0.03) * rng.uni(0.7, 1.4), pc.life, &rng, hb["wobble"].d(3.0));
+		S.pieces.push_back(std::move(pc));
+	}
 }
 
 // draws one piece's glow variation from the config's "glow_variation" ranges
@@ -550,6 +589,7 @@ inline void ground_hits(Shot& S, const Json& cfg)
 				r = rw[pc.kind == Piece::Motor ? "motor" : "chunk"].d(3.5) * pc.head_w;
 				big = true;
 				pc.burn = std::min(pc.burn, th);
+				if (pc.glow_end > 0) pc.glow_end = std::min(pc.glow_end, th);
 			}
 			// cut the path at the ground: the crossing point is its last sample
 			const float ph_k = pc.ph.empty() ? 0.f : pc.ph[k];
@@ -687,7 +727,19 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 			pc.tumble_f = rng.range(tb["hz"], 2.0) / std::sqrt(s);   // small pieces spin faster
 			pc.lift = tb["lift"].d(0.2) * rng.uni(0.5, 1.5);
 		}
-		integrate(pc, S.p0, S.V * inh + dirr * ej, drg / pscale, std::min(pc.burn, t_max), &rng, 0.0, sized ? ch["turbulence"].d(0.0) / s : 0.0);
+		roll_ember_tail(pc, ch["ember_tail"], S.in.seed, uint64_t(i));
+		const double turb_k = sized ? ch["turbulence"].d(0.0) / s : 0.0;
+		if (pc.glow_end > pc.burn) {
+			// an ember tail flies on past its burn: its whole path from a COPY of the shared random stream (the part up to
+			// the burn is the path it would have had), while a stand-in uses up the shared stream exactly as the shorter path
+			// did - nothing after the pieces (the smoke cloud's billows) changes
+			Rng own = rng;
+			Piece stand_in = pc;
+			integrate(stand_in, S.p0, S.V * inh + dirr * ej, drg / pscale, std::min(pc.burn, t_max), &rng, 0.0, turb_k);
+			integrate(pc, S.p0, S.V * inh + dirr * ej, drg / pscale, std::min(pc.glow_t(), t_max), &own, 0.0, turb_k);
+		} else {
+			integrate(pc, S.p0, S.V * inh + dirr * ej, drg / pscale, std::min(pc.burn, t_max), &rng, 0.0, turb_k);
+		}
 		S.pieces.push_back(std::move(pc));
 	}
 
@@ -732,6 +784,7 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 	}
 	if (known) add_runaway(S, *m, cfg);   // last: its own random stream, nothing above changes
 	add_streamer(S, cfg);                 // also its own random stream
+	add_hot_bits(S, cfg);                 // its own random stream too
 	ground_hits(S, cfg);                  // after every piece flew: cuts paths at the ground; its own random stream
 	// the project lead 2026-12-02: "make the streamers last as long as the cloud" - a burst's smoke trails thin out
 	// over its cloud's life instead of their own shorter one. The smoke goes through the SAME widening and thinning,
@@ -754,7 +807,7 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 				pc.smoke_s = life;
 			}
 	for (auto& h : S.hits) S.life_max = std::max(S.life_max, h.t + h.life);
-	for (auto& pc : S.pieces) S.life_max = std::max(S.life_max, pc.kind == Piece::Chunk || pc.kind == Piece::Motor ? pc.burn + pc.smoke_s : pc.life);
+	for (auto& pc : S.pieces) S.life_max = std::max(S.life_max, pc.kind == Piece::Chunk || pc.kind == Piece::Motor ? std::max(pc.burn + pc.smoke_s, pc.glow_t()) : pc.life);
 	if (S.disc.on) S.life_max = std::max(S.life_max, S.disc.life);
 	if (S.ball.on) S.life_max = std::max(S.life_max, S.ball.life);
 	if (S.column.on) S.life_max = std::max(S.life_max, S.column.smoke);
@@ -1649,14 +1702,16 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				join(prev);
 				if (live) break;
 			}
-			if (age <= pc.burn) {
+			if (age <= pc.glow_t()) {
 				// a burning, disintegrating piece, not a flare (lead 2026-11-24): irregular flicker, occasional sputter,
 				// colour drifting yellow-orange .. dull red and cooling as it burns out, embers shed behind it, and the
 				// smoke right behind the head lit orange by the fire
 				const Json& ch = cfg["warhead_types"][S.type]["chunks"];
 				const double depth = ch["flicker_depth"].d(0.0);
 				const double* ph = &S.trail_phase[(size_t(pc.spin) % 64) * 4];
-				double burnt = age / pc.burn;
+				double burnt = std::min(age / std::max(pc.burn, 1e-6), 1.0);
+				// ember tail: past its smoke, the head cools and fades out until glow_end (no smoke, no new embers)
+				const double ember = age > pc.burn ? std::clamp((age - pc.burn) / std::max(pc.glow_t() - pc.burn, 1e-6), 0.0, 1.0) : 0.0;
 				double fl = 1.0;
 				if (depth > 0) {
 					fl = 1.0 + depth * (0.45 * std::sin(6.2832 * 11.0 * age + ph[0]) + 0.3 * std::sin(6.2832 * 23.0 * age + ph[1]) +
@@ -1664,10 +1719,10 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 					double sp = 0.5 + 0.5 * std::sin(6.2832 * (0.7 + 0.5 * pc.wig_f) * age + ph[3]);
 					if (sp < ch["sputter"].d(0.15)) fl *= 0.25;   // sputters almost out, then flares back
 				}
-				double hue = std::clamp(pc.hue * 0.5 + 0.25 + 0.15 * std::sin(6.2832 * 1.7 * age + ph[1]) + 0.45 * burnt, 0.0, 1.0);
+				double hue = std::clamp(pc.hue * 0.5 + 0.25 + 0.15 * std::sin(6.2832 * 1.7 * age + ph[1]) + 0.45 * burnt + 0.4 * ember, 0.0, 1.0);
 				V3 col = depth > 0 ? glow_color(hue) : HOT;
-				double inten = pc.glow * pc.glow_k * std::max(fl, 0.0) * (1.0 - 0.6 * burnt);
-				double hw = pc.head_w * (depth > 0 ? (0.85 + 0.3 * std::max(fl - 0.5, 0.0)) * (1.0 - 0.4 * burnt) : 1.0);
+				double inten = pc.glow * pc.glow_k * std::max(fl, 0.0) * (1.0 - 0.6 * burnt) * std::pow(1.0 - ember, 1.5);
+				double hw = pc.head_w * (depth > 0 ? (0.85 + 0.3 * std::max(fl - 0.5, 0.0)) * (1.0 - 0.4 * burnt) : 1.0) * (1.0 - 0.5 * ember);
 				if (!pc.ph.empty()) {
 					// the burning face turns toward and away once per turn (bright .. dim); the outline swings
 					// broadside .. edge-on twice per turn
@@ -1879,8 +1934,9 @@ inline void shot_bounds(const Shot& S, double age, V3& lo, V3& hi)
 			continue;
 		}
 		if (pc.kind == Piece::Chunk) {
-			// the trail lies along the path flown so far: sample it, plus the smoke's growth and wander
-			double end = std::min(age, pc.burn);
+			// the trail lies along the path flown so far: sample it, plus the smoke's growth and wander (and a glowing head
+			// past the trail's end: ember tail)
+			double end = std::min(age, pc.glow_t());
 			for (size_t k = 0; k < pc.t.size() && pc.t[k] <= end; k += 4) add(pc.p[k]);   // every bend of a wobbling path
 			add(pc.at(end));
 			margin = std::max(margin, 3.0 * (pc.r0 + pc.grow * age) + pc.wig * age * 1.5 + 0.4 * age + 3.0 * pc.head_w);
