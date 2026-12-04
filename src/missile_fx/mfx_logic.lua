@@ -11,7 +11,9 @@
 --   * every missile that bursts in the air: one line appended to mfx_events.txt beside this file,
 --     "seq model_t x y z vx vy vz kg a2a weapon wind_x wind_z flight_s [g step n heights.. water m mask]" (addon/src/impacts_sim.hpp
 --     parse_event_line; flight_s = seconds since launch, -1 unknown: a motor still burning can run away after the burst;
---     the g block = the terrain round the burst, where falling pieces strike the ground) - only
+--     the g block = the terrain round the burst, where falling pieces strike the ground). A line starting "C " is a
+--     POSSIBLE burst (a missile that left the export slow and high, or very low: it may have blown itself up): the
+--     renderer draws it only where the game's own burst effect starts with it - only
 --     while the renderer's heartbeat (mfx_core_alive.txt) is fresh; otherwise DCS's own explosion is all there is.
 -- Bombs, rockets, shells and ground impacts are left to DCS's default effects (lead 2026-11-27: "default explosions
 -- are fine for now").
@@ -19,7 +21,7 @@ local function L(msg) pcall(function() log.write("MISSILE_FX", log.INFO, msg) en
 
 local MFX = {
 	enabled = true,       -- false: send nothing (DCS's own explosions only). Live: edit + save
-	min_speed = 100,      -- m/s: slower weapons that vanish are not treated as bursts
+	min_speed = 100,      -- m/s: slower weapons that vanish are sent only as POSSIBLE bursts (see vanished)
 	max_m = 25000,        -- bursts farther than this from the camera are not sent (the renderer culls off-screen ones itself)
 	anchor_lift_m = 0,    -- metres to lift every burst (to line up with DCS's own explosion sprite, if ever needed)
 	cam_port = 42071,     -- must match mfx_math.hpp CAM_PORT
@@ -301,11 +303,11 @@ local function send_geo(c, t)
 	pcall(u.sendto, u, string.format("MFXG1 %.5f %.5f %d %d %d %.1f %.2f", g.latitude, g.longitude, mc.y, mc.m, mc.d, mc.start + t, utc),
 		"127.0.0.1", MFX.cam_port)
 end
-local function send_burst(t, x, y, z, v, kg, a2a, name, wx, wz, flight, ground)
+local function send_burst(t, x, y, z, v, kg, a2a, name, wx, wz, flight, ground, candidate)
 	cb.ev_seq = (cb.ev_seq or 0) + 1
 	local f = io.open(EVENTS_FILE, "a")
 	if not f then return false end
-	f:write(string.format("%d %.3f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %d %s %.2f %.2f %.2f%s\n", cb.ev_seq, t, x, y, z, v.x, v.y, v.z, kg, a2a,
+	f:write(string.format((candidate and "C " or "") .. "%d %.3f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %d %s %.2f %.2f %.2f%s\n", cb.ev_seq, t, x, y, z, v.x, v.y, v.z, kg, a2a,
 		(string.gsub(name and name ~= "" and tostring(name) or "?", "%s", "_")), wx or 0, wz or 0, flight or -1, ground or ""))
 	f:close()
 	return true
@@ -357,9 +359,10 @@ local function vanished(m, t, cam)
 	local lead = math.min(unseen, 0.1) * 0.5
 	local x, y, z = m.pos.x + vel.x * lead, m.pos.y + vel.y * lead, m.pos.z + vel.z * lead
 	local agl = y - terrain_height(x, z)
-	if not MFX.enabled or agl <= 20 or speed < MFX.min_speed then return end
-	-- a real burst, not a slow weapon that merely dropped out of the export: low, or still fast
-	if not (agl < 60 or speed > 150) then return end
+	if not MFX.enabled then return end
+	-- low, or still fast: an air burst. Otherwise (slow and high, or very low) it may have blown itself up, or merely
+	-- dropped out of the export: sent as a CANDIDATE, drawn only where the game's own burst effect starts with it
+	local candidate = agl <= 20 or speed < MFX.min_speed or not (agl < 60 or speed > 150)
 	local cx, cy, cz = x - cam.p.x, y - cam.p.y, z - cam.p.z
 	if math.sqrt(cx * cx + cy * cy + cz * cz) > MFX.max_m then return end
 	if not airburst_on() or not core_alive() then return end
@@ -368,8 +371,9 @@ local function vanished(m, t, cam)
 	local kg = kg_dcs or (a2a == 1 and MFX.fallback_kg_a2a or MFX.fallback_kg)
 	local wx, wz = mission_wind(x, y, z)
 	local flight = m.launch_t and (t - m.launch_t) or -1
-	if send_burst(t, x, y + MFX.anchor_lift_m, z, vel, kg, a2a, m.name, wx, wz, flight, ground_block(x, z)) then
-		L(string.format("%s burst -> renderer, %.0f m/s, %.1f s after launch, %s%s", tostring(m.name), speed, flight,
+	if send_burst(t, x, y + MFX.anchor_lift_m, z, vel, kg, a2a, m.name, wx, wz, flight, ground_block(x, z), candidate) then
+		L(string.format("%s %s -> renderer, %.0f m/s, %.0f m above the ground, %.1f s after launch, %s%s", tostring(m.name),
+			candidate and "possible burst" or "burst", speed, agl, flight,
 			kg_dcs and string.format("%.1f kg warhead", kg_dcs) or string.format("no mass from DCS: %.1f kg assumed", kg),
 			a2a == 1 and ", air-to-air" or ""))
 	else

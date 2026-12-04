@@ -41,7 +41,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 86 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 87 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -1026,7 +1026,11 @@ struct GameFx { uint64_t last_frame = 0; double born_t = 0; bool claimed = false
 std::mutex g_gfx_mx;
 std::unordered_map<uint64_t, GameFx> g_gfx;     // particle data -> its effect's state
 std::unordered_map<uint64_t, bool> g_gfx_vs;    // vertex shader -> draws game burst effects? (checked once each)
-std::vector<double> g_gfx_wanted;               // model times of our bursts not yet matched to an effect
+// our bursts not yet matched to an effect: model time; cand = a POSSIBLE burst (a missile the hook saw leave slow and
+// high, or very low: it may have blown itself up), drawn only when a game burst effect starts with it
+struct GfxWant { double t; bool cand = false; mfx::ShotIn in; };
+std::vector<GfxWant> g_gfx_wanted;
+std::vector<std::pair<mfx::ShotIn, double>> g_gfx_spawn;   // possible bursts confirmed by an effect: drawn at the next event poll
 uint32_t g_gfx_hidden = 0, g_gfx_unmatched = 0;
 bool gfx_on() { return g_icfg_ok && (g_icfg["hide_game_burst"].type == mfx::Json::Null || g_icfg["hide_game_burst"].b); }
 double gfx_window() { const double w = g_icfg["hide_game_burst_window_s"].d(0.35); return w > 0 ? w : 0.35; }
@@ -1035,28 +1039,42 @@ void gfx_match()
 {
 	const double win = gfx_window();
 	for (size_t i = 0; i < g_gfx_wanted.size();) {
-		const double t = g_gfx_wanted[i];
+		const GfxWant& w = g_gfx_wanted[i];
 		GameFx* best = nullptr;
 		for (auto& [k, e] : g_gfx)
-			if (!e.matched && e.last_frame + 2 >= g_frame && std::fabs(e.born_t - t) <= win && (!best || std::fabs(e.born_t - t) < std::fabs(best->born_t - t))) best = &e;
+			if (!e.matched && e.last_frame + 2 >= g_frame && std::fabs(e.born_t - w.t) <= win && (!best || std::fabs(e.born_t - w.t) < std::fabs(best->born_t - w.t))) best = &e;
 		if (best) {
 			best->matched = best->claimed = true;
 			g_gfx_hidden++;
-			logf("game burst: left out the game's effect for our burst at %.2f s (effect started %+.0f ms from it)", t, (best->born_t - t) * 1000.0);
+			logf("game burst: left out the game's effect for our burst at %.2f s (effect started %+.0f ms from it)%s", w.t, (best->born_t - w.t) * 1000.0,
+			     w.cand ? " - a missile that blew itself up, drawn at its own speed" : "");
+			if (w.cand) g_gfx_spawn.push_back({w.in, w.t});
 			g_gfx_wanted.erase(g_gfx_wanted.begin() + i);
-		} else if (g_cam.t - t > win) {
-			g_gfx_unmatched++;
-			logf("game burst: no game effect started near our burst at %.2f s - nothing left out", t);
+		} else if (g_cam.t - w.t > win) {
+			if (w.cand) logf("game burst: %s left at %.2f s with no game burst there - nothing drawn", w.in.weapon.c_str(), w.t);
+			else { g_gfx_unmatched++; logf("game burst: no game effect started near our burst at %.2f s - nothing left out", w.t); }
 			g_gfx_wanted.erase(g_gfx_wanted.begin() + i);
 		} else i++;
 	}
 }
-void gfx_want(double t)
+void gfx_want(double t, bool cand, const mfx::ShotIn& in)
 {
 	if (!gfx_on()) return;
 	std::lock_guard<std::mutex> lk(g_gfx_mx);
-	g_gfx_wanted.push_back(t);
+	GfxWant w; w.t = t; w.cand = cand; if (cand) w.in = in;
+	g_gfx_wanted.push_back(w);
 	gfx_match();
+}
+// possible bursts confirmed since the last poll: drawn now (outside the draw hook)
+void gfx_drain()
+{
+	std::vector<std::pair<mfx::ShotIn, double>> q;
+	{ std::lock_guard<std::mutex> lk(g_gfx_mx); q.swap(g_gfx_spawn); }
+	for (auto& [in, t] : q) {
+		spawn_shot(in, g_icfg, t, false);
+		g_ev_count++;
+		logf("impacts: DCS %s %.1f kg, %.0f m/s (%s), it blew itself up", in.weapon.c_str(), in.kg, mfx::len(in.vel), shot_label(g_icfg, in.weapon).c_str());
+	}
 }
 bool gfx_is_burst_shader(ID3D11DeviceContext* ctx)
 {
@@ -1122,6 +1140,8 @@ void impacts_spawn_event(const char* line)
 	unsigned long long seq = 0;
 	double t = 0;
 	mfx::ShotIn in;
+	const bool cand = line[0] == 'C' && line[1] == ' ';   // a possible burst (see gfx_match)
+	if (cand) line += 2;
 	if (!mfx::parse_event_line(line, in, t, seq)) { logf("impacts: unreadable event line '%.80s'", line); return; }
 	const char* weapon = in.weapon.c_str();
 	const double kg = in.kg;
@@ -1129,8 +1149,9 @@ void impacts_spawn_event(const char* line)
 	const double late = g_cam.t - t;
 	if (late > 3.0 || late < -1.0) { logf("impacts: DCS detonation %s skipped: %.2f s from now (stale or another mission)", weapon, late); return; }
 	in.seed = (seq + 1) * 0x9E3779B97F4A7C15ull ^ uint64_t(std::llround(t * 1000.0)) ^ (++g_shot_seed << 32);
+	if (cand) { gfx_want(t, true, in); return; }   // drawn only if the game's burst effect starts with it (gfx_drain)
 	spawn_shot(in, g_icfg, t, false);
-	gfx_want(t);   // the game's own burst effect for this burst is left out (see above)
+	gfx_want(t, false, in);   // the game's own burst effect for this burst is left out (see above)
 	g_ev_count++;
 	char b[220];
 	std::snprintf(b, sizeof b, "DCS %s %.1f kg, %.0f m/s (%s)", weapon, kg, mfx::len(in.vel), shot_label(g_icfg, in.weapon).c_str());
@@ -3221,6 +3242,7 @@ void c_present(command_queue* queue, swapchain* sc)
 		}
 	}
 	impacts_poll_events();                     // real detonations: every frame, so the flash is not missed
+	gfx_drain();
 	impacts_heartbeat();
 	// Ctrl+Alt+Shift + F1..F9: a size ladder of test detonations, smallest to biggest (lead 2026-11-24 "give me
 	// different size explosions on different control alt shift fn hotkeys"); F10 SA-2 WITHOUT its runaway motor (lead
