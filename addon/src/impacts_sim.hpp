@@ -1399,6 +1399,9 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		}
 		prev = cur;
 	};
+	// puffs stretched along the explosion's path (lead 2026-12-04: islands of puff): each puff this many times longer
+	// along the shot's axis, the same smoke (density / stretch); set for the ball below, 1 elsewhere
+	double puff_ax = 1.0;
 	// k_mul: this cluster gets k_mul x the puffs, each 1/sqrt(k_mul) the size (same smoke, finer detail);
 	// shell: puffs sit out on the cluster's surface (cauliflower bulges) instead of filling it
 	auto blob = [&](const V3& c, const V3 axes[3], const V3& sig, double rho, const V3& alb, const V3& em, bool billow = true,
@@ -1438,6 +1441,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				sj = sig * (sz * sk);
 				kj = (j == n - 1 ? last_w : 1.0) / (nf * sz * sz * sz * sk * sk * sk);
 			}
+			if (puff_ax != 1.0) { sj.z *= puff_ax; kj /= puff_ax; }
 			Blob B;
 			B.c = cj;
 			make_M(axes, sj, B.M);
@@ -1735,6 +1739,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	if (S.ball.on && age <= S.ball.life) {
 		auto& b = S.ball;
 		const Json& bcfg_ball = cfg["warhead_types"][S.type]["ball"];
+		puff_ax = std::max(bcfg_ball["puff_stretch"].d(1.0), 0.1);
 		int n_sl = b.st.n;
 		double fade = S.fade(age / b.life);
 		double r_open = b.R * (1.0 - std::exp(-age / b.rise)) + b.grow * S.slow(age);
@@ -1779,6 +1784,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 		}
 	}
 
+	puff_ax = 1.0;
 	if (S.column.on && age <= S.column.smoke) {
 		auto& co = S.column;
 		int n_sl = co.st.n;

@@ -166,9 +166,10 @@
     "glow": 7.0,
     "lumps": 3,
     "lump_spread": 0.45,
+    "puff_stretch": 1.6,
     "lump_coherence": 0.3,
     "offset_clip": 1.6,
-    "_lump_note": "the project lead 2026-12-04 (smoke in disconnected bits): lump_coherence 0..1 = how much each lump keeps its place from slice to slice of the stretched cloud (1 = one streak per lump along the path, 0 = every slice scattered on its own; above ~0.35 a big warhead's ball gets too dark through its middle - test_impacts 'big ball'); offset_clip = no lump further out than this many sigmas (0 = no limit). Live.",
+    "_lump_note": "the project lead 2026-12-04 (smoke in disconnected bits): lump_coherence 0..1 = how much each lump keeps its place from slice to slice of the stretched cloud (1 = one streak per lump along the path, 0 = every slice scattered on its own; above ~0.35 a big warhead's ball gets too dark through its middle - test_impacts 'big ball'); offset_clip = no lump further out than this many sigmas (0 = no limit); puff_stretch = each billow this many times longer along the missile's path, same smoke (bridges the gaps between puffs; at 2 the edges go smooth - test_impacts 'edges broken up'). Live.",
     "stretch": {
      "slices": 6,
      "tau_s": [
@@ -454,9 +455,10 @@
     "glow": 7.0,
     "lumps": 3,
     "lump_spread": 0.45,
+    "puff_stretch": 1.6,
     "lump_coherence": 0.3,
     "offset_clip": 1.6,
-    "_lump_note": "the project lead 2026-12-04 (smoke in disconnected bits): lump_coherence 0..1 = how much each lump keeps its place from slice to slice of the stretched cloud (1 = one streak per lump along the path, 0 = every slice scattered on its own; above ~0.35 a big warhead's ball gets too dark through its middle - test_impacts 'big ball'); offset_clip = no lump further out than this many sigmas (0 = no limit). Live.",
+    "_lump_note": "the project lead 2026-12-04 (smoke in disconnected bits): lump_coherence 0..1 = how much each lump keeps its place from slice to slice of the stretched cloud (1 = one streak per lump along the path, 0 = every slice scattered on its own; above ~0.35 a big warhead's ball gets too dark through its middle - test_impacts 'big ball'); offset_clip = no lump further out than this many sigmas (0 = no limit); puff_stretch = each billow this many times longer along the missile's path, same smoke (bridges the gaps between puffs; at 2 the edges go smooth - test_impacts 'edges broken up'). Live.",
     "stretch": {
      "slices": 6,
      "tau_s": [
