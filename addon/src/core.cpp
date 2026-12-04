@@ -41,7 +41,7 @@ using namespace reshade::api;
 
 namespace {
 
-const char* const BUILD = "mfx_core impacts 87 (" __DATE__ " " __TIME__ ")";
+const char* const BUILD = "mfx_core impacts 88 (" __DATE__ " " __TIME__ ")";
 
 constexpr int LEARN_FRAMES = 300;          // frames with a live Lua camera spent scanning every constant buffer
 constexpr int RELEARN_AFTER = 300;         // frames without a write to the learned buffer before relearning
@@ -1143,6 +1143,7 @@ void impacts_spawn_event(const char* line)
 	const bool cand = line[0] == 'C' && line[1] == ' ';   // a possible burst (see gfx_match)
 	if (cand) line += 2;
 	if (!mfx::parse_event_line(line, in, t, seq)) { logf("impacts: unreadable event line '%.80s'", line); return; }
+	in.real = true;   // a burst from the game: may throw a streamer
 	const char* weapon = in.weapon.c_str();
 	const double kg = in.kg;
 	if (!g_icfg_ok || !g_cam_ok) { logf("impacts: DCS detonation %s dropped (config %d, Lua camera %d)", weapon, int(g_icfg_ok), int(g_cam_ok)); return; }

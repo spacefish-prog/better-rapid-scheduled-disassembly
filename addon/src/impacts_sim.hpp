@@ -82,6 +82,7 @@ struct Piece {
 	double spin = 0, wig = 0.8, wig_f = 0.11;
 	double glow_k = 1, hue = 0.4, streak_k = 1;  // per-piece variation of glows (lead 2026-11-24)
 	double size = 1;  // chunks: 0..1 relative size (1 = heaviest section)
+	bool smooth = false;  // a smooth trail (the streamer, lead 2026-12-04): no puff beading, no bulges - it spreads into haze
 	// tumbling (lead 2026-11-24 "nothing tumbles"): spin rate (Hz at speed), lift as a fraction of drag, and the
 	// spin phase (rad) at each kept path sample; empty = not tumbling
 	double tumble_f = 0, lift = 0;
@@ -122,6 +123,7 @@ struct ShotIn {
 	V3 wind;             // the mission's wind at the burst (m/s, world x/z), from the Lua hook: all smoke drifts with it
 	double flight_s = -1;  // seconds since launch (the hook's first sight of the missile); < 0 = unknown
 	int runaway = -1;      // the runaway motor: -1 = by chance (config), 1 = always when the motor is still burning, 0 = never
+	bool real = false;     // a burst from the game (not a test burst): may throw a streamer (add_streamer)
 	// the ground round the burst, from the hook: an n x n grid of terrain heights centred on (cx, cz), step metres
 	// apart, x-major (n = 1: one flat height everywhere); n = 0 = unknown, nothing hits the ground. water: over water.
 	// Pieces that reach it end there with a small impact (ground_impact in the config)
@@ -452,6 +454,37 @@ inline bool add_runaway(Shot& S, const Json& m, const Json& cfg)
 	return true;
 }
 
+// a missile's burst (lead 2026-12-04): with "streamer.chance", a brief, fast burning piece carries straight on out of
+// the blast along the missile's path and burns out. Real bursts only (not test bursts); its own random stream, so
+// nothing else in the shot changes
+inline bool add_streamer(Shot& S, const Json& cfg)
+{
+	const Json& st = cfg["streamer"];
+	if (st.type != Json::Obj || !S.in.real || len(S.V) < st["min_speed_ms"].d(100.0)) return false;
+	Rng rng(S.in.seed ^ 0x5717EA3E12345ull);
+	if (rng.u01() >= st["chance"].d(0.0)) return false;
+	Piece pc;
+	pc.kind = Piece::Chunk;
+	pc.size = 1;
+	pc.burn = rng.range(st["burn_s"], 0.4);
+	pc.smoke_s = rng.range(st["smoke_s"], 3.0);
+	pc.smoke = st["smoke"].d(0.25);
+	pc.glow = st["glow"].d(4.0);
+	pc.glow_k = rng.uni(0.85, 1.15);
+	pc.hue = rng.range(st["hue"], 0.25);
+	pc.streak_k = st["streak"].d(1.5);
+	pc.r0 = st["trail_r0_m"].d(0.5);
+	pc.grow = st["trail_grow_m_per_s"].d(0.8);
+	pc.head_w = st["head_width_m"].d(0.9);
+	pc.spin = rng.uni(0, 100);
+	pc.wig = 0; pc.wig_f = 0.11;   // straight: no wander
+	pc.smooth = st["smooth_trail"].type == Json::Null || st["smooth_trail"].b;   // smoke that spreads, not a twisted rope
+	const V3 kick = norm(rng.normal3()) * rng.range(st["kick_ms"], 10.0);   // the blast knocks it a little off line
+	integrate(pc, S.p0, S.V * rng.range(st["inherit"], 0.9) + kick, st["drag"].d(0.002), pc.burn, &rng, 0.0, 0.0);
+	S.pieces.push_back(std::move(pc));
+	return true;
+}
+
 // draws one piece's glow variation from the config's "glow_variation" ranges
 inline void vary_glow(Piece& pc, Rng& rng, const Json& gv, double& drag)
 {
@@ -698,6 +731,7 @@ inline Shot simulate(const ShotIn& in, const Json& cfg, double t_max = 20.0)
 		S.flash = {true, fl["radius_m"].d(4) * scale, fl["grow_m"].d(6) * scale, fl["glow"].d(6), fl["decay_s"].d(0.07) * std::sqrt(scale)};
 	}
 	if (known) add_runaway(S, *m, cfg);   // last: its own random stream, nothing above changes
+	add_streamer(S, cfg);                 // also its own random stream
 	ground_hits(S, cfg);                  // after every piece flew: cuts paths at the ground; its own random stream
 	// the project lead 2026-12-02: "make the streamers last as long as the cloud" - a burst's smoke trails thin out
 	// over its cloud's life instead of their own shorter one. The smoke goes through the SAME widening and thinning,
@@ -1512,9 +1546,20 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			     glow_color(std::min(1.0, pc.hue * 0.7 + 0.5 * k)) * (pc.glow * pc.glow_k * std::pow(1 - k, 1.5)));
 		} else if (pc.kind == Piece::Chunk) {
 			const double* ph = &S.trail_phase[(size_t(pc.spin) % 64) * 4];
+			// how the smoke drifts off the piece's path as it ages. trail_meander (lead 2026-12-04: the smoke "increases the
+			// radius of the turns" - a corkscrew around a straight path): three unrelated slow wobbles (no rotating pair, so
+			// no helix), growing like sqrt(age) as smoke that diffuses does; false = the old helix growing with age
+			const bool meander = cfg["trail_meander"].type == Json::Null || cfg["trail_meander"].b;
 			auto wander = [&](size_t i) {
 				double since_i = std::max(0.0, age - pc.t[i]);
 				double f = pc.wig_f;
+				if (meander) {
+					const double a = pc.wig * std::sqrt(since_i * cfg["trail_meander_s"].d(1.0));
+					V3 w(a * (0.6 * std::sin(0.37 * f * i + ph[0]) + 0.4 * std::sin(0.83 * f * i + ph[3])),
+					     0.4 * a * std::sin(0.29 * f * i + ph[1]) + 0.3 * since_i,
+					     a * (0.6 * std::sin(0.53 * f * i + ph[2]) + 0.4 * std::sin(1.31 * f * i + ph[0] + ph[3])));
+					return pc.p[i] + w + S.drift(since_i);
+				}
 				V3 w(pc.wig * std::sin(f * i + ph[0]), 0.4 * pc.wig * std::sin(0.65 * f * i + ph[1]) + 0.3, pc.wig * std::cos(1.2 * f * i + ph[2]));
 				return pc.p[i] + w * since_i + S.drift(since_i);
 			};
@@ -1581,7 +1626,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 					// one smoke puff per turn: denser while the burning face sheds into the wake
 					double ph1 = live ? pc.phase_at(te) : pc.ph[i1];
 					dens *= 1.0 + pd * std::cos(0.5 * (pc.ph[i0] + ph1));
-				} else {
+				} else if (!pc.smooth) {
 					double pf = 0.5 + 0.5 * std::sin(0.37 * i0 + ph[3]);
 					dens *= 0.45 + 1.1 * pf * pf;
 				}
@@ -1594,7 +1639,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				double g = std::min(1.0, since / 3.0);
 				V3 em = (fire_lit > 0 && age <= pc.burn && since < 0.25) ? HOT * (fire_lit * dens * (1.0 - since / 0.25)) : V3();
 				tube(wander(i0), live ? pc.at(te) : wander(i1), r, dens, soot_c * (1 - g) + smoke_c * g, em);
-				bulges(pc.p[i0], pc.r0, size_t(&pc - S.pieces.data()));
+				if (!pc.smooth) bulges(pc.p[i0], pc.r0, size_t(&pc - S.pieces.data()));
 				join(prev);
 				if (live) break;
 			}
