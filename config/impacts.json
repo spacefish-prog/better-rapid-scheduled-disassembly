@@ -166,6 +166,9 @@
     "glow": 7.0,
     "lumps": 3,
     "lump_spread": 0.45,
+    "lump_coherence": 0.3,
+    "offset_clip": 1.6,
+    "_lump_note": "the project lead 2026-12-04 (smoke in disconnected bits): lump_coherence 0..1 = how much each lump keeps its place from slice to slice of the stretched cloud (1 = one streak per lump along the path, 0 = every slice scattered on its own; above ~0.35 a big warhead's ball gets too dark through its middle - test_impacts 'big ball'); offset_clip = no lump further out than this many sigmas (0 = no limit). Live.",
     "stretch": {
      "slices": 6,
      "tau_s": [
@@ -451,6 +454,9 @@
     "glow": 7.0,
     "lumps": 3,
     "lump_spread": 0.45,
+    "lump_coherence": 0.3,
+    "offset_clip": 1.6,
+    "_lump_note": "the project lead 2026-12-04 (smoke in disconnected bits): lump_coherence 0..1 = how much each lump keeps its place from slice to slice of the stretched cloud (1 = one streak per lump along the path, 0 = every slice scattered on its own; above ~0.35 a big warhead's ball gets too dark through its middle - test_impacts 'big ball'); offset_clip = no lump further out than this many sigmas (0 = no limit). Live.",
     "stretch": {
      "slices": 6,
      "tau_s": [
@@ -942,6 +948,8 @@
  "exposure_s": 0.0125,
  "min_pixel_footprint": 0.8,
  "billow": {
+  "offset_clip": 1.8,
+  "_offset_clip_note": "the project lead 2026-12-04 (smoke in disconnected bits): no billow further from its cluster than this many sigmas (0 = no limit). Live.",
   "_smooth_note": "the project lead 2026-12-04 (smoke looked blotchy - separate round puffs like grapes, dark cores): bigger billows (size 0.35..0.65 -> 0.55..0.9; spread kept at 0.6 - closer billows, 0.45, made a big warhead's ball twice as dark through its middle, test_impacts 'big ball') with less erosion, fine detail and relief (noise amp 0.5 -> 0.3, edge 0.6 -> 0.35, detail 0.25 -> 0.12, relief 0.25 -> 0.15): one body of smoke. Lead: this is good.",
   "puffs": 8,
   "spread": 0.6,

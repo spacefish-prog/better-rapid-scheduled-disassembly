@@ -1431,6 +1431,8 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 				double sz = S.billow_sz[(idx + j) % S.billow_sz.size()];
 				double spread = bc["spread"].d(0.6) * (1.0 + bc["drift_per_s"].d(0.12) * cfg["cloud_expand"].d(1.0) * S.slow(age));
 				V3 oo = o;
+				const double oclip = bc["offset_clip"].d(0.0);   // no puff strays far from its cluster (lead 2026-12-04)
+				if (!shell && oclip > 0 && len(oo) > oclip) oo = oo * (oclip / len(oo));
 				if (shell) oo = norm(o) * (bc["shell_radius"].d(1.3) * (0.85 + 0.1 * std::min(len(o), 3.0)));
 				cj = c + axes[0] * (oo.x * sig.x * spread) + axes[1] * (oo.y * sig.y * spread) + axes[2] * (oo.z * sig.z * spread);
 				sj = sig * (sz * sk);
@@ -1732,6 +1734,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 
 	if (S.ball.on && age <= S.ball.life) {
 		auto& b = S.ball;
+		const Json& bcfg_ball = cfg["warhead_types"][S.type]["ball"];
 		int n_sl = b.st.n;
 		double fade = S.fade(age / b.life);
 		double r_open = b.R * (1.0 - std::exp(-age / b.rise)) + b.grow * S.slow(age);
@@ -1762,7 +1765,13 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 			}
 			for (int j = 0; j < b.lumps; j++) {
 				size_t q = size_t(i * b.lumps + j) % 64;
-				V3 o = b.off[q] * (r * b.spread);
+				// the lumps follow the explosion's shape (lead 2026-12-04: "disconnected" smoke bits): lump j keeps mostly the
+				// same place in every slice (lump_coherence), so they run as streaks through the stretched cloud instead of
+				// unrelated blobs; and no lump strays far out (offset_clip, in sigmas)
+				const double coh = bcfg_ball["lump_coherence"].d(0.0), clip = bcfg_ball["offset_clip"].d(0.0);
+				V3 o = b.off[q] * (1.0 - coh) + b.off[size_t(j) % 64] * coh;
+				if (clip > 0 && len(o) > clip) o = o * (clip / len(o));
+				o = o * (r * b.spread);
 				double sz = b.sz[q];
 				blob(cs[i] + o, ax3, V3(r * 0.6 * sz, r * 0.6 * sz, ax_s * 0.6 * sz), rho * thick * sz / b.lumps * 3.0,
 				     soot_aged * (1 - 0.3 * k) + L.smoke_alb * (0.3 * k), em / b.lumps, true, k_mul, detail);
