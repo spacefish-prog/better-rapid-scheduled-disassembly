@@ -942,9 +942,9 @@
  "exposure_s": 0.0125,
  "min_pixel_footprint": 0.8,
  "billow": {
-  "_smooth_note": "the project lead 2026-12-04 (smoke looked blotchy - separate round puffs like grapes, dark cores): bigger, closer billows (size 0.35..0.65 -> 0.55..0.9, spread 0.6 -> 0.45) with less erosion, fine detail and relief (noise amp 0.5 -> 0.3, edge 0.6 -> 0.35, detail 0.25 -> 0.12, relief 0.25 -> 0.15): one body of smoke. Lead: this is good.",
+  "_smooth_note": "the project lead 2026-12-04 (smoke looked blotchy - separate round puffs like grapes, dark cores): bigger billows (size 0.35..0.65 -> 0.55..0.9; spread kept at 0.6 - closer billows, 0.45, made a big warhead's ball twice as dark through its middle, test_impacts 'big ball') with less erosion, fine detail and relief (noise amp 0.5 -> 0.3, edge 0.6 -> 0.35, detail 0.25 -> 0.12, relief 0.25 -> 0.15): one body of smoke. Lead: this is good.",
   "puffs": 8,
-  "spread": 0.45,
+  "spread": 0.6,
   "size": [0.55, 0.9],
   "drift_per_s": 0.12,
   "scale_detail": true,

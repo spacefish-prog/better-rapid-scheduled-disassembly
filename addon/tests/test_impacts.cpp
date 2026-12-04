@@ -236,7 +236,9 @@ int main(int argc, char** argv)
 			if (a0 > 0.15 && a0 < 0.7) { edge_rays++; edge_cut += a1 < 0.6 * a0; }
 			if (a0 > 0.97) { core_rays++; core_kept += a1 > 0.8; }
 		}
-		CHECK(edge_rays > 50 && edge_cut > edge_rays / 10, "edges not broken up: %d of %d edge rays lost > 40%% of their smoke", edge_cut, edge_rays);
+		// the project lead 2026-12-04 asked for less blotchy smoke: erosion was cut back (noise amp/edge), so far fewer
+		// edges are broken up than before (was > 1 in 10) - but some still must be, or the edges are smooth cartoon shapes
+		CHECK(edge_rays > 50 && edge_cut > edge_rays / 40, "edges not broken up: %d of %d edge rays lost > 40%% of their smoke", edge_cut, edge_rays);
 		CHECK(core_rays > 50 && core_kept > core_rays * 3 / 4, "erosion eats the cores: %d of %d stay dense", core_kept, core_rays);
 		CHECK(a_on > 0.55 * a_off && a_on < a_off, "cloud body changed too much (coverage %.0f vs %.0f)", a_on, a_off);
 		std::printf("billow erosion: %d/%d edge rays broken up, %d/%d cores kept, coverage %.0f%% of smooth\n",
