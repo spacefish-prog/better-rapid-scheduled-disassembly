@@ -26,7 +26,7 @@ command -v $CXX >/dev/null || { echo "no $CXX - install mingw-w64-gcc"; exit 1; 
 FLAGS="-std=c++20 -O2 -Wall -Wextra -Wno-attributes -Wno-unknown-pragmas -Wno-cast-function-type -Wno-ignored-qualifiers -Wno-missing-field-initializers -shared -static -static-libgcc -static-libstdc++ -Ishim -I$RS -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00"
 $CXX $FLAGS -o build/mfx_loader.addon64 src/loader.cpp
 # MFX_EXTRA_INCLUDE: an optional extra include folder for local, unpublished additions
-$CXX $FLAGS ${MFX_EXTRA_INCLUDE:+-I"$MFX_EXTRA_INCLUDE"} -o build/mfx_core.dll src/core.cpp -ld3d11 -luuid -lws2_32
+$CXX $FLAGS ${MFX_EXTRA_INCLUDE:+-I"$MFX_EXTRA_INCLUDE"} -o build/mfx_core.dll src/core.cpp -ld3d11 -luuid -lws2_32 -lshell32 -lole32
 x86_64-w64-mingw32-strip --strip-debug build/mfx_loader.addon64 build/mfx_core.dll
 for f in build/mfx_loader.addon64 build/mfx_core.dll; do
   echo "$f imports: $(x86_64-w64-mingw32-objdump -p "$f" | awk '/DLL Name/{print $3}' | tr '\n' ' ')"

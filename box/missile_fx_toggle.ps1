@@ -3,10 +3,18 @@
 # airborne burst, so it applies to the next one - no DCS restart. Ground explosions are never affected.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-# DCS's Saved Games folder: "DCS" (current releases) or "DCS.openbeta" (older installs) - whichever has missile_fx
-$sg = @("DCS", "DCS.openbeta") | ForEach-Object { Join-Path $env:USERPROFILE "Saved Games\$_" } |
-    Where-Object { Test-Path (Join-Path $_ "Scripts\MissileFX") } | Select-Object -First 1
-if (-not $sg) { $sg = Join-Path $env:USERPROFILE "Saved Games\DCS" }
+# Windows' Saved Games folder - a player may have moved it to another drive (Properties > Location), so ask Windows
+# rather than assume %USERPROFILE%\Saved Games - then DCS's own sub-folder: "DCS" (current releases) or "DCS.openbeta"
+# (older installs), whichever has missile_fx
+$roots = @()
+try {
+    $v = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" -ErrorAction Stop).'{4C5C32FF-BB9D-43b0-B5B4-2D72E54EAAA4}'
+    if ($v) { $roots += [Environment]::ExpandEnvironmentVariables($v) }
+} catch {}
+$roots += Join-Path $env:USERPROFILE "Saved Games"
+$sg = foreach ($r in $roots) { foreach ($n in @("DCS", "DCS.openbeta")) { Join-Path $r $n } }
+$sg = $sg | Where-Object { Test-Path (Join-Path $_ "Scripts\MissileFX") } | Select-Object -First 1
+if (-not $sg) { $sg = Join-Path $roots[0] "DCS" }
 $flag = Join-Path $sg "Scripts\MissileFX\mfx_airburst.txt"
 
 function Get-IsOn {

@@ -22,6 +22,8 @@
 #include "impacts_render.hpp"
 
 #include <windows.h>
+#include <shlobj.h>
+#include <shellapi.h>
 #include <psapi.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -995,23 +997,53 @@ std::wstring g_lua_dir;           // Saved Games\DCS.openbeta\Scripts\MissileFX\
 uint64_t g_ev_off = 0;
 bool g_ev_init = false, g_ir_ready = false;
 size_t g_ev_count = 0;
+// DCS's Saved Games folder is wherever Windows keeps the user's Saved Games (a player may have moved it to another
+// drive in the folder's Properties > Location; %USERPROFILE%\Saved Games is then empty), with DCS's own sub-folder name:
+// the -w <name> start-up switch if given, else DCS / DCS.openbeta.
+std::vector<std::wstring> saved_games_roots()
+{
+	std::vector<std::wstring> roots;
+	PWSTR kf = nullptr;
+	if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &kf)) && kf && *kf) roots.push_back(kf);
+	CoTaskMemFree(kf);
+	wchar_t up[MAX_PATH];
+	const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH);
+	if (n && n < MAX_PATH) {
+		std::wstring d = std::wstring(up) + L"\\Saved Games";
+		if (roots.empty() || _wcsicmp(roots[0].c_str(), d.c_str())) roots.push_back(d);
+	}
+	return roots;
+}
+std::vector<std::wstring> dcs_writedir_names()
+{
+	std::vector<std::wstring> names;
+	int argc = 0;
+	if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {   // we run inside DCS.exe: its own command line
+		for (int i = 1; i + 1 < argc; i++)
+			if (!_wcsicmp(argv[i], L"-w") || !_wcsicmp(argv[i], L"--w")) names.push_back(argv[i + 1]);
+		LocalFree(argv);
+	}
+	names.push_back(L"DCS.openbeta");
+	names.push_back(L"DCS");
+	return names;
+}
 bool lua_dir_find()
 {
 	if (!g_lua_dir.empty()) return true;
 	static int tries = 0;
 	if (tries++ % 50) return false;   // ~every 50 calls while not found
-	wchar_t up[MAX_PATH];
-	DWORD n = GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH);
-	if (!n || n >= MAX_PATH) return false;
-	for (const wchar_t* v : {L"DCS.openbeta", L"DCS"}) {
-		std::wstring d = std::wstring(up) + L"\\Saved Games\\" + v + L"\\Scripts\\MissileFX\\";
-		if (GetFileAttributesW((d + L"mfx_logic.lua").c_str()) != INVALID_FILE_ATTRIBUTES) {
-			g_lua_dir = d;
-			logf("impacts: Lua hook folder %ls (events in, heartbeat out)", d.c_str());
-			return true;
+	std::wstring looked;
+	for (const std::wstring& root : saved_games_roots())
+		for (const std::wstring& v : dcs_writedir_names()) {
+			std::wstring d = root + L"\\" + v + L"\\Scripts\\MissileFX\\";
+			if (GetFileAttributesW((d + L"mfx_logic.lua").c_str()) != INVALID_FILE_ATTRIBUTES) {
+				g_lua_dir = d;
+				logf("impacts: Lua hook folder %ls (events in, heartbeat out)", d.c_str());
+				return true;
+			}
+			looked += (looked.empty() ? L"" : L", ") + d;
 		}
-	}
-	if (tries == 1) logf("impacts: no Saved Games\\DCS*\\Scripts\\MissileFX\\mfx_logic.lua yet - no real detonations until the hook is installed");
+	if (tries == 1) logf("impacts: no mfx_logic.lua yet in %ls - no real detonations until the hook is installed", looked.c_str());
 	return false;
 }
 
