@@ -99,17 +99,23 @@ void udp_drain()
 		WSADATA w;
 		if (!g_wsa && WSAStartup(MAKEWORD(2, 2), &w) == 0) g_wsa = true;
 		if (g_wsa) {
-			SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			// not inheritable (2026-12-12): a program another hook starts while DCS runs (a force-feedback bridge on the
+			// box) got a copy of this socket, outlived DCS and kept the port, so the next DCS never received a camera
+			// and every burst was refused until that program was closed
+			SOCKET s = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+			if (s != INVALID_SOCKET) SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0);
 			sockaddr_in a{};
 			a.sin_family = AF_INET; a.sin_port = htons(uint16_t(mfx::CAM_PORT)); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			int err = 0;
 			if (s != INVALID_SOCKET && bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0) {
 				u_long nb = 1;
 				ioctlsocket(s, FIONBIO, &nb);
 				g_udp = s;
 				logf("camera: listening for the hook on 127.0.0.1:%d (UDP)", mfx::CAM_PORT);
 			} else {
+				err = WSAGetLastError();   // before closesocket, which resets it (the old log always said "error 0")
 				if (s != INVALID_SOCKET) closesocket(s);
-				if (!g_udp_bind_logged) { g_udp_bind_logged = true; logf("camera: cannot bind 127.0.0.1:%d yet (error %d) - retrying", mfx::CAM_PORT, WSAGetLastError()); }
+				if (!g_udp_bind_logged) { g_udp_bind_logged = true; logf("camera: cannot bind 127.0.0.1:%d yet (error %d) - retrying", mfx::CAM_PORT, err); }
 			}
 		}
 	}
