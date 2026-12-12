@@ -48,6 +48,11 @@ struct Binned {
 	Noise nz;   // from Prims: billow erosion (FrameCB.noise)
 	int layers = 0;   // from Prims: smoke layering (FrameCB.noise3.w carries layer_sharp when on)
 	double layer_sharp = 1.0;
+	// bin()'s working lists, kept here so they grow once and are reused frame to frame. NOT thread_local: a
+	// thread_local with a destructor in this DLL hung DCS on exit (2026-12-12) - unloading the core ran the threads
+	// runtime's key cleanup, which deadlocked on its own lock, and that only happened once a burst had been drawn
+	std::vector<uint64_t> scratch_pairs;
+	std::vector<uint32_t> scratch_cnt, scratch_cur;
 };
 
 // world-axis half extents of the 3-sigma ellipsoid exp(-x'Mx): 3 * sqrt(diag(M^-1))
@@ -124,8 +129,9 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 	// every (tile, shape) pair goes into ONE list as it is found, and is sorted into the tiles' lists at the end by
 	// counting (no list per tile: 2000 of them, each grown and walked separately, were most of this function's time).
 	// Kept from frame to frame, so nothing is allocated once it has grown
-	static thread_local std::vector<uint64_t> pairs;   // tile << 32 | shape
-	static thread_local std::vector<uint32_t> cnt, cur;
+	std::vector<uint64_t>& pairs = out.scratch_pairs;   // tile << 32 | shape
+	std::vector<uint32_t>& cnt = out.scratch_cnt;
+	std::vector<uint32_t>& cur = out.scratch_cur;
 	pairs.clear();
 	auto rel = [&](const V3& p) { return p - cv.pos; };
 	auto box = [&](const V3& c, const V3& h, int& x0, int& y0, int& x1, int& y1) {

@@ -28,6 +28,13 @@ $CXX $FLAGS -o build/mfx_loader.addon64 src/loader.cpp
 # MFX_EXTRA_INCLUDE: an optional extra include folder for local, unpublished additions
 $CXX $FLAGS ${MFX_EXTRA_INCLUDE:+-I"$MFX_EXTRA_INCLUDE"} -o build/mfx_core.dll src/core.cpp -ld3d11 -luuid -lws2_32 -lshell32 -lole32
 x86_64-w64-mingw32-strip --strip-debug build/mfx_loader.addon64 build/mfx_core.dll
+# a thread_local with a destructor links in the C++ runtime's per-thread destructor key; unloading the DLL then
+# deadlocks in the threads runtime's own key lock (DCS hung on exit after any burst, 2026-12-12)
+for f in build/mfx_loader.addon64 build/mfx_core.dll; do
+  if x86_64-w64-mingw32-nm "$f" | grep -q " __tcf_ZZN12_GLOBAL__N_1L8key_initEvE2ks$"; then
+    echo "build refused: $f has a thread_local with a destructor (hangs DCS on exit) - keep such state in a normal object"; exit 1
+  fi
+done
 for f in build/mfx_loader.addon64 build/mfx_core.dll; do
   echo "$f imports: $(x86_64-w64-mingw32-objdump -p "$f" | awk '/DLL Name/{print $3}' | tr '\n' ' ')"
   echo "$f exports: $(x86_64-w64-mingw32-objdump -p "$f" | awk '/\[Ordinal\/Name Pointer\] Table/{t=1;next} t&&NF==0{t=0} t{print $NF}' | tr '\n' ' ')"
