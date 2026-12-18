@@ -10,6 +10,7 @@
 #   ./deploy.sh status             print bin\missile_fx\status.txt and the tail of the logs
 #   ./deploy.sh fetch              copy bin\missile_fx\captures\ to captures/
 #   ./deploy.sh uninstall          remove the loader from bin (next DCS start runs without it)
+#   ./deploy.sh range | range-off  the test range (src/missile_fx/mfx_range.lua) on / off in the running mission (live)
 #   ./deploy.sh lua                the hook: src/missile_fx/mfx_logic.lua -> Saved Games\DCS.openbeta\Scripts\MissileFX\ (live),
 #                                  src/missile_fx_hook.lua -> Scripts\Hooks\ (next DCS start)
 set -euo pipefail
@@ -60,6 +61,12 @@ fetch)
   ls -la ../captures
   ;;
 uninstall) run "del \"$BIN\\mfx_loader.addon64\"" ;;
+range)
+  # the test range (src/missile_fx/mfx_range.lua): the hook runs it in the mission while the file is there
+  put ../src/missile_fx/mfx_range.lua "Saved Games/DCS.openbeta/Scripts/MissileFX/mfx_range.lua.new"
+  run "move /Y \"%USERPROFILE%\\Saved Games\\DCS.openbeta\\Scripts\\MissileFX\\mfx_range.lua.new\" \"%USERPROFILE%\\Saved Games\\DCS.openbeta\\Scripts\\MissileFX\\mfx_range.lua\""
+  ;;
+range-off) run "del \"%USERPROFILE%\\Saved Games\\DCS.openbeta\\Scripts\\MissileFX\\mfx_range.lua\"" ;;
 lua)
   # the hook: logic -> Scripts\MissileFX\ (reloaded live), loader -> Scripts\Hooks\missile_fx_hook.lua (read at DCS start),
   # desktop toggle -> the box's missile_fx\box\

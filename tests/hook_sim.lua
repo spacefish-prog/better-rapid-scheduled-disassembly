@@ -65,7 +65,34 @@ DCS = {setUserCallbacks = function(c) cb = c end, getModelTime = function() retu
 		return {mission = {date = {Day = 21, Year = 2026, Month = 6}, start_time = 43200, theatre = "Caucasus"}}
 	end}
 local mission_installed = false
+local dmg_installed = false
 net = {dostring_in = function(_, code)
+	-- aircraft damage (the recorder, its alive check, the poll) and unit descriptions
+	if code:find("mfx_dmg_installed = true", 1, true) then dmg_installed = true; return "true" end
+	if code:find("return tostring(mfx_dmg_installed == true and (mfx_dmg_v or 0) >= 5)", 1, true) then return tostring(dmg_installed) end
+	if code:find("for n, h in pairs(mfx_hit", 1, true) then   -- Red-1 is hit at 4 s (life 40 of 100), destroyed at 8 s
+		-- Red-3 is hit once (life 70 of 100) and its pilot ejects at 6 s: hit, unit lost, ejection - abandoned, not destroyed
+		local r3 = T >= 6 and "\nRed-3\t1\t6\t-1.000\t-1.000\t0\t405\t2,30,6," or (T >= 3 and "\nRed-3\t1\t0\t70.000\t100.000\t1\t405\t2," or "")
+		-- Red-4 (an A-10C, 2026-12-17): its pilot killed at 5 s, the airframe still listed and flying on; it leaves the
+		-- export at 9 s, and its handle's first wreck report comes only at 9.4 s (a few mission reads later)
+		if T >= 5 then
+			r3 = r3 .. "\nRed-4\t1\t28\t-1.000\t-1.000\t" .. (T < 9 and "1" or "0") .. "\t407\t2,28,\t" ..
+				(T >= 9.4 and string.format("%.1f,%.1f,%.1f,120.00,-20.00,0.00,1", 1000 + 120 * T, 1500 - 20 * (T - 9), -1500) or "-")
+		end
+		-- (alive, it reports its fuel: 1240 kg of 3376 kg tanks; destroyed, the hook keeps what it last read)
+		if T < 4 then return r3 elseif T < 8 then return "Red-1\t1\t0\t40.000\t100.000\t1\t401\t2,\t-\t1240,3376" .. r3 end
+		-- destroyed: its handle still knows the falling wreck: on along its track, sinking at 50 m/s once it is gone from
+		-- the export (12 s), on the ground from 14 s
+		local wt = math.max(T - 12, 0)
+		local ws = T < 14 and string.format("%.1f,%.1f,%.1f,200.00,%.2f,0.00,1,0.000,-0.600,0.800,0.000,0.800,0.600", -2000 + 200 * T, 3000 - 25 * wt * wt, 500, -50 * wt)
+			or string.format("%.1f,%.1f,%.1f,0.00,0.00,0.00,0", -2000 + 200 * 14, 3000 - 100, 500)
+		return "Red-1\t2\t28\t-1.000\t-1.000\t0\t401\t2,28,\t" .. ws .. r3
+	end
+	if code:find("getDesc()", 1, true) and code:find("Unit.getByName", 1, true) then
+		if code:find('"Red-1"', 1, true) then return "0 11.36 17.32 14000 401" end
+		if code:find('"Red-H"', 1, true) then return "1 21.30 25.20 11000 16781825" end
+		return ""
+	end
 	if code:find("(world and timer)", 1, true) then return "yes" end   -- the probe for a mission scripting state
 	if code:find("mfx_installed = true", 1, true) then mission_installed = true; return "true" end
 	if code:find("return tostring(mfx_installed)", 1, true) then return tostring(mission_installed) end
@@ -80,6 +107,16 @@ end}
 
 -- world: a SAM climbing at 30 deg, 700 m/s, bursting at 2 s; an SA-10 bursting at 2.5 s; an AIM-120 at 1000 m/s
 -- bursting at 8 s; a bomb hitting the ground; a slow AAM high up that only leaves the export at 5 s
+-- the game's missile data as DCS's GUI state holds it (resource_by_unique_name, flat keys): one per layout the hook reads
+resource_by_unique_name = {
+	["weapons.missiles.AIM_120C"] = {name = "AIM_120C", Diam = 178, exhaust = {0.8, 0.8, 0.8, 0.05}, smoke_opacity_type = 1, X_back = -1.8,
+		ModelData = {[14] = -1, [15] = -1, [16] = 8, [17] = 0, [30] = 16325, [31] = 0}},   -- the flight model's stage table
+	["weapons.missiles.SA5B55"] = {name = "SA5B55", Diam = 860, exhaust = {1, 1, 1, 1}, X_back = -4.1,
+		ModelData = {[14] = 0.9, [15] = 0, [16] = 10.6, [17] = 0, [30] = 210000, [31] = 0}},
+	["weapons.missiles.AIM_9X"] = {name = "AIM_9X", Diam = 127, exhaust = {1, 1, 1, 1}, X_back = -1.5, controller = {boost_start = 0, march_start = 0},
+		booster = {work_time = 0.001, smoke_transparency = 0.5},
+		march = {work_time = 5.2, smoke_transparency = 0.5, smoke_color = {0.7, 0.7, 0.7}, smoke_opacity_type = 1}},
+}
 local sam_v = {x = 700 * math.cos(math.rad(30)) * math.cos(math.rad(60)), y = 700 * math.sin(math.rad(30)),
 	z = 700 * math.cos(math.rad(30)) * math.sin(math.rad(60))}
 local sam_p = {x = 1000, y = 3000, z = 2000}
@@ -137,11 +174,43 @@ for f = 1, 900 do   -- 15 s
 		-- burst), and it flies across the live logic reload at 7.5 s (the handover keeps its launch time)
 		OBJ["505"] = {Name = "SA2V755", Type = {level1 = 4, level2 = 4, level3 = 34, level4 = 9}, Position = {x = 800, y = 2500 + 300 * (T - 6), z = 600 * (T - 6)}}
 	end
+	-- launched after the hook started (their motors' smoke is sent, MFXM1), flying on to the end of the run
+	if T >= 1.0 then
+		local L = T - 1.0
+		OBJ["313"] = {Name = "AIM_120C", Type = {level1 = 4, level2 = 4, level3 = 7, level4 = 106}, Position = {x = 500 * L, y = 9000, z = -3000}}
+		OBJ["919"] = {Name = "AIM_9X", Type = {level1 = 4, level2 = 4, level3 = 7, level4 = 107}, Position = {x = -2000, y = 2000, z = 400 * L}}
+		OBJ["121"] = {Name = "SA-6 3M9", Type = {level1 = 4, level2 = 4, level3 = 34, level4 = 1}, Position = {x = 2500, y = 800 + 500 * L, z = -2500}}   -- (a name with a space)
+		OBJ["818"] = {Name = "SA5B55", Type = {level1 = 4, level2 = 4, level3 = 34, level4 = 80}, Position = {x = 3000, y = 1000 + 600 * L, z = 3000}}
+	end
 	if T < 5.0 then
 		OBJ["909"] = {Name = "AIM_9X", Type = {level1 = 4, level2 = 4, level3 = 7, level4 = 107}, Position = {x = -9000, y = 7000, z = 120 * T}}
 	end
 	local by = bomb_p.y + bomb_v.y * T
 	if by > 2 then OBJ["202"] = {Name = "MK_82", Type = {level1 = 4, level2 = 5, level3 = 9, level4 = 1}, Position = {x = bomb_p.x + bomb_v.x * T, y = by, z = 0}} end
+	-- aircraft: a jet at 200 m/s 1 km above the camera (hit at 4 s, destroyed at 8 s, its wreck gone from the export at
+	-- 12 s), a hovering helicopter, and a jet 50 km away (too far to send)
+	if T < 12.0 then
+		OBJ["401"] = {Name = "MiG-29S", UnitName = "Red-1", Type = {level1 = 1, level2 = 1, level3 = 1, level4 = 1}, Heading = 0.0, Pitch = 0.0,
+			Position = {x = -2000 + 200 * T, y = 3000, z = 500}}
+	end
+	-- a jet that leaves (out of range, a camera move) at 6 s without a hit: no kill smoke
+	if T < 6.0 then
+		OBJ["404"] = {Name = "Su-27", UnitName = "Red-2", Type = {level1 = 1, level2 = 1, level3 = 1, level4 = 3}, Heading = 0.0, Pitch = 0.0,
+			Position = {x = 3000, y = 2500, z = 0}}
+	else OBJ["404"] = nil end
+	if T >= 12.0 then OBJ["401"] = nil end
+	if T < 9.0 then
+		OBJ["407"] = {Name = "A-10C", UnitName = "Red-4", Type = {level1 = 1, level2 = 1, level3 = 1, level4 = 6}, Heading = 0.0, Pitch = 0.0,
+			Position = {x = 1000 + 120 * T, y = 1500, z = -1500}}
+	else OBJ["407"] = nil end
+	if T < 6.0 then
+		OBJ["405"] = {Name = "Su-25T", UnitName = "Red-3", Type = {level1 = 1, level2 = 1, level3 = 1, level4 = 4}, Heading = 0.0, Pitch = 0.0,
+			Position = {x = -1000 + 150 * T, y = 800, z = 2000}}
+	else OBJ["405"] = nil end
+	OBJ["402"] = {Name = "Mi-8MT", UnitName = "Red-H", Type = {level1 = 1, level2 = 2, level3 = 1, level4 = 1}, Heading = 1.0, Pitch = 0.0,
+		Position = {x = 1000, y = 300, z = -800}}
+	OBJ["403"] = {Name = "F-15C", UnitName = "Blue-far", Type = {level1 = 1, level2 = 1, level3 = 1, level4 = 2}, Heading = 0, Pitch = 0,
+		Position = {x = 50000, y = 8000, z = 0}}
 	if f == 450 then put(LOGIC_AT, LOGIC_SRC .. "\n-- edited mid-flight\n") end   -- live edit: picked up
 	if f == 560 then put(LOGIC_AT, "this is not lua (((") end                   -- broken save: refused
 	cb.onSimulationFrame()

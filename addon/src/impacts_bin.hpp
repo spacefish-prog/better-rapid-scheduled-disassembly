@@ -11,8 +11,8 @@ namespace mfx {
 
 struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; float n[4]; };   // p0, p1: joint widths at a, b; n: a smoke trail's bulges (Tube::no, nk; nk 0 = smooth)
 struct GBlob { float c[3]; float rho; float m0[4]; float m1[4]; float col[3]; float p0; float em[3]; float p1; };   // p0: seed; rolling billows: (m1[2], m1[3], p1) = their turn; else p1: churn
-struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; float lift[4]; };
-static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 224, "GPU struct layout");
+struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; float lift[4]; float noise6[4]; };
+static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 240, "GPU struct layout");
 
 struct CamView {          // this frame's camera: DCS's own rotation + projection, Lua world position
 	V3 pos, fwd, right, up;
@@ -44,7 +44,7 @@ struct Binned {
 	std::vector<uint32_t> range;   // 2 per tile
 	std::vector<uint32_t> list;
 	int tiles_x = 0, tiles_y = 0;
-	size_t max_per_tile = 0, busy_tiles = 0, culled = 0;
+	size_t max_per_tile = 0, busy_tiles = 0, culled = 0, neg_tubes = 0, neg_blobs = 0;
 	Noise nz;   // from Prims: billow erosion (FrameCB.noise)
 	int layers = 0;   // from Prims: smoke layering (FrameCB.noise3.w carries layer_sharp when on)
 	double layer_sharp = 1.0;
@@ -213,6 +213,12 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		} else
 		put(uint32_t(out.tubes.size()), x0, y0, x1, y1);
 		out.tubes.push_back(g);
+	}
+	{   // (test only: what goes up with a negative density or a negative colour)
+		size_t nt = 0, nb = 0;
+		for (auto& t : P.tubes) nt += t.rho < 0 || t.col.x < 0 || t.col.y < 0 || t.col.z < 0 || t.s <= 0;
+		for (auto& b : P.blobs) nb += b.rho < 0 || b.col.x < 0 || b.col.y < 0 || b.col.z < 0;
+		out.neg_tubes = nt; out.neg_blobs = nb;
 	}
 	for (auto& b : P.blobs) {
 		bool bad = !finite3(b.c) || !std::isfinite(b.rho) || !finite3(b.em) || !finite3(b.col) || len(b.c - cv.pos) > 1e6;

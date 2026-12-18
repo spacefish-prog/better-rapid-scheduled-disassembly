@@ -20,11 +20,16 @@ cbuffer Frame : register(b0)
 	float4 noise3;    // x bulge_m (cap on a bulge's real size, 0 = none), y one pixel's angle (rad), z depth-write opacity, w smoke layering (KBuf sharp, 0 = off)
 	float4 noise4;    // billowing (impacts_sim.hpp Noise): x surface, y shape, z crease, w rim
 	float4 noise5;    // x sharp, y wisp, z wisp_freq, w roll
-	float4 lift;      // x: the relief's lift rolls off towards max(x, the smoke's own colour); 0 = no limit
+	float4 lift;      // x: the relief's lift rolls off towards max(x, the smoke's own colour); 0 = no limit; y: scene light strength (0 = off), z: its blur (mip)
+	float4 noise6;    // a burning wreck's billows (seed >= 4096, impacts_sim.hpp CRISP_SEED): x detail, y edge, z wisp, w sharp
 };
 
 // DCS's tone curve, measured 2026-11-24 from paired HDR/final captures: final = sRGB(ACESfit(exposure * hdr)).
 // Our colours are designed as final-picture colours; going backwards gives the HDR value that DCS turns into them.
+// tanh that cannot overflow: the shader's tanh is built from exponentials and gives inf / inf = NaN past ~44 - a pixel
+// of NaN is black in the game's picture (the project lead 2026-12-17: the "black rotating shapes" in our brightest smoke
+// came from relief_lift's tanh, its divisor the tiny gap between a white puff and the lift limit). It is +-1 by 15.
+float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
 float3 srgb_to_linear(float3 c) { c = saturate(c); return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
 float3 aces_inverse(float3 y)
 {
@@ -41,7 +46,7 @@ float3 soft_clip(float3 c)
 	float m = max(c.r, max(c.g, c.b));
 	if (m <= knee) return c;
 	float w = top - knee;
-	return c * ((knee + w * tanh((m - knee) / w)) / m);
+	return c * ((knee + w * safe_tanh((m - knee) / w)) / m);
 }
 // self-lit glow: below the knee, the designed look (1 - exp(-em) as a final-picture colour); above it, the HDR value
 // keeps rising linearly (C1-continuous) instead of pinning at the tone curve's ceiling, so a brighter head stays
@@ -165,6 +170,8 @@ float blob_erosion(float3 rel, float q, float4 m0, float4 m1, float seed, float 
 {
 	relief = 1.0;
 	// (the caller has already checked: noise on, an eroded billow, q <= 6 = EROSION_Q_CUT)
+	bool crisp = seed >= 4096.0;
+	float n_detail = crisp ? noise6.x : noise2.x, n_edge = crisp ? noise6.y : noise.y, n_wisp = crisp ? noise6.z : noise5.y, n_sharp = crisp ? noise6.w : noise5.x;
 	float far_fade = min(1.0, (6.0 - q) / 1.5);
 	float s = 1.0 / sqrt(max((m0.x + m0.w + m1.y) / 3.0, 1e-12));
 	float3 rs = rel - d * (noise4.x * max(2.0 - q, 0.0) * 0.7071067811865476 / sqrt(max(a, 1e-12)));   // towards the billow's front surface
@@ -188,7 +195,7 @@ float blob_erosion(float3 rel, float q, float4 m0, float4 m1, float seed, float 
 	[branch] if (wd > 0) { f4 = noise_at(xf, max(0.0, lod_k - log2(fine))); nd = f4.x; }
 	float e = saturate(q / 3.0);
 	float nw = 1.0, ww = 0.0;
-	if (noise5.y > 0) {
+	if (n_wisp > 0) {
 		float fw = fine / max(noise5.z, 1e-6);
 		ww = pix > 0 ? saturate(fw / pix / 1.5 - 0.5) : 1.0;
 		nw = noise_at(rn * (16.0 / fw) + off * 2.3 + float3(3.7, 23.1, 11.9), max(0.0, lod_k - log2(fw))).x;
@@ -210,24 +217,71 @@ float blob_erosion(float3 rel, float q, float4 m0, float4 m1, float seed, float 
 		bool old = noise4.y <= 0 && noise4.z <= 0 && noise4.w <= 0;
 		relief = clamp(rl, old ? 0.45 : 0.3, old ? 1.35 : 1.5);
 	}
-	float v = 1.0 + noise.x * (2.0 * n - 1.0) - noise.y * e * (1.0 - n) * 2.0 - noise2.x * wd * (1.0 - nd) * (0.25 + e) - noise5.y * ww * (1.0 - nw) * e * 1.5;
-	if (noise5.x > 0) v = 0.5 + (v - 0.5) * (1.0 + 4.0 * noise5.x * e);
+	float v = 1.0 + noise.x * (2.0 * n - 1.0) - n_edge * e * (1.0 - n) * 2.0 - n_detail * wd * (1.0 - nd) * (0.25 + e) - n_wisp * ww * (1.0 - nw) * e * 1.5;
+	if (n_sharp > 0) v = 0.5 + (v - 0.5) * (1.0 + 4.0 * n_sharp * e);
 	return saturate(v) * far_fade;
 }
 
 // a smoke trail's bulges: impacts_sim.hpp tube_erosion (the caller has checked: noise on, T.nz.w > 0)
-float tube_erosion(float3 rel, float q, float4 tn, out float relief, float t)
+// a smoke trail's bulge noise: impacts_sim.hpp gnoise_grad / gnoise_d / trail_noise, line for line - keep them identical
+float3 gnoise_grad(int3 c)
+{
+	uint h = (uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u) ^ (uint(c.z) * 83492791u);
+	h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+	return float3(float(h & 1023u), float((h >> 10) & 1023u), float((h >> 20) & 1023u)) / 511.5 - 1.0;
+}
+float4 gnoise_d(float3 p)
+{
+	float3 fl = floor(p);
+	int3 i = int3(fl);
+	float3 f = p - fl;
+	float3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0), du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+	float3 G0 = gnoise_grad(i), G1 = gnoise_grad(i + int3(1, 0, 0)), G2 = gnoise_grad(i + int3(0, 1, 0)), G3 = gnoise_grad(i + int3(1, 1, 0));
+	float3 G4 = gnoise_grad(i + int3(0, 0, 1)), G5 = gnoise_grad(i + int3(1, 0, 1)), G6 = gnoise_grad(i + int3(0, 1, 1)), G7 = gnoise_grad(i + int3(1, 1, 1));
+	float v0 = dot(G0, f), v1 = dot(G1, f - float3(1, 0, 0)), v2 = dot(G2, f - float3(0, 1, 0)), v3 = dot(G3, f - float3(1, 1, 0));
+	float v4 = dot(G4, f - float3(0, 0, 1)), v5 = dot(G5, f - float3(1, 0, 1)), v6 = dot(G6, f - float3(0, 1, 1)), v7 = dot(G7, f - float3(1, 1, 1));
+	float k0 = v0, k1 = v1 - v0, k2 = v2 - v0, k3 = v4 - v0, k4 = v0 - v1 - v2 + v3, k5 = v0 - v2 - v4 + v6, k6 = v0 - v1 - v4 + v5, k7 = -v0 + v1 + v2 - v3 + v4 - v5 - v6 + v7;
+	float n = k0 + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+	float3 g0 = G0, g1 = G1 - G0, g2 = G2 - G0, g3 = G4 - G0, g4 = G0 - G1 - G2 + G3, g5 = G0 - G2 - G4 + G6, g6 = G0 - G1 - G4 + G5, g7 = -G0 + G1 + G2 - G3 + G4 - G5 - G6 + G7;
+	float3 g = g0 + g1 * u.x + g2 * u.y + g3 * u.z + g4 * u.x * u.y + g5 * u.y * u.z + g6 * u.z * u.x + g7 * u.x * u.y * u.z;
+	g += du * float3(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z, k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x, k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+	return float4(n, g);
+}
+float4 trail_noise(float3 p, float tpp)
+{
+	float n = 0.0;
+	float3 d = 0.0;
+	[unroll] for (int o = 0; o < 3; o++) {
+		float cell = o == 0 ? 16.0 : (o == 1 ? 8.0 : 4.0), wt = o == 0 ? 0.55 : (o == 1 ? 0.30 : 0.15);
+		float w = wt * saturate(cell / max(2.0 * tpp, 1e-9) - 0.5);
+		[branch] if (w > 0) {
+			float4 g = gnoise_d(p / cell + float3(17.0, 31.0, 47.0) * o);
+			n += w * g.x; d += w * g.yzw / cell;
+		}
+	}
+	return float4(saturate(0.5 + 0.9 * n), clamp(0.9 * 4.0 * d, -1.0, 1.0));
+}
+float tube_erosion(float3 rel, float q, float4 tn, out float relief, float t, float3 ab, float s)
 {
 	relief = 1.0;
+	// in the smoke's own coordinates: impacts_sim.hpp tube_erosion, line for line
+	float L = max(length(ab), 1e-6);
+	float3 ax = ab / L;
+	float u = dot(rel, ax) / L;
+	float3 perp = rel - ax * (u * L);
+	float3 f1 = normalize(abs(ax.y) < 0.9 ? cross(ax, float3(0, 1, 0)) : cross(ax, float3(1, 0, 0))), f2 = cross(ax, f1);
+	float cr = cos(tn.z), sn = sin(tn.z);   // rolling round the axis by tn.z, churning with it
+	float3 e1 = f1 * cr + f2 * sn, e2 = f2 * cr - f1 * sn;
+	float tpm = tn.w / max(s, 1e-3);
 	float pix = noise3.y * max(t, 0.0);
-	float w = pix > 0 ? saturate(16.0 / tn.w / pix / 3.0 - 0.5) : 1.0;
+	float w = pix > 0 ? saturate(16.0 / tpm / pix / 3.0 - 0.5) : 1.0;
 	float v = 1.0;
 	[branch] if (w > 0)
 	{
-		float lod = pix > 0 ? max(0.0, log2(max(pix * tn.w, 1e-9)) + sunDir.w) : 0.0;
-		float4 s4 = noise_at(rel * tn.w + tn.xyz, lod);
+		float4 s4 = trail_noise(float3(tn.x + (tn.y - tn.x) * u, dot(perp, e1) * tpm + 11.0, dot(perp, e2) * tpm + 37.0 + 0.8 * tn.z), pix > 0 ? pix * tpm * exp2(sunDir.w) : 0.0);   // (never repeats)
+		float3 gw = ax * s4.y + e1 * s4.z + e2 * s4.w;
 		float n = s4.x, e = saturate(q / 3.0);
-		float rl = 1.0 - noise2.w * 2.4 * dot(sunDir.xyz, s4.yzw);
+		float rl = 1.0 - noise2.w * 2.4 * dot(sunDir.xyz, gw);
 		rl *= 1.0 + noise4.z * (min(1.0, n * 1.6) - 0.75) * 1.33;
 		relief = 1.0 + (clamp(rl, 0.3, 1.5) - 1.0) * w;
 		v = 1.0 + (saturate(1.0 + noise.x * (2.0 * n - 1.0) - noise.y * e * (1.0 - n) * 2.0) - 1.0) * w;
@@ -237,10 +291,11 @@ float tube_erosion(float3 rel, float q, float4 tn, out float relief, float t)
 
 // smoke layering: impacts_sim.hpp KBuf, line for line (the smoke's mean colour, and its colour's trend with depth read
 // off towards the front; lsharp = 0: the plain average)
-struct KB { float t0, mt, mtt, mww, ftau; float3 fc, ct; bool any; };
+struct KB { float t0, mt, mtt, mww, ftau; float3 fc, ct, cmin, cmax; bool any; };
 void kb_add(inout KB kb, float tau_i, float t_i, float w_i, float3 c_i)
 {
-	if (!kb.any) { kb.any = true; kb.t0 = t_i; }
+	if (!kb.any) { kb.any = true; kb.t0 = t_i; kb.cmin = c_i; kb.cmax = c_i; }
+	else { kb.cmin = min(kb.cmin, c_i); kb.cmax = max(kb.cmax, c_i); }
 	float dt = t_i - kb.t0;
 	kb.ftau += tau_i; kb.fc += c_i * tau_i;
 	kb.mt += tau_i * dt; kb.mtt += tau_i * dt * dt; kb.mww += tau_i * w_i * w_i;
@@ -253,7 +308,7 @@ float3 relief_lift(float3 c, float rl)
 	float cm = max(c.r, max(c.g, c.b)), lim = max(lift.x, cm);
 	if (cm <= 1e-6 || lim - cm < 1e-4) return c;
 	float w = lim - cm;
-	return c * ((cm + w * tanh((cm * rl - cm) / w)) / cm);
+	return c * ((cm + w * safe_tanh((cm * rl - cm) / w)) / cm);
 }
 float3 kb_colour(KB kb, float lsharp)
 {
@@ -264,9 +319,34 @@ float3 kb_colour(KB kb, float lsharp)
 	float var = max(kb.mtt / kb.ftau - mean * mean, 0.0) + kb.mww / kb.ftau;
 	float3 cov = kb.ct / kb.ftau - avg * mean;
 	float k = lsharp * (1.0 - exp(-0.5 * kb.ftau)) / (sqrt(var) + 1e-3);
-	return max(avg - cov * k, 0.0);
+	return clamp(avg - cov * k, max(kb.cmin, 0.0), max(kb.cmax, 0.0));   // (impacts_sim.hpp KBuf: never outside the colours there)
 }
 
+// our smoke hides our fire behind it (the project lead 2026-12-17: "our fire effect is not occluded by our smoke"):
+// the shapes come unsorted, so where the smoke and the glow sit along the ray is kept as two depth distributions
+// (the smoke's: mean and spread, its shapes' own depth included; the glow's: its mean), and the glow is dimmed by the
+// smoke in front of it: exp(-tau x P(smoke before glow)), P a logistic stand-in for the normal CDF.
+// A line-for-line copy of impacts_sim.hpp Occl.
+struct OC { float t0, s0, s1, s2, sw, e0, e1; bool any; };
+void oc_add(inout OC oc, float tau_i, float em_i, float t_i, float w_i)
+{
+	if (tau_i <= 0 && em_i <= 0) return;
+	if (!oc.any) { oc.any = true; oc.t0 = t_i; }
+	float dt = t_i - oc.t0;
+	oc.s0 += tau_i; oc.s1 += tau_i * dt; oc.s2 += tau_i * dt * dt; oc.sw += tau_i * w_i * w_i;
+	oc.e0 += em_i; oc.e1 += em_i * dt;
+}
+float oc_through(OC oc)
+{
+	if (oc.s0 <= 1e-6 || oc.e0 <= 1e-9) return 1.0;
+	float m = oc.s1 / oc.s0, te = oc.e1 / oc.e0;
+	float sd = sqrt(max(oc.s2 / oc.s0 - m * m, 0.0) + oc.sw / oc.s0) + 0.5;
+	float before = 1.0 / (1.0 + exp(-1.702 * (te - m) / sd));
+	return exp(-oc.s0 * before * lift.w);   // (lift.w: glow_through - how strongly our smoke dims the glow behind it)
+}
+
+// the game's own light round the pixel (city lights, fires): its picture from before our smoke, blurred (a mip of it)
+Texture2D<float4> SceneLight : register(t12);
 // SV_Target1 (the depth pass's input, bound only when writing depth): x = DCS-style reversed depth of where our smoke
 // sits (its contributions' distance, weighted by their smoke), y = our smoke's opacity
 struct PSOut { float4 c : SV_Target0; float2 d : SV_Target1; };
@@ -291,7 +371,9 @@ PSOut ps_main(VSOut i)
 	}
 
 	float tau = 0, wsum = 0, zt = 0, zw = 0;
+	float dbg_rl = 0, dbg_blob = 0, dbg_dark_b = 0, dbg_dark_t = 0;   // (and the near-black contributions: puffs, tubes)   // (debug_tint: the relief and the puffs' share, weighted by smoke)
 	float3 em = 0;
+	OC oc = (OC)0;   // where along the ray the smoke and the glow sit (impacts_sim.hpp Occl)
 	const float lsharp = noise3.w;
 	KB kb = (KB)0;
 	[loop]
@@ -316,6 +398,9 @@ PSOut ps_main(VSOut i)
 					else I = 0.0;
 				}
 				tau += I * B.rho; kb_add(kb, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), relief_lift(B.col, rl)); em += B.em * I; wsum += I;
+				dbg_rl += I * B.rho * rl; dbg_blob += I * B.rho;
+				{ float3 cc = relief_lift(B.col, rl); if (max(cc.r, max(cc.g, cc.b)) < 0.05) dbg_dark_b += I * B.rho; }
+				oc_add(oc, I * B.rho, I * max(B.em.x, max(B.em.y, B.em.z)), tp, rsqrt(2.0 * max(aa, 1e-12)));
 				zt += I * B.rho * tp; zw += I * B.rho;
 			}
 		}
@@ -328,14 +413,18 @@ PSOut ps_main(VSOut i)
 			{
 				float rl = 1.0;
 				[branch] if (noise.w >= 0.5 && T.nz.w > 0 && (I * T.rho >= 1e-3 || I * max(T.em.x, max(T.em.y, T.em.z)) >= 1e-3))
-					I *= tube_erosion(d * tp - T.a, tq, T.nz, rl, tp);
+					I *= tube_erosion(d * tp - T.a, tq, T.nz, rl, tp, T.b - T.a, T.s);
 				tau += I * T.rho; kb_add(kb, I * T.rho, tp, T.s, relief_lift(T.col, rl)); em += T.em * I; wsum += I;
+				dbg_rl += I * T.rho * rl;
+				{ float3 cc = relief_lift(T.col, rl); if (max(cc.r, max(cc.g, cc.b)) < 0.05) dbg_dark_t += I * T.rho; }
+				oc_add(oc, I * T.rho, I * max(T.em.x, max(T.em.y, T.em.z)), tp, T.s);
 				zt += I * T.rho * tp; zw += I * T.rho;
 			}
 		}
 	}
 	float a = 1.0 - exp(-tau);
 	float3 smoke = tau > 1e-9 ? kb_colour(kb, lsharp) * a : 0;
+	em *= oc_through(oc);   // the fire behind our smoke is hidden by it
 	float3 glow = 1.0 - exp(-em);
 	float gm = max(glow.r, max(glow.g, glow.b));
 	float trans = exp(-tau);
@@ -347,13 +436,38 @@ PSOut ps_main(VSOut i)
 		float3 smoke_unpremult = soft_clip(a > 1e-6 ? smoke / a : 0);   // relief can lift lit bulges past white
 		// expo.w: extra HDR gain on self-lit glows, so flashes and fire reach DCS's own bloom
 		col = to_hdr(smoke_unpremult, expo.x) * a * (1.0 - gm) + glow_to_hdr(em, expo.y) * max(expo.w, 1e-3);
+		// lit by the game's light round it too (as its own smoke is): the blurred picture, scattered by our smoke
+		[branch] if (lift.y > 0) col += max(SceneLight.SampleLevel(NoiseSmp, saturate(i.pos.xy * screen.zw), lift.z).rgb, 0.0) * (lift.y * 0.8 * a * (1.0 - gm));
 	}
 	else
 	{
 		col = (smoke * (1.0 - gm) + glow) * depthInfo.y;
 	}
+	// debug_tint (config, live): what made each pixel's smoke colour, as a colour (test only)
+	//  1: how far the layering moved it from the plain average (black none .. red 0.5 or more)
+	//  2: the bulges' relief (blue: darkened to 0.3, grey: none, red: lifted to 1.5)
+	//  3: puffs (green) vs tubes (blue)
+	//  4: the depth spread the layering divides by (red: under 0.5 m .. black: 10 m or more)
+	uint dmode = (tiles.w >> 1) & 15u;
+	if (dmode != 0 && tau > 1e-6)
+	{
+		float3 dc = 0;
+		float ft = max(kb.ftau, 1e-12);
+		if (dmode == 1) { float3 avg = kb.fc / ft; float sh = max(abs(kb_colour(kb, lsharp) - avg).r, max(abs(kb_colour(kb, lsharp) - avg).g, abs(kb_colour(kb, lsharp) - avg).b)); dc = float3(saturate(sh / 0.5), 0, 0); }
+		else if (dmode == 2) { float r = dbg_rl / max(tau, 1e-12); dc = r < 1.0 ? lerp(float3(0, 0, 1), float3(0.5, 0.5, 0.5), saturate((r - 0.3) / 0.7)) : lerp(float3(0.5, 0.5, 0.5), float3(1, 0, 0), saturate((r - 1.0) / 0.5)); }
+		else if (dmode == 3) { float b = dbg_blob / max(tau, 1e-12); dc = float3(0, b, 1.0 - b); }
+		else if (dmode == 5) { dc = gm >= 0 ? float3(saturate(gm), 0, 0) : float3(0, 0, 1); }   // the glow blanking the smoke (red), or negative (blue)
+		else if (dmode == 0) { }
+		else if (dmode == 6 + 2) { dc = float3(saturate(dbg_dark_b / max(tau, 1e-12) * 4.0), 0.3 * saturate(1.0 - (dbg_dark_b + dbg_dark_t) / max(tau, 1e-12) * 4.0), saturate(dbg_dark_t / max(tau, 1e-12) * 4.0)); }   // 8: near-black contributions - red puffs, blue tubes, green none
+		else if (dmode == 9) { dc = lift.y > 0 ? saturate(SceneLight.SampleLevel(NoiseSmp, saturate(i.pos.xy * screen.zw), lift.z).rgb * 4.0) : float3(1, 0, 1); }   // 9: the scene light it gets (magenta: off)
+		else if (dmode == 7) { float3 av = kb.fc / ft; bool out_ = any(av < kb.cmin - 0.02) || any(av > kb.cmax + 0.02); dc = out_ ? float3(1, 0, 0) : float3(0, 0.4, 0); }   // the average outside the colours there: a negative weight
+		else if (dmode == 6) { dc = saturate(kb.fc / ft); }                                         // the plain average colour, raw
+		else if (dmode == 4) { float mean = kb.mt / ft; float var = max(kb.mtt / ft - mean * mean, 0.0) + kb.mww / ft; dc = float3(1.0 - saturate((sqrt(var) - 0.5) / 9.5), 0, 0); }
+		col = (expo.z > 0.5 ? to_hdr(dc, expo.x) : dc) * a;
+	}
 	// last line of defence: a non-finite value in DCS's HDR scene spreads through its bloom / exposure to a black screen
-	if (any(!isfinite(col)) || !isfinite(trans)) discard;
+	// (on the bits: the compiler may fold isfinite away, as it did - NaN / inf have every exponent bit set)
+	if (any((asuint(col) & 0x7f800000u) == 0x7f800000u) || (asuint(trans) & 0x7f800000u) == 0x7f800000u) discard;
 	col = min(col, 1000.0);                                       // and nothing near half-float overflow (65504)
 	if ((tiles.w & 1u) != 0) { col += float3(0.15, 0, 0); }        // debug: tint every tile with work
 	else if (trans > 0.999 && gm < 1e-3) discard;

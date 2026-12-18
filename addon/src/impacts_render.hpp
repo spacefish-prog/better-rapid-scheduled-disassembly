@@ -28,6 +28,7 @@ public:
 		rel(ps_dms_); rel(ps_dss_); rel(dss_write_); rel(aux_tex_); rel(aux_rtv_); rel(aux_srv_); rel(dsv_); dsv_res_ = nullptr; aux_w_ = aux_h_ = aux_n_ = 0;
 		rel(ps_probe_); rel(rs_scissor_); rel(cb_probe_);
 		rel(ps_hgm_); rel(ps_hgs_); rel(ps_hput_); rel(cb_heal_); rel(blend_rgb_); rel(heal_tex_); rel(heal_rtv_); rel(heal_srv_); heal_w_ = 0;
+		rel(light_srv_); rel(light_tex_); light_w_ = 0;
 		rel(scene_srv_); scene_res_ = nullptr; rel(scene_rtv_); scene_rtv_res_ = nullptr;
 		for (auto& b : bufs_) { rel(b.buf); rel(b.srv); b.cap = 0; }
 		rel(depth_srv_); depth_res_ = nullptr;
@@ -105,9 +106,10 @@ public:
 	}
 
 	// draws into back buffer bb using depth resource (may be null). Returns false (and draws nothing) on any failure.
+	std::string light_note;   // (what the scene light did last, for the log: format, samples, made or why not)
 	bool draw(ID3D11DeviceContext* ctx, ID3D11Texture2D* bb, ID3D11Resource* depth, const CamView& cv, const Binned& B,
 	          int tile, uint32_t debug_flags, const LogFn& log, float gain = 1.0f, float expo_cur = 0.0f, float expo_ref = 0.0f,
-	          float glow_gain = 1.0f, float depth_write_alpha = 0.0f)
+	          float glow_gain = 1.0f, float depth_write_alpha = 0.0f, float scene_light = 0.0f, float scene_light_mip = 5.0f)
 	{
 		if (!dev_ || B.list.empty()) return false;
 		ID3D11DeviceContext1* c1 = nullptr;
@@ -143,7 +145,9 @@ public:
 			f.noise3[3] = B.layers > 0 ? float(B.layer_sharp) : 0.0f;
 			f.noise4[0] = float(B.nz.surface); f.noise4[1] = float(B.nz.shape); f.noise4[2] = float(B.nz.crease); f.noise4[3] = float(B.nz.rim);
 			f.noise5[0] = float(B.nz.sharp); f.noise5[1] = float(B.nz.wisp); f.noise5[2] = float(B.nz.wisp_freq); f.noise5[3] = float(B.nz.roll);
-			f.lift[0] = float(B.nz.lift_top); f.lift[1] = f.lift[2] = f.lift[3] = 0.0f;
+			f.lift[0] = float(B.nz.lift_top); f.lift[1] = 0.0f; f.lift[2] = scene_light_mip; f.lift[3] = float(B.nz.glow_through);   // (lift.y: scene light, set below once its copy is made)
+			f.noise6[0] = float(B.nz.c_detail); f.noise6[1] = float(B.nz.c_edge); f.noise6[2] = float(B.nz.c_wisp); f.noise6[3] = float(B.nz.c_sharp);
+			f.lift[1] = scene_light > 0 && light_ok_for(bb) ? scene_light : 0.0f;
 			D3D11_MAPPED_SUBRESOURCE m;
 			if (FAILED(ctx->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) ok = false;
 			else { std::memcpy(m.pData, &f, sizeof f); ctx->Unmap(cb_, 0); }
@@ -158,6 +162,10 @@ public:
 			ctx->PSSetShader(ms ? ps_ms_ : ps_ss_, nullptr, 0);
 			ID3D11ShaderResourceView* srvs[6] = {bufs_[0].srv, bufs_[1].srv, bufs_[2].srv, bufs_[3].srv, dsrv, noise_srv_};
 			ctx->PSSetShaderResources(0, 6, srvs);
+			// the game's own light round each pixel (city lights, fires, ...): the picture as it is before our smoke, blurred
+			// down its mip chain, read by the smoke at its pixel (the project lead 2026-12-18: "the stock smoke is
+			// illuminated by the city nearby, we need ours to be as well")
+			if (scene_light > 0 && light_for(ctx, bb)) ctx->PSSetShaderResources(12, 1, &light_srv_);
 			ctx->PSSetSamplers(0, 1, &noise_smp_);
 			ctx->PSSetConstantBuffers(0, 1, &cb_);
 			// writing depth: our smoke's depth + opacity go to an extra target (same size / samples as the picture),
@@ -195,6 +203,7 @@ public:
 			q_end(ctx);
 			ID3D11ShaderResourceView* none[6] = {};
 			ctx->PSSetShaderResources(0, 6, none);
+			{ ID3D11ShaderResourceView* n1 = nullptr; ctx->PSSetShaderResources(12, 1, &n1); }
 			ctx->OMSetRenderTargets(0, nullptr, nullptr);
 			c1->SwapDeviceContextState(prev, nullptr);
 			if (prev) prev->Release();
@@ -338,6 +347,36 @@ private:
 	ID3D11ShaderResourceView* heal_srv_ = nullptr;
 	int heal_w_ = 0, heal_h_ = 0;
 	ID3D11Resource *scene_res_ = nullptr, *scene_rtv_res_ = nullptr;
+	// the scene light: a copy of the picture with its mip chain (resolved if multisampled), remade on a size / format change
+	ID3D11Texture2D* light_tex_ = nullptr;
+	ID3D11ShaderResourceView* light_srv_ = nullptr;
+	UINT light_w_ = 0, light_h_ = 0; DXGI_FORMAT light_fmt_ = DXGI_FORMAT_UNKNOWN;
+	static bool light_fmt_ok(DXGI_FORMAT f) { return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_R32G32B32A32_FLOAT; }
+	bool light_ok_for(ID3D11Texture2D* bb) const { if (!bb) return false; D3D11_TEXTURE2D_DESC d{}; bb->GetDesc(&d); return light_fmt_ok(d.Format); }
+	bool light_for(ID3D11DeviceContext* ctx, ID3D11Texture2D* bb)
+	{
+		D3D11_TEXTURE2D_DESC d{}; bb->GetDesc(&d);
+		light_note = "format " + std::to_string(int(d.Format)) + ", " + std::to_string(d.SampleDesc.Count) + " sample(s), " + std::to_string(d.Width) + "x" + std::to_string(d.Height);
+		if (!light_fmt_ok(d.Format)) { light_note += ": no mips for this format - off"; return false; }
+		if (!light_tex_ || d.Width != light_w_ || d.Height != light_h_ || d.Format != light_fmt_) {
+			if (light_srv_) { light_srv_->Release(); light_srv_ = nullptr; }
+			if (light_tex_) { light_tex_->Release(); light_tex_ = nullptr; }
+			D3D11_TEXTURE2D_DESC t{};
+			t.Width = d.Width; t.Height = d.Height; t.MipLevels = 0; t.ArraySize = 1; t.Format = d.Format; t.SampleDesc.Count = 1;
+			t.Usage = D3D11_USAGE_DEFAULT; t.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET; t.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+			if (FAILED(dev_->CreateTexture2D(&t, nullptr, &light_tex_)) || FAILED(dev_->CreateShaderResourceView(light_tex_, nullptr, &light_srv_))) {
+				if (light_tex_) { light_tex_->Release(); light_tex_ = nullptr; }
+				light_srv_ = nullptr; light_w_ = 0;
+				return false;
+			}
+			light_w_ = d.Width; light_h_ = d.Height; light_fmt_ = d.Format;
+		}
+		if (d.SampleDesc.Count > 1) ctx->ResolveSubresource(light_tex_, 0, bb, 0, d.Format);
+		else ctx->CopySubresourceRegion(light_tex_, 0, 0, 0, 0, bb, 0, nullptr);
+		ctx->GenerateMips(light_srv_);
+		light_note += ": copied, mips made";
+		return true;
+	}
 	ID3D11ShaderResourceView* scene_srv_ = nullptr;
 	ID3D11RenderTargetView* scene_rtv_ = nullptr;
 	bool heal_for(int w, int h)

@@ -12,6 +12,8 @@ RS=third_party/reshade/include
 
 clang++ -std=c++20 -O1 -Wall -Wextra -o build/test_math tests/test_math.cpp
 ./build/test_math
+clang++ -std=c++20 -O2 -Wall -Wextra -o build/test_wake tests/test_wake.cpp
+./build/test_wake ..
 clang++ -std=c++20 -O2 -Wall -Wextra -o build/test_impacts tests/test_impacts.cpp
 ./build/test_impacts ..
 [ "${1:-}" = test ] && exit 0

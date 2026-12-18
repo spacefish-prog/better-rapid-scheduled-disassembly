@@ -445,18 +445,35 @@ def shade(o, d, zmax, tubes, blobs):
     """Composite of all primitives along the rays: premultiplied colour (N,3), transmittance (N,), mean depth (N,)."""
     N = len(d)
     tau = np.zeros(N); tc = np.zeros((N, 3)); em = np.zeros((N, 3)); wt = np.zeros(N); wz = np.zeros(N)
+    # where the smoke and the glow sit along each ray (impacts_sim.hpp Occl): s0..sw the smoke's depth spread, e0/e1 the glow's
+    s0 = np.zeros(N); s1 = np.zeros(N); s2 = np.zeros(N); sw = np.zeros(N); e0 = np.zeros(N); e1 = np.zeros(N)
+
+    def occ(tt, I, emax, t, w):
+        nonlocal s0, s1, s2, sw, e0, e1
+        ee = I * emax[None, :]
+        s0 = s0 + tt.sum(1); s1 = s1 + (tt * t).sum(1); s2 = s2 + (tt * t * t).sum(1); sw = sw + (tt * w * w).sum(1)
+        e0 = e0 + ee.sum(1); e1 = e1 + (ee * t).sum(1)
     if tubes is not None:
         I, tr_ = tube_integral(o, d, tubes["a"], tubes["b"], tubes["s"], zmax)
         tt = I * tubes["rho"][None, :]
         tau += tt.sum(1); tc += tt @ tubes["col"]; em += I @ tubes["em"]
         wt += I.sum(1); wz += (I * tr_).sum(1)
+        occ(tt, I, tubes["em"].max(1), tr_, np.broadcast_to(tubes["s"][None, :], I.shape))
     if blobs is not None:
         I, tr_ = blob_integral(o, d, blobs["c"], blobs["M"], zmax)
         tt = I * blobs["rho"][None, :]
         tau += tt.sum(1); tc += tt @ blobs["col"]; em += I @ blobs["em"]
         wt += I.sum(1); wz += (I * tr_).sum(1)
+        aa = np.maximum(np.einsum("nki,ni->nk", np.einsum("kij,nj->nki", blobs["M"], d), d), 1e-12)
+        occ(tt, I, blobs["em"].max(1), tr_, 1.0 / np.sqrt(2.0 * aa))
     a = 1.0 - np.exp(-tau)
     smoke = np.where(tau[:, None] > 1e-9, tc / np.maximum(tau, 1e-9)[:, None], 0.0) * a[:, None]
+    # our smoke hides our fire behind it: the glow dimmed by the smoke in front of it (a logistic stand-in for the normal CDF)
+    ok = (s0 > 1e-6) & (e0 > 1e-9)
+    m = s1 / np.maximum(s0, 1e-30); te = e1 / np.maximum(e0, 1e-30)
+    sd = np.sqrt(np.maximum(s2 / np.maximum(s0, 1e-30) - m * m, 0.0) + sw / np.maximum(s0, 1e-30)) + 0.5
+    before = 1.0 / (1.0 + np.exp(-1.702 * (te - m) / sd))
+    em = em * np.where(ok, np.exp(-s0 * before), 1.0)[:, None]
     glow = 1.0 - np.exp(-em)                       # soft saturation: hot cores stay coloured, never flat white blocks
     col = smoke * (1 - glow.max(1, keepdims=True)) + glow
     return col, np.exp(-tau), np.where(wt > 1e-6, wz / np.maximum(wt, 1e-9), np.inf)

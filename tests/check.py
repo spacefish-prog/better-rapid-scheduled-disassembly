@@ -6,7 +6,7 @@ renderer: a camera packet every frame (exactly the camera, in mfx_math.hpp's for
 air burst (impacts_sim.hpp's format) - only while the renderer's heartbeat is fresh. Writes the real Lua output to
 addon/tests/data/lua_events.txt and lua_camera.txt; addon/tests/test_impacts.cpp parses both with the C++ parsers.
 """
-import json, math, os, subprocess, sys
+import re, json, math, os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -38,11 +38,14 @@ def run(**env):
     menu = [l["menu"] for l in lines[1:] if "menu" in l]
     check(menu == [], "no terrain or export reads outside a mission (the main menu: DCS crashes) - " + (", ".join(sorted(set(menu))) or "none"))
     evs = open(ev_path).read().splitlines() if os.path.exists(ev_path) else []
-    return meta, logs, udp, evs, second
+    global last_all_lines
+    last_all_lines = evs
+    return meta, logs, udp, [l for l in evs if not l.startswith("C ")], second
 
 
 # ---------------------------------------------------------------- renderer running
 meta, logs, udp, evs, _ = run(MFX_CORE_ALIVE="1")
+all_lines = last_all_lines
 
 # loader: logic loaded at start, a live edit picked up, a broken save refused while the hook keeps running
 check(any("logic loaded (DCS start)" in l for l in logs), "loader loads the logic at DCS start")
@@ -77,7 +80,10 @@ want_g = [(2 + 120 * k) / 60 for k in range(len(ts_g))]   # frame 2, then every 
 check(all(abs(a - b) < 0.06 for a, b in zip(ts_g, want_g)), f"geo time = mission start + model time ({ts_g[:3]}... vs {[round(w, 2) for w in want_g[:3]]})")
 open(os.path.join(ROOT, "addon", "tests", "data", "lua_geo.txt"), "w").write("\n".join(d for _, _, d in geo) + "\n")
 
-# bursts: the four missile air bursts, nothing for the bomb or for the missile that only left the export
+# bursts: the four missile air bursts, nothing for the bomb; the slow, high missile that only left the export is sent
+# as a POSSIBLE burst ("C " line: drawn only where the game's own burst effect starts with it)
+cand = [l.split()[1:] for l in all_lines if l.startswith("C ")]
+check([c[10] for c in cand] == ["AIM_9X"], f"the missile that only left the export is sent as a possible burst, nothing else is ({[c[10] for c in cand]})")
 ev = [l.split() for l in evs]
 # 14 fields, then the ground block: "g 150.0 9" + 81 terrain heights + the water flag + "m" and the water mask (the
 # harness's terrain is sea level)
@@ -86,8 +92,9 @@ check(all(e[14:17] == ["g", "150.0", "9"] and all(h == "0.0" for h in e[17:98]) 
       "ground block: a 9 x 9 grid 150 m apart, the terrain's heights, water at sea level, at every grid point")
 by = {e[10]: e for e in ev}
 check(set(by) == {"SA-6_3M9", "SA5B55", "AIM_120C", "SA2V755"}, f"SAM, SA-10, AIM-120 and SA-2 bursts, names made safe ({sorted(by)})")
-check(not any("MK_82" in l or "AIM_9X" in l for l in evs), "no burst for the bomb's ground impact or the missile that only left the export")
-check([int(e[0]) for e in ev] == [1, 2, 3, 4], "burst sequence numbers 1, 2, 3, 4")
+check(not any("MK_82" in l or "AIM_9X" in l for l in evs), "no real burst for the bomb's ground impact or the missile that only left the export")
+seq_all = [int(l.split()[1] if l.startswith("C ") else l.split()[0]) for l in all_lines]
+check(seq_all == list(range(1, len(all_lines) + 1)), f"sequence numbers 1, 2, 3, ... over real and possible bursts ({seq_all})")
 # time since launch (the runaway motor needs the motor still burning): unknown (-1) for missiles already in the air on
 # the hook's first pass; the SA-2 launched at 6 s and burst at 9 s, across the live reload at 7.5 s
 if len(by) == 4:
@@ -148,9 +155,81 @@ check(sum("terrain surface type seen: string:sea" in l for l in logs_s) == 1 and
 data = os.path.join(ROOT, "addon", "tests", "data")
 open(os.path.join(data, "lua_terrain.txt"), "w").write(" ".join(ter[0]) + "\n" + " ".join(ter_h[0]) + "\n" + " ".join(ter_s[0]) + "\n")
 
+# ---------------------------------------------------------------- aircraft (wakes, damage smoke): MFXA1 packets
+air = [d.split() for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXA1")]
+check(len(air) > 0 and all(h == "127.0.0.1" and p == "42071" for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXA1")), "aircraft packets go to 127.0.0.1:42071")
+check(all(len(a) == 22 for a in air), "aircraft packets are 'MFXA1' + 21 fields")
+ids = {a[3] for a in air}
+check(ids == {"401", "402", "404", "405", "407"}, f"the aircraft near the camera are sent, the one 50 km away is not ({sorted(ids)})")
+jet = [a for a in air if a[3] == "401"]
+helo = [a for a in air if a[3] == "402"]
+check(all(a[4] == "1" and a[21] == "MiG-29S" for a in jet) and all(a[4] == "2" and a[21] == "Mi-8MT" for a in helo), "kind 1 aeroplane / 2 helicopter, the DCS type name")
+listed = [a for a in jet if float(a[2]) < 12.0 - 1e-9]
+tail = [a for a in jet if float(a[2]) >= 12.0 - 1e-9]
+check(len(helo) == meta["frames"] and len(listed) == sum(1 for a in helo if float(a[2]) < 12.0 - 1e-9), f"one packet per aircraft per frame while it is listed ({len(listed)} jet, {len(helo)} helicopter)")
+check(tail == [], f"no aircraft packets once the killed jet left the export ({len(tail)})")
+# the kill packet: the aircraft as last seen, then " G 500" and 12 ground heights along its heading; sent three times
+kills = [d for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXK1")]
+kj = [k for k in kills if k.split()[3] == "401"]
+check(len(kj) == 3 and len(set(kj)) == 1, f"the killed jet's kill packet, sent three times, the same each time ({len(kj)})")
+if kj:
+    f = kj[0].split()
+    g = f.index("G")
+    check(g == 22 and f[1:22][1:3] and abs(float(f[2]) - 11.9833) < 0.02 and abs(float(f[5]) - (-2000 + 200 * float(f[2]))) < 0.5 and abs(float(f[6]) - 3000) < 0.01,
+          f"as last seen: time {f[2]}, x {f[5]}, height {f[6]}")
+    check(f[21] == "MiG-29S" and f[16] == "11.36" and abs(float(f[8]) - 200) < 1 and float(f[15]) == 1, "its type, span, velocity, damage 1")
+    fi = f.index("F") if "F" in f else len(f)
+    check(f[g + 1] == "500" and fi - g - 2 == 12 and all(abs(float(x)) < 1e4 for x in f[g + 2:fi]), f"the ground every 500 m along its heading ({fi - g - 2} heights)")
+    # its fuel as the mission last read it alive (the project lead 2026-12-17: burn by the fuel on board)
+    check(f[fi:] == ["F", "1240", "3376"], f"its fuel: {f[fi:]} (should be F 1240 3376)")
+    open(os.path.join(ROOT, "addon", "tests", "data", "lua_kill.txt"), "w").write(kj[0] + "\n")
+red2 = [a for a in air if a[3] == "404"]
+check(len(red2) > 0 and max(float(a[2]) for a in red2) < 6.0, "an unhurt aircraft that leaves the export is not carried on")
+check(sum("aircraft killed near the camera: Red-1" in l for l in logs) == 1, "the kill near the camera is logged once")
+check(not any("wreck probe" in l for l in logs) and not any("frame error" in l for l in logs), "the wreck probe is off by default; no frame error")
+crash = [a for a in air if a[3] == "405"]
+check(len(crash) > 0 and not [k for k in kills if k.split()[3] == "405"] and any("ended, not destroyed (damage 0.30): Red-3" in l for l in logs),
+      "an aircraft its pilot ejected from is not a kill: its in-sim damage decides (the project lead 2026-12-17)")
+# DCS's own falling wreck (its mission handle), sent as read (~10 a second) until it is down
+wr = [d.split() for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXW1")]
+w401 = [w for w in wr if w[3] == "401"]
+check(len(w401) >= 15 and all(len(w) in (11, 17) for w in w401) and all(len(w) == 17 for w in w401[:-1]) and w401[0][11:] == ["0.000", "-0.600", "0.800", "0.000", "0.800", "0.600"],
+      f"the killed jet's wreck is sent as the mission reports it, how it lies too ({len(w401)} reports)")
+check(all(abs(float(w[4]) - (-2000 + 200 * min(float(w[2]), 14.0))) < 25 and abs(float(w[5]) - (3000 - 25 * max(min(float(w[2]), 14.0) - 12, 0) ** 2)) < 6 for w in w401),
+      "each report where the mission's handle put the wreck")
+check(w401 and w401[-1][10] == "0" and sum(1 for w in w401 if w[10] == "0") == 1, "the last report says it is down, and then they stop")
+check(min(float(w[2]) for w in w401) >= 11.9, "wreck reports start with the kill")
+check(sum("wreck of Red-1 down at" in l for l in logs) == 1, "the wreck coming down is logged once")
+w407 = [w for w in wr if w[3] == "407"]
+check(len(w407) >= 5 and float(w407[0][2]) >= 9.3, f"a pilotless airframe gone from the export, its first wreck report a few reads late, is still followed ({len(w407)} reports)")
+check(not any("no wreck reported" in l for l in logs if "Red-1" in l or "Red-4" in l), "no 'no wreck reported' for kills whose wreck was reported")
+open(os.path.join(ROOT, "addon", "tests", "data", "lua_wreck.txt"), "w").write("\n".join(" ".join(w) for w in w401) + "\n")
+check(not [k for k in kills if k.split()[3] == "404"], "an unhurt aircraft that left the export is no kill")
+check(all(h == "127.0.0.1" and p == "42071" for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXK1")), "kill packets go to 127.0.0.1:42071")
+jv = [[float(x) for x in a[8:11]] for a in jet[5:] if float(a[2]) < 12.0]
+check(all(abs(v[0] - 200) < 1 and abs(v[1]) < 1e-6 and abs(v[2]) < 1e-6 for v in jv), "the jet's velocity worked out from its positions (200 m/s north)")
+check(all(abs(float(a[11]) - 1) < 1e-3 and abs(float(a[13])) < 1e-3 for a in jet), "the nose's direction from heading 0 = north")
+check(all(abs(float(a[14]) - 3000) < 0.2 for a in listed) and all(abs(float(a[14]) - 300) < 0.2 for a in helo), "height above the ground carried")
+check(all(a[16:19] == ["11.36", "17.32", "14000"] for a in jet) and all(a[16:19] == ["21.30", "25.20", "11000"] for a in helo), "span, length and mass from the unit's description")
+check(all(abs(float(a[19]) - meta["wind"][0]) < 0.01 and abs(float(a[20]) - meta["wind"][1]) < 0.01 for a in jet), "the mission wind at the aircraft")
+dmg = [(float(a[2]), float(a[15])) for a in jet]
+check(all(d == 0 for t, d in dmg if t < 4.0), "no damage before the hit")
+check(all(abs(d - 0.6) < 1e-6 for t, d in dmg if 4.6 <= t < 8.0), "after the hit: damage 1 - life / life0 = 0.6, within a poll")
+check(all(d == 1 for t, d in dmg if t >= 8.6), "destroyed: damage 1, within a poll")
+check(all(float(a[15]) == 0 for a in helo), "the untouched helicopter: no damage")
+check(sum("aircraft hit: Red-1, hit 1 time(s), life 40.000 of 100.000 -> damage 0.60" in l for l in logs) == 1, "the hit is logged once, with what DCS reported")
+check(sum("aircraft destroyed: Red-1 (mission event 28, events 2,28,, unit gone); still in the export: yes" in l for l in logs) == 1, "the destruction is logged once, with the mission's events, and whether the wreck is still listed")
+check(sum("no longer in the export near the camera: Red-1 (damage 1.00" in l for l in logs) == 1, "the wreck leaving the export is logged once")
+check(any("aircraft damage recorder in the mission (scripting): true" in l for l in logs), "the damage recorder goes into the mission")
+check(any("(object id 401: in the export by id yes, by name yes)" in l for l in logs), "the hit line says how the export matched the unit")
+check(sum("aircraft seen: Red-1, export id 401, mission id 401 (same)" in l for l in logs) == 1 and sum("aircraft seen: Red-H, export id 402, mission id 16781825 (different)" in l for l in logs) == 1, "each aircraft's export and mission ids logged once")
+open(os.path.join(ROOT, "addon", "tests", "data", "lua_aircraft.txt"), "w").write(
+    "\n".join(" ".join(a) for a in (jet[:2] + helo[:2] + [x for x in jet if float(x[15]) > 0][:2])) + "\n")
+
 # ---------------------------------------------------------------- renderer not running / switched off / far away
 _, _, udp_n, evs_n, _ = run()
 check(evs_n == [] and len(udp_n) > 0, "no heartbeat: no bursts sent (DCS's own explosions), the camera still flows")
+check(not any("MFXA1" in u for u in udp_n), "no heartbeat: no aircraft packets")
 _, _, _, evs_s, _ = run(MFX_CORE_ALIVE="1", MFX_CORE_STALE="1")
 check(evs_s == [], "stale heartbeat (renderer stopped): no bursts sent")
 _, _, _, evs_o, _ = run(MFX_CORE_ALIVE="1", MFX_AIRBURST_OFF="1")
@@ -176,4 +255,41 @@ check(not any(l.startswith("diag ") for l in logs), "diagnostics off by default:
 if fails:
     print(f"{len(fails)} FAILED")
     sys.exit(1)
+# the test range in a stub mission: an SA-11 battery put down, replaced in the same place once out of missiles; aircraft (blue) sent over; all
+# removed on stop
+rr = subprocess.run(["luajit", os.path.join(ROOT, "tests", "range_sim.lua"), os.path.join(ROOT, "src", "missile_fx", "mfx_range.lua")], capture_output=True, text=True)
+m = re.search(r"RANGE sams (\d+) aircraft (\d+) emptied (\d+) errors (\d+) bad (\d+) left (\d+)", rr.stdout)
+check(m and int(m[1]) == 2 and int(m[2]) >= 5 and int(m[3]) == 1 and m[4] == "0" and m[5] == "0" and m[6] == "0", f"the test range: {rr.stdout.strip()} {rr.stderr.strip()[-300:]}")
+mr = re.search(r"RELOAD at (\d+)", rr.stdout)
+check(mr and 105 <= int(mr[1]) <= 110, f"the test range asks for a reload 25 s after its fifth launch (T 80): {rr.stdout.strip()[-80:]}")
+# missile motors (MFXM1): each type's motor read from the game's data (resource_by_unique_name), sent only for missiles
+# whose launch the hook saw; the renderer lays smoke only while that motor burns (the C++ test reads these lines)
+msl = [d for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXM1")]
+mo = {}
+for d in msl:
+    f = d.split()
+    mo.setdefault(f[4], f[14:f.index("G")] if "G" in f else f[14:])
+check(mo.get("AIM_120C") == "0.00 0.00 8.00 0.050 0.00 0.00 0.000 0.800 0.800 0.800 1 1.80 0.178".split(), f"AIM_120C's motor from its stage table: {mo.get('AIM_120C')}")
+check(mo.get("SA5B55") == "0.90 0.90 11.50 1.000 0.00 0.00 0.000 1.000 1.000 1.000 0 4.10 0.860".split(), f"SA5B55's motor (0.9 s delay, 10.6 s boost): {mo.get('SA5B55')}")
+check(mo.get("AIM_9X") == "0.00 0.00 0.00 0.000 0.00 5.20 0.500 0.700 0.700 0.700 1 1.50 0.127".split(), f"AIM_9X's motor from booster/march: {mo.get('AIM_9X')}")
+# the terrain round the launcher (the burst lines' ground block, " G cx cz g ..."), centred where it was first seen and
+# sent for its first 5 s only: the renderer's launch cloud reads it
+g818 = [d.split() for d in msl if d.split()[3] == "818"]
+with_g = [f for f in g818 if "G" in f]
+first = g818[0] if g818 else None
+check(with_g and all(float(f[11]) < 5.0 + 0.1 for f in with_g) and any(float(f[11]) > 5.5 for f in g818 if "G" not in f),
+      f"SA5B55: the launcher's ground block in its first 5 s only ({len(with_g)} of {len(g818)} packets)")
+check(with_g and with_g[0][with_g[0].index("G") + 1:with_g[0].index("G") + 3] == [f"{float(first[5]):.1f}", f"{float(first[7]):.1f}"] and with_g[0][with_g[0].index("G") + 3] == "g",
+      f"SA5B55: the ground block centred where it was first seen: {with_g[0][with_g[0].index('G'):with_g[0].index('G') + 6] if with_g else None}")
+check(mo.get("SA2V755") == ["-"], f"SA2V755: not in the game's data, sent as '-': {mo.get('SA2V755')}")
+check(mo.get("SA-6_3M9") == ["-"] and not any(d.split()[3] == "121" and d.split()[4] != "SA-6_3M9" for d in msl), f"a name with a space goes out as one field (SA-6_3M9): {sorted(mo)}")
+unseen = {d.split()[3] for d in msl} & {"303", "808", "909", "101"}
+check(not unseen, f"missiles already flying when the hook started (launch unseen) get no motor smoke: {sorted(unseen)}")
+fl = sorted(float(d.split()[11]) for d in msl if d.split()[3] == "818")
+check(fl and fl[0] < 0.2 and fl[-1] > 12, f"SA5B55's time since launch runs from its launch: {fl[:1]} .. {fl[-1:]}")
+open(os.path.join(ROOT, "addon", "tests", "data", "lua_missile.txt"), "w").write("\n".join(d for i, d in enumerate(msl) if d.split()[3] in ("313", "818", "919", "505", "121") and i % 2 == 0) + "\n")
+# the mission-side recorder itself (its real chunks, stub DCS): fuel read at the hit, kept after death
+rc = subprocess.run(["luajit", os.path.join(HERE, "recorder_sim.lua"), os.path.join(ROOT, "src", "missile_fx", "mfx_logic.lua")], capture_output=True, text=True)
+check("RECORDER hit-kill 2000,4000 live 800,4000 dead-listed 800,4000" in rc.stdout,
+      f"the recorder's fuel: {rc.stdout.strip()} {rc.stderr.strip()[-300:]} (should be 2000 at the hit-kill, 800 live, 800 kept once dead)")
 print("hook OK")
