@@ -37,6 +37,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <mutex>
 #include <atomic>
 #include <string>
@@ -103,6 +104,7 @@ void fx_load_classes();
 enum { FX_KILL = 0, FX_LAUNCH = 1 };
 void kill_packet(const mfx::KillIn& k);   // a killed aircraft: its fireball and falling wreck (below)
 void missile_packet(const mfx::MissileIn& m);   // a flying missile: its motor smoke (below)
+void launch_view_packet(const mfx::MissileIn& m, mfx::LiveTrail* T, bool smoking = false);   // (the launch view, below)
 void wreck_packet(const mfx::WreckTrack& w);   // where DCS's own wreck is (below)
 void udp_drain()
 {
@@ -881,6 +883,8 @@ struct PairMapBuilder {
 };
 PairMapBuilder g_pairmap;
 uint64_t g_air_packets = 0, g_trails_started = 0;
+// when each aircraft was first reported damaged (model time): a kill long after that is not drawn (wreck.lethal_within_s)
+std::unordered_map<uint64_t, double> g_first_hurt;
 double g_wake_ms = 0;   // this frame's wake displacement (for the perf line)
 void air_packet(const mfx::AirIn& a)
 {
@@ -891,6 +895,11 @@ void air_packet(const mfx::AirIn& a)
 	// prune here too: with no smoke alive the frame's drawing (which also prunes) never runs, and wakes would pile up
 	static double last_prune = -1e9;
 	if (std::fabs(a.t - last_prune) >= 1.0) { last_prune = a.t; g_wake.prune(a.t, wc); }
+	if (a.damage > 0.01) {   // (damage -1: not known)
+		auto it = g_first_hurt.find(a.id);
+		if (it == g_first_hurt.end() || a.t < it->second - 1.0) g_first_hurt[a.id] = a.t;   // (or the mission restarted)
+	}
+	if (g_first_hurt.size() > 4096) g_first_hurt.clear();
 	const mfx::DamageCfg dc(g_icfg);
 	ActiveShot* tr = nullptr;
 	for (auto& sh : g_shots) if (sh.trail && !sh.wreck && !sh.trail->missile && sh.trail->air_id == a.id && !sh.trail->ended) { tr = &sh; break; }
@@ -937,21 +946,22 @@ void missile_packet(const mfx::MissileIn& m)
 			const double xb = m.mo.known ? m.mo.xback : 1.5;
 			C.p0 = m.p - u * (0.5 * C.acc * m.flight * m.flight + xb);
 			C.u = u; C.wind = m.wind; C.ground = m.ground;
+			C.k = lc.size_k(m.mo.known ? m.mo.dia : 0.0);
 			const double agl = C.p0.y - C.gy(C.p0.x, C.p0.z);
 			if (agl < lc.near_m) {
 				ActiveShot sh{};
 				sh.t0 = C.t0;
 				sh.launch = std::make_shared<mfx::LaunchCloud>(C);
 				sh.id = ++g_shot_ids;
-				sh.sim.life_max = C.end_t(lc) - C.t0;
+				sh.sim.life_max = C.end_t(lc.scaled(C.k)) - C.t0;
 				g_shots.push_back(std::move(sh));
-				logf("launch cloud: %s (id %llu) from %.1f m above the ground, launched %.0f deg up, %.0f m/s^2", m.name.c_str(), (unsigned long long)m.id, agl,
-				     std::asin(std::clamp(u.y, -1.0, 1.0)) * 57.2958, C.acc);
+				logf("launch cloud: %s (id %llu) from %.1f m above the ground, launched %.0f deg up, %.0f m/s^2, size x%.2f (%.3f m across)", m.name.c_str(), (unsigned long long)m.id, agl,
+				     std::asin(std::clamp(u.y, -1.0, 1.0)) * 57.2958, C.acc, C.k, m.mo.known ? m.mo.dia : 0.0);
 			}
 		}
 	}
 	const mfx::MotorSmokeCfg mc(g_icfg);
-	if (!mc.on) return;
+	if (!mc.on) { launch_view_packet(m, nullptr); return; }
 	const mfx::DamageCfg dc(g_mcfg);
 	ActiveShot* tr = nullptr;
 	// (a trail whose motor went dark is finished: smoke again - a later pulse, a contrail height crossed - starts a new
@@ -961,7 +971,7 @@ void missile_packet(const mfx::MissileIn& m)
 	const mfx::MotorSmoke ms = mfx::motor_smoke(m, mc);
 
 	if (!tr) {
-		if (ms.op <= 0) return;
+		if (ms.op <= 0) { launch_view_packet(m, nullptr); return; }
 		ActiveShot sh{};
 		sh.t0 = m.t;
 		sh.trail = std::make_shared<mfx::LiveTrail>();
@@ -977,6 +987,7 @@ void missile_packet(const mfx::MissileIn& m)
 	if (ms.op > 0) fx_extend(m.id, m.t + 0.3);   // (and every piece of it the game starts while we lay ours)
 	mfx::LiveTrail& T = *tr->trail;
 	if (ms.op <= 0) logf("motor smoke: %s (id %llu) stops at %.1f s after launch (%s)", m.name.c_str(), (unsigned long long)m.id, m.flight, ms.why);
+	launch_view_packet(m, &T, ms.op > 0);
 	mfx::missile_feed(T, m, mc, dc);
 	tr->sim.life_max = T.done_t(dc) - tr->t0;
 }
@@ -992,6 +1003,14 @@ void kill_packet(const mfx::KillIn& k)
 		if (!sh.wreck) continue;
 		if (sh.wreck->id == k.a.id && std::fabs(sh.wreck->t_kill - k.a.t) < 30.0) return;   // the hook sends each kill a few times
 		if (sh.body == 0 && sh.wreck->falling() && sh.wreck->burns) wrecks++;   // (a wreck with no fuel draws nothing: no slot)
+	}
+	{   // damaged long before it died (lost control, fell out of the sky later): none of our wreck effects
+		auto it = g_first_hurt.find(k.a.id);
+		if (it != g_first_hurt.end() && mfx::late_kill(it->second, k.a.t, kc)) {
+			static uint64_t said = 0;
+			if (said != k.a.id) { said = k.a.id; logf("kill: %s (id %llu) not drawn: first damaged %.1f s before it died", k.a.type.c_str(), (unsigned long long)k.a.id, k.a.t - it->second); }
+			return;
+		}
 	}
 	if (wrecks >= kc.max_wrecks) {
 		static uint64_t said = 0;
@@ -1032,6 +1051,17 @@ void wreck_packet(const mfx::WreckTrack& w)
 			if (sh.wreck->bodies[0].meas_t < 0) logf("kill: following DCS's wreck of %s (id %llu)%s", sh.wreck->type.c_str(), (unsigned long long)w.id,
 			                                          w.lies ? ", and how it lies" : " (DCS gives no orientation: the fire sits on our own tumbling airframe)");
 			if (!w.air && sh.wreck->bodies[0].meas_air) logf("kill: DCS's wreck of %s is down, %.1f s after the kill", sh.wreck->type.c_str(), w.t - sh.wreck->t_kill);
+			{   // how far our wreck is from the game's when a report comes in (the first, then every 0.5 s for 3 s): a gap
+				// here is pulled shut, and everything riding the wreck moves with it
+				const mfx::WreckBody& b0 = sh.wreck->bodies[0];
+				const double since = w.t - sh.wreck->t_kill;
+				static uint64_t said_id = 0; static double said_t = -1;
+				if (b0.meas_t < 0 || (since < 3.0 && (said_id != w.id || w.t - said_t >= 0.5))) {
+					said_id = w.id; said_t = w.t;
+					const mfx::V3 ours = b0.p + b0.v * (w.t - sh.wreck->t_sim);
+					logf("kill: %s's wreck %.1f s after the kill: ours %.0f m from the game's (%s report)", sh.wreck->type.c_str(), since, mfx::len(ours - w.p), b0.meas_t < 0 ? "first" : "later");
+				}
+			}
 			mfx::track(*sh.wreck, w);
 			return;
 		}
@@ -1143,6 +1173,14 @@ void impacts_load_config()
 		ds.type = mfx::Json::Obj;
 		for (auto& [k, v] : tr.obj) ds.obj[k] = v;
 	}
+	// its own light: missile_smoke.light over the shared light (white motor smoke lit whiter than the bursts' grey smoke)
+	const mfx::Json& ml = g_icfg["missile_smoke"]["light"];
+	if (ml.type == mfx::Json::Obj) {
+		mfx::Json& l = g_mcfg.obj["light"];
+		if (l.type != mfx::Json::Obj) l.type = mfx::Json::Obj;
+		for (auto& [k, v] : ml.obj) l.obj[k] = v;
+	}
+	apply_live_sun(g_mcfg);
 }
 
 // this frame's camera: DCS's own rotation (128 bytes before the main projection, rows right/up/forward) and projection,
@@ -1534,6 +1572,171 @@ void mask_release_all()
 	g_mask_bs.clear();
 }
 
+
+// ---------------------------------------------------------------- the launch view
+// (the project lead 2026-12-18: launching from the cockpit, looking down our volumetric trail "isn't ideal ... we need
+// a solution for this so launching air-to-air missiles feels as good as it did in stock DCS. We want the best of both
+// worlds.") A missile launched beside the camera (its launch point within near_m: the player's own shot, or a close
+// external view of a launch) keeps the game's own trail for its first pieces - the game lays a trail in pieces, a new
+// one every few seconds - those that start within stock_s of the launch. Our volumetric trail for it is laid as ever
+// but drawn only from where the game's first hidden piece starts, faded in over blend_s; beyond that it is ours alone.
+// Each of the game's trail pieces is told by what it holds: its newest point carries the missile's velocity then,
+// matched against the missiles the hook reports. No piece of it matched within confirm_s = our trail drawn in full,
+// nothing changed. Config missile_smoke.launch_view {enabled, near_m, stock_s, blend_s, confirm_s}, live.
+uint32_t g_cur_fi = 0; int32_t g_cur_vo = 0;
+struct LaunchViewCfg { bool on = false; double near_m = 60, stock_s = 2.5, blend_s = 0.6, confirm_s = 1.0; };
+LaunchViewCfg lv_cfg()
+{
+	LaunchViewCfg c;
+	if (!g_icfg_ok) return c;
+	const mfx::Json& j = g_icfg["missile_smoke"]["launch_view"];
+	if (j.type != mfx::Json::Obj) return c;
+	c.on = j["enabled"].type == mfx::Json::Null ? true : j["enabled"].b;
+	c.near_m = std::max(0.0, j["near_m"].d(c.near_m));
+	c.stock_s = std::max(0.0, j["stock_s"].d(c.stock_s));
+	c.blend_s = std::max(0.0, j["blend_s"].d(c.blend_s));
+	c.confirm_s = std::max(0.1, j["confirm_s"].d(c.confirm_s));
+	return c;
+}
+struct Handoff { double launch_t = 0, last_t = 0, stock_end_t = 1e30; bool confirmed = false, cancelled = false; std::string name; };
+std::unordered_map<uint64_t, Handoff> g_handoff;   // missile id -> its launch view (under g_gfx_mx)
+struct MslVel { mfx::V3 v; double t = 0; };
+std::unordered_map<uint64_t, MslVel> g_msl_vel;     // every reported missile's latest velocity (under g_gfx_mx)
+struct RibbonOwn { uint64_t owner = 0; double born_t = 0, plen = -1; uint64_t sampled = 0; bool show = false; };
+std::unordered_map<uint64_t, RibbonOwn> g_rown;     // a trail piece (vertex buffer ^ offset) -> its missile (under g_gfx_mx)
+struct RibbonRb { ID3D11Buffer* st = nullptr; bool pending = false; uint64_t frame = 0, key = 0; double t = 0; };
+RibbonRb g_rrb[16];
+bool handoff_active() { for (const auto& [id, h] : g_handoff) if (!h.cancelled && g_cam.t - h.last_t < 2.0) return true; return false; }
+// (g_gfx_mx held) at a trail-piece draw: its newest point copied for reading a few frames later, while a launch view is on
+void ribbon_sample(ID3D11DeviceContext* ctx, ID3D11Buffer* vb, UINT stride, UINT of, uint64_t key)
+{
+	if (stride < 44 || !handoff_active()) return;
+	RibbonOwn& o = g_rown[key];
+	const uint64_t every = (o.owner && o.plen > 50.0) ? 8 : 3;   // a known, grown piece: only to see it recycled
+	if (o.sampled && g_frame < o.sampled + every) return;
+	for (const auto& rb : g_rrb) if (rb.pending && rb.key == key) return;
+	RibbonRb* rb = nullptr;
+	for (auto& r : g_rrb) if (!r.pending) { rb = &r; break; }
+	if (!rb) return;
+	if (!rb->st) {
+		ID3D11Device* dev = nullptr; ctx->GetDevice(&dev);
+		if (!dev) return;
+		D3D11_BUFFER_DESC d{}; d.ByteWidth = 64; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		dev->CreateBuffer(&d, nullptr, &rb->st);
+		dev->Release();
+		if (!rb->st) return;
+	}
+	D3D11_BUFFER_DESC vd; vb->GetDesc(&vd);
+	const uint64_t start = uint64_t(of) + uint64_t(std::max<int32_t>(g_cur_vo, 0)) * stride;
+	if (start + 44 > vd.ByteWidth) return;
+	const UINT nb = UINT(std::min<uint64_t>(std::min<UINT>(stride, 64), vd.ByteWidth - start));
+	D3D11_BOX bx{UINT(start), 0, 0, UINT(start + nb), 1, 1};
+	ctx->CopySubresourceRegion(rb->st, 0, 0, 0, 0, vb, 0, &bx);
+	rb->pending = true; rb->frame = g_frame; rb->key = key; rb->t = g_cam.t;
+	o.sampled = g_frame;
+}
+// once a frame: the pieces read back - each matched to the missile whose velocity its newest point carries
+void ribbon_tick()
+{
+	if (!g_last_queue) return;
+	auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(g_last_queue->get_immediate_command_list()->get_native());
+	const LaunchViewCfg lc = lv_cfg();
+	std::lock_guard<std::mutex> lk(g_gfx_mx);
+	for (auto& rb : g_rrb) {
+		if (!rb.pending || g_frame < rb.frame + 3) continue;
+		D3D11_MAPPED_SUBRESOURCE m;
+		if (ctx->Map(rb.st, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) { if (g_frame > rb.frame + 30) rb.pending = false; continue; }
+		float f[11];
+		std::memcpy(f, m.pData, sizeof f);
+		ctx->Unmap(rb.st, 0);
+		rb.pending = false;
+		auto it = g_rown.find(rb.key);
+		if (it == g_rown.end()) continue;
+		RibbonOwn& o = it->second;
+		bool ok = true;
+		for (float x : f) ok = ok && std::isfinite(x);
+		const mfx::V3 p(f[0], f[1], f[2]), v(f[8], f[9], f[10]);
+		const double plen = mfx::len(p), sp = mfx::len(v);
+		if (!ok || (plen == 0 && f[3] == -1.0f) || sp < 1.0 || sp > 3000.0) continue;   // (an empty piece, or not what a piece holds)
+		const bool recycled = o.owner && plen < 0.5 * o.plen - 2.0;   // a new piece in a used buffer: starts again near its origin
+		if (o.owner && !recycled) { o.plen = std::max(o.plen, plen); continue; }
+		// the missile flying with this velocity (allowing for its acceleration over the read-back delay)
+		uint64_t best = 0; double bd = 1e30, second = 1e30;
+		for (const auto& [id, q] : g_msl_vel) {
+			if (std::fabs(q.t - rb.t) > 0.5) continue;
+			const double d = mfx::len(q.v - v);
+			if (d < bd) { second = bd; bd = d; best = id; } else if (d < second) second = d;
+		}
+		const double tol = std::max(20.0, 0.08 * sp);
+		o.plen = plen;
+		if (!best || bd > tol || second < bd + 0.5 * tol) { o.owner = 0; o.show = false; continue; }   // none, or two alike: kept hidden
+		o.owner = best;
+		o.born_t = rb.t - plen / sp;
+		auto h = g_handoff.find(best);
+		o.show = false;
+		if (h == g_handoff.end() || h->second.cancelled) continue;
+		Handoff& H = h->second;
+		if (o.born_t - H.launch_t < lc.stock_s) {
+			o.show = true;
+			if (!H.confirmed) logf("launch view: the game's trail kept for %s (piece %.1f s after its launch)", H.name.c_str(), o.born_t - H.launch_t);
+			H.confirmed = true;
+		} else if (o.born_t < H.stock_end_t) {
+			H.stock_end_t = o.born_t;
+			logf("launch view: %s - ours from %.1f s after its launch, where the game's next piece starts", H.name.c_str(), o.born_t - H.launch_t);
+		}
+	}
+	if (g_rown.size() > 512) for (auto i = g_rown.begin(); i != g_rown.end();) i = (i->second.sampled + 3600 < g_frame) ? g_rown.erase(i) : std::next(i);
+}
+void ribbon_release() { std::lock_guard<std::mutex> lk(g_gfx_mx); for (auto& rb : g_rrb) { if (rb.st) rb.st->Release(); rb = RibbonRb{}; } g_rown.clear(); }
+// (g_gfx_mx held) a trail piece to draw as the game draws it: one of a launch view's first pieces
+bool ribbon_shown(uint64_t key)
+{
+	auto it = g_rown.find(key);
+	if (it == g_rown.end() || !it->second.show) return false;
+	auto h = g_handoff.find(it->second.owner);
+	return h != g_handoff.end() && !h->second.cancelled;
+}
+// a missile packet: its velocity for the matching, and its launch view - started, confirmed or given up - handed to its trail
+void launch_view_packet(const mfx::MissileIn& m, mfx::LiveTrail* T, bool smoking)
+{
+	const LaunchViewCfg lc = lv_cfg();
+	std::lock_guard<std::mutex> lk(g_gfx_mx);
+	g_msl_vel[m.id] = MslVel{m.v, m.t};
+	if (g_msl_vel.size() > 256) for (auto i = g_msl_vel.begin(); i != g_msl_vel.end();) i = m.t - i->second.t > 5.0 || i->second.t > m.t + 5.0 ? g_msl_vel.erase(i) : std::next(i);
+	auto h = g_handoff.find(m.id);
+	const double t_launch = m.t - m.flight;
+	if (h != g_handoff.end() && std::fabs(h->second.launch_t - t_launch) > 1.0) { g_handoff.erase(h); h = g_handoff.end(); }   // (an id again after a restart)
+	if (h == g_handoff.end() && lc.on && m.flight >= 0 && m.flight < 1.0 && g_cam_ok) {
+		// its launch point: back along its path (a rough start from its speed now - it has flown under a second)
+		const mfx::V3 p0 = m.p - m.v * (0.5 * m.flight);
+		const mfx::V3 cam(g_cam.pos[0], g_cam.pos[1], g_cam.pos[2]);
+		const double d = mfx::len(p0 - cam);
+		// (air launches only: a ground launch has its own cloud, and its trail from beside the launcher stays ours)
+		const bool ground = m.ground.known() && p0.y - m.ground.at(p0.x, p0.z) < 40.0;
+		if (d <= lc.near_m && !ground) {
+			Handoff H; H.launch_t = t_launch; H.name = m.name;
+			h = g_handoff.emplace(m.id, H).first;
+			logf("launch view: %s (id %llu) launched %.0f m from the camera", m.name.c_str(), (unsigned long long)m.id, d);
+		}
+	}
+	if (g_handoff.size() > 64) for (auto i = g_handoff.begin(); i != g_handoff.end();) i = (m.t - i->second.last_t > 300.0 && i != h) ? g_handoff.erase(i) : std::next(i);
+	if (h == g_handoff.end()) { if (T) T->handoff = false; return; }
+	Handoff& H = h->second;
+	H.last_t = m.t;
+	if (!lc.on && !H.cancelled) { H.cancelled = true; logf("launch view: off - %s drawn as ours", H.name.c_str()); }
+	if (!H.confirmed && !H.cancelled && m.t - H.launch_t > lc.confirm_s) {
+		H.cancelled = true;
+		logf("launch view: no game trail found for %s - ours drawn in full", H.name.c_str());
+	}
+	// still laying smoke well past the kept pieces, and the game's next piece never told apart: ours from a little after
+	// them, not a gap
+	if (H.confirmed && !H.cancelled && smoking && H.stock_end_t > 1e29 && m.t - H.launch_t > lc.stock_s + 4.0) {
+		H.stock_end_t = H.launch_t + lc.stock_s + 1.5;
+		logf("launch view: %s - the game's next piece not found, ours from %.1f s after its launch", H.name.c_str(), H.stock_end_t - H.launch_t);
+	}
+	if (T) { T->handoff = !H.cancelled; T->stock_end_t = H.stock_end_t; T->stock_blend_s = lc.blend_s; }
+}
+
 // before a draw: true = leave it out (an instance of the game's effect we stand in for). Particles (point lists a geometry
 // shader expands) are told apart by their particle buffer; ribbons (patch lists: a missile's smoke trail) by their own
 // vertex buffer, one per trail.
@@ -1614,7 +1817,15 @@ bool fx_skip(command_list* cmd, uint32_t count)
 		double wmax = 0; for (const auto& c : g_fxc) wmax = std::max(wmax, c.win);
 		for (size_t i = 0; i < g_fxw.size();) if (g_cam.t - std::max(g_fxw[i].t, g_fxw[i].until) > wmax + 1.0 || g_fxw[i].t - g_cam.t > 5.0) g_fxw.erase(g_fxw.begin() + i); else i++;
 	}
-	if (cls >= 0 && g_fxc[size_t(cls)].all) { mask_colour(ctx); return false; }   // drawn, writing no colour into the picture
+	if (cls >= 0 && g_fxc[size_t(cls)].all) {
+		if (!pts) {   // a missile's trail piece: one of a launch view's first is drawn as the game draws it (see the launch view)
+			ID3D11Buffer* vb = nullptr; UINT st = 0, of = 0; ctx->IAGetVertexBuffers(0, 1, &vb, &st, &of);
+			if (vb) { ribbon_sample(ctx, vb, st, of, key); vb->Release(); }
+			if (ribbon_shown(key)) return false;
+		}
+		mask_colour(ctx);
+		return false;   // drawn, writing no colour into the picture
+	}
 	return e.claimed && cls == e.cls;   // only its own kind's draws are left out
 }
 
@@ -2147,7 +2358,7 @@ bool impacts_frame(int stage)
 	g_shots.erase(std::remove_if(g_shots.begin(), g_shots.end(), [](const ActiveShot& s) { return g_cam.t - s.t0 > s.sim.life_max || g_cam.t - s.t0 < -1.0; }), g_shots.end());
 	if (g_shots.empty()) return false;
 	mfx::Prims all;
-	const mfx::Light light_new(g_icfg), light_classic(g_icfg_classic_ok ? g_icfg_classic : g_icfg);
+	const mfx::Light light_new(g_icfg), light_classic(g_icfg_classic_ok ? g_icfg_classic : g_icfg), light_missile(g_mcfg.type == mfx::Json::Obj ? g_mcfg : g_icfg);
 	size_t offscreen = 0;
 	// lighting changes slowly: whole shots are relit on the worker (fresh smoke every 4th frame, older smoke every 8th /
 	// 16th, at most light_budget_blobs puffs per job, one job at a time), each puff's colour reused by its stable slot in
@@ -2196,7 +2407,7 @@ bool impacts_frame(int stage)
 			if (s.trail) {
 				mfx::trail_bounds(*s.trail, g_cam.t, cfg, lo, hi);
 				if (s.wreck) { const mfx::WreckCfg kcb(g_icfg); mfx::fireball_bounds(*s.wreck, g_cam.t, kcb, lo, hi); mfx::debris_bounds(*s.wreck, s.body, g_cam.t, kcb, lo, hi); }
-			} else if (s.launch) mfx::launch_bounds(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg), lo, hi);
+			} else if (s.launch) mfx::launch_bounds(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg).scaled(s.launch->k), lo, hi);
 			else mfx::shot_bounds(s.sim, g_cam.t - s.t0, lo, hi);
 			if (wake_on && !g_wake.air.empty() && (s.wreck || !wc.wrecks_only)) {
 				g_wake.candidates(lo, hi, g_cam.t, wake_scratch);
@@ -2215,8 +2426,8 @@ bool impacts_frame(int stage)
 			mfx::Light fl(g_icfg);
 			fl.shade(s.sim.sun_shade, s.sim.sky_shade);
 			const bool nz = mfx::frame_settings(per[si], g_icfg, fl);
-			mfx::launch_primitives(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg), fl, per[si], nz);
-			mfx::launch_debris(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg), fl, per[si], cv.pos, 2.0 * cv.tan_v / std::max(cv.H, 1));
+			mfx::launch_primitives(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg).scaled(s.launch->k), fl, per[si], nz);
+			mfx::launch_debris(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg).scaled(s.launch->k), fl, per[si], cv.pos, 2.0 * cv.tan_v / std::max(cv.H, 1));
 			// lit by its own missile's motor while it burns, by distance from the nozzle - as the trail is (the project lead
 			// 2026-12-18: "make its illumination come from the missile itself, not a hardcoded value")
 			for (auto& o : g_shots)
@@ -2243,6 +2454,7 @@ bool impacts_frame(int stage)
 			const bool nz = per[si].nz.on > 0.5 || mfx::frame_settings(per[si], g_icfg, fl);   // (an empty trail set none)
 			mfx::fireball_primitives(*s.wreck, g_cam.t, mfx::WreckCfg(g_icfg), fl, per[si], nz);
 			mfx::crash_primitives(*s.wreck, g_cam.t, mfx::WreckCfg(g_icfg), fl, per[si], nz);   // down: the crash-site fire
+			mfx::crash_smoke_primitives(*s.wreck, g_cam.t, mfx::WreckCfg(g_icfg), mfx::DamageCfg(g_icfg), fl, per[si], nz);   // and its smoke
 		}
 		if (s.wreck) {   // each piece burning as it falls
 			mfx::Light fl(g_icfg);
@@ -2336,7 +2548,7 @@ bool impacts_frame(int stage)
 		if (!vis[si]) continue;
 		auto& s = g_shots[si];
 		auto& P = per[si];
-		mfx::Light light = s.classic ? light_classic : light_new;
+		mfx::Light light = s.classic ? light_classic : (s.trail && s.trail->missile ? light_missile : light_new);   // (a missile's motor smoke: its own)
 		light.shade(s.sim.sun_shade, s.sim.sky_shade);   // under a cloud
 		if (s.lit_frame == 0) {   // a new burst: lit now, so it never shows unlit
 			mfx::light_blobs(P.blobs, light, 1, 0, &P.occ);
@@ -2459,7 +2671,11 @@ bool impacts_frame(int stage)
 			// write_depth (lead 2026-11-27: we covered damaged aircraft's smoke and fire): only into DCS's HDR scene
 			const float dwa = hdr && g_icfg["write_depth"].b ? float(g_icfg["write_depth_opacity"].d(0.5)) : 0.0f;
 			// the game's own light on our smoke (scene_light: strength, blur mip), in its HDR scene only
-			const float sl = hdr && g_icfg["scene_light"]["enabled"].b ? float(g_icfg["scene_light"]["strength"].d(0.4)) : 0.0f;
+			// (night only, blended through twilight like the sunset colours: in daylight the blurred picture round the smoke is
+			// bright sky, and added at night's strength it turned our smoke flat white - the project lead 2026-12-18)
+			const double sun_y = mfx::Light(g_icfg).sun_dir.y;
+			const double night_k = 1.0 - mfx::smooth01(-0.1, 0.1, sun_y);   // the sun 6 deg under the horizon .. 6 deg up
+			const float sl = hdr && g_icfg["scene_light"]["enabled"].b ? float(g_icfg["scene_light"]["strength"].d(0.4) * night_k) : 0.0f;
 			const float slm = float(g_icfg["scene_light"]["mip"].d(5.0));
 			g_ir.draw(ctx, target, reinterpret_cast<ID3D11Resource*>(g_depth_res), cv, B, IMPACT_TILE, (g_imp_debug ? 1u : 0u) | (uint32_t(std::clamp(int(g_icfg["debug_tint"].d(0)), 0, 15)) << 1), log, gain, ecur, eref, ggain, dwa, sl, slm);
 			{ static std::string last; static uint64_t t_last = 0;
@@ -2662,11 +2878,29 @@ void probe_read(ID3D11DeviceContext* ctx)
 }
 bool cloud_occlusion_wanted();
 bool impacts_frame(int stage);
+// refill the probe patches, which DCS's clouds leave without the cloud behind them (before our smoke goes over)
+void heal_probe_patches(ID3D11DeviceContext* ctx)
+{
+	if (g_probe_frame == g_frame && !g_probe_drawn.empty() && (g_icfg["cloud_probe_heal"].type == mfx::Json::Null || g_icfg["cloud_probe_heal"].b)) {
+		const int psz = int(g_icfg["cloud_probe_px"].d(8)), m = std::clamp(int(g_icfg["cloud_probe_heal_margin"].d(2)), 0, 16), S = psz + 2 * m + 2;
+		std::vector<mfx::ImpactsRenderer::HealWin> Wn;
+		for (auto& p : g_probe_drawn) {
+			const int x = p.x - m - 1, y = p.y - m - 1;
+			if (x >= 0 && y >= 0 && x + S <= int(g_depth_w) && y + S <= int(g_depth_h) && int(Wn.size()) < PROBE_MAX) Wn.push_back({x, y});
+		}
+		ID3D11Texture2D* hdr = nullptr;
+		reinterpret_cast<ID3D11Resource*>(g_hdr_res)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&hdr));
+		if (hdr) {
+			g_ir.heal_probes(ctx, hdr, S, Wn, [](const char* m2) { logf("%s", m2); });
+			hdr->Release();
+		}
+	}
+}
 bool cloud_occlusion_wanted()
 {
 	if (g_shots.empty() || !g_icfg_ok || !g_comp_seen_prev || !g_hdr_res || !g_depth_res || g_imp_off) return false;
 	if (g_icfg["cloud_occlusion"].type == mfx::Json::Null ? false : !g_icfg["cloud_occlusion"].b) return false;   // default on
-	return g_icfg["draw_stage"].type == mfx::Json::Str && g_icfg["draw_stage"].str == "hdr_after_clouds";
+	return g_icfg["draw_stage"].type == mfx::Json::Str && (g_icfg["draw_stage"].str == "hdr_after_clouds" || g_icfg["draw_stage"].str == "hdr_after_effects");
 }
 // cloud occlusion: the probes go in, and the scene depth is restored, at the right moments of DCS's frame
 bool ov_dispatch(command_list* cmd, uint32_t, uint32_t, uint32_t)
@@ -2839,26 +3073,30 @@ void ov_before_draw(command_list* cmd)
 		if (g_hdr_res && g_comp_draws > 0 && g_comp_draws >= g_comp_draws_prev && !comp_draw) {
 			auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
 			restore_depth(ctx);   // (normally done already)
-			// refill the probe patches, which DCS's clouds leave without the cloud behind them (before our smoke goes over)
-			if (g_probe_frame == g_frame && !g_probe_drawn.empty() && (g_icfg["cloud_probe_heal"].type == mfx::Json::Null || g_icfg["cloud_probe_heal"].b)) {
-				const int psz = int(g_icfg["cloud_probe_px"].d(8)), m = std::clamp(int(g_icfg["cloud_probe_heal_margin"].d(2)), 0, 16), S = psz + 2 * m + 2;
-				std::vector<mfx::ImpactsRenderer::HealWin> Wn;
-				for (auto& p : g_probe_drawn) {
-					const int x = p.x - m - 1, y = p.y - m - 1;
-					if (x >= 0 && y >= 0 && x + S <= int(g_depth_w) && y + S <= int(g_depth_h) && int(Wn.size()) < PROBE_MAX) Wn.push_back({x, y});
-				}
-				ID3D11Texture2D* hdr = nullptr;
-				reinterpret_cast<ID3D11Resource*>(g_hdr_res)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&hdr));
-				if (hdr) {
-					g_ir.heal_probes(ctx, hdr, S, Wn, [](const char* m2) { logf("%s", m2); });
-					hdr->Release();
-				}
-			}
+			heal_probe_patches(ctx);
 			if (!g_drawn_this_frame) {   // into the HDR scene, here (stage 3 needs it bound with the scene depth; else stage 4 binds it)
 				const bool scene_bound = g_ov_rt == g_hdr_res && g_ov_ds == g_depth_res && g_ov_ds != 0;
 				g_drawn_this_frame = impacts_frame(scene_bound ? 3 : 4);
 				if (g_drawn_this_frame && g_sd_list.size() < 1500) g_sd_list += " *";   // our smoke, in the logged list
 			}
+			return;
+		}
+		if (g_ov_rt == g_bb_res && g_ov_ds != 0 && g_ov_ds != g_depth_res) g_drawn_this_frame = impacts_frame(1);   // never reached it
+		return;
+	}
+	if (stage == "hdr_after_effects" && g_comp_seen_prev) {
+		// (the project lead 2026-12-18: the game's own smoke showed through ours with hard edges where our depth cut it
+		// off) after the clouds AND after the game's own transparent effects - its smoke, fire, contrails, all drawn into
+		// the scene with its depth after the clouds - so our smoke blends over them with its own soft opacity. Here: the
+		// first draw after the clouds that is not into the scene with its depth (the game has moved on); the scene is
+		// bound by us (stage 4).
+		const bool in_scene = g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds == g_depth_res && g_ov_ds != 0;
+		if (g_hdr_res && g_comp_draws > 0 && g_comp_draws >= g_comp_draws_prev && !g_comp_now && !in_scene) {
+			auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+			restore_depth(ctx);
+			heal_probe_patches(ctx);
+			g_drawn_this_frame = impacts_frame(4);
+			if (g_drawn_this_frame && g_sd_list.size() < 1500) g_sd_list += " *";
 			return;
 		}
 		if (g_ov_rt == g_bb_res && g_ov_ds != 0 && g_ov_ds != g_depth_res) g_drawn_this_frame = impacts_frame(1);   // never reached it
@@ -2933,13 +3171,14 @@ void ov_before_draw(command_list* cmd)
 	g_drawn_this_frame = impacts_frame(1);
 }
 // an indirect draw after a masked trail: the game's blend state back first (it may not bind its own again)
+
 bool ov_indirect(command_list* c, reshade::api::indirect_command type, reshade::api::resource, uint64_t, uint32_t, uint32_t)
 {
 	if (type != reshade::api::indirect_command::dispatch) mask_restore(c);
 	return false;
 }
 bool ov_draw(command_list* c, uint32_t n, uint32_t inst, uint32_t, uint32_t) { mask_restore(c); g_cur_count = n; g_cur_inst = inst; g_cur_indexed = false; ov_before_draw(c); return gfx_skip(c) || fx_skip(c, n); }
-bool ov_draw_indexed(command_list* c, uint32_t n, uint32_t inst, uint32_t fi, int32_t vo, uint32_t fin) { mask_restore(c); g_cur_count = n; g_cur_inst = inst; g_cur_indexed = true; ov_before_draw(c); return fx_skip(c, n); }
+bool ov_draw_indexed(command_list* c, uint32_t n, uint32_t inst, uint32_t fi, int32_t vo, uint32_t fin) { mask_restore(c); g_cur_count = n; g_cur_inst = inst; g_cur_indexed = true; g_cur_fi = fi; g_cur_vo = vo; ov_before_draw(c); return fx_skip(c, n); }
 
 void calib_capture(ID3D11DeviceContext* ctx)
 {
@@ -2970,10 +3209,56 @@ void calib_capture(ID3D11DeviceContext* ctx)
 	logf("calib: capture %ls (hdr %s %ux%u fmt %d, ldr %s fmt %d)", stem, ok_h ? "ok" : "FAILED", hw, hh, int(hf), ok_l ? "ok" : "FAILED", int(lf));
 }
 
+// the fires on a crashed wreck's impact path give off smoke from the ground: their trails are fed here every frame
+// (wreck.hpp crash_smoke_feed) and drawn as damage smoke; a trail is named by its wreck and its place on the path
+std::map<uint64_t, std::vector<std::shared_ptr<mfx::LiveTrail>>> g_crash_trails;   // wreck seed -> its fires' trails
+void crash_frame()
+{
+	if (!g_icfg_ok) return;
+	const mfx::WreckCfg kc(g_icfg);
+	if (!kc.crash_on) { g_crash_trails.clear(); return; }
+	const mfx::DamageCfg dc(g_icfg);
+	std::set<uint64_t> live;
+	const size_t n0 = g_shots.size();
+	for (size_t i = 0; i < n0; i++) {
+		if (!g_shots[i].wreck || g_shots[i].body != 0 || !g_shots[i].wreck->crashed()) continue;
+		const std::shared_ptr<mfx::Wreck> W = g_shots[i].wreck;   // (a copy: g_shots grows below)
+		live.insert(W->seed);
+		const bool first = !g_crash_trails.count(W->seed);
+		auto& tv = g_crash_trails[W->seed];
+		if (first) {   // the impact: the fuel thrown off the ground igniting, as a burst (wreck.crash.splash.burst)
+			mfx::ShotIn in;
+			if (mfx::crash_burst(*W, kc, in.pos, in.vel, in.kg)) {
+				in.weapon = "MFX_CRASH_FUEL";
+				in.wind = W->wind;
+				in.real = false;
+				in.ground.n = 1; in.ground.h = {W->bodies[0].p.y}; in.ground.cx = in.pos.x; in.ground.cz = in.pos.z;
+				in.seed = W->seed * 0x9E3779B97F4A7C15ull ^ 0xC2A5ull;
+				spawn_shot(in, g_icfg, g_cam.t, false);
+				logf("crash: %s's wreck down, burst of %.0f kg thrown %.0f m/s along its way, %.0f m/s up", W->type.c_str(), in.kg,
+				     std::sqrt(in.vel.x * in.vel.x + in.vel.z * in.vel.z), in.vel.y);
+			}
+		}
+		std::vector<size_t> born;
+		mfx::crash_smoke_feed(*W, kc, dc, g_cam.t, tv, &born);
+		for (size_t k : born) {
+			ActiveShot ns{};
+			ns.t0 = g_cam.t;
+			ns.trail = tv[k];
+			ns.id = ++g_shot_ids;
+			g_shots.push_back(std::move(ns));
+		}
+	}
+	for (auto& sh : g_shots)   // (their life: until the last of their smoke has gone)
+		if (sh.trail && !sh.wreck && (sh.trail->air_id >> 60) == 1) sh.sim.life_max = sh.trail->done_t(dc) - sh.t0;
+	for (auto it = g_crash_trails.begin(); it != g_crash_trails.end();) it = live.count(it->first) ? std::next(it) : g_crash_trails.erase(it);
+}
+
 void on_reshade_present(effect_runtime*)
 {
 	std::lock_guard<std::mutex> lk(g_mx);
 	g_rp_seen = true;
+	crash_frame();
 	// fallback only when the proper draw point has not worked for ~2 s (a renderer without that pass): a single missed
 	// frame skips drawing instead of flashing the impacts over everything
 	if (!g_drawn_this_frame && g_frame - g_hdr_ok_frame > 240 && impacts_frame(2)) {   // before a capture, so captures show our impacts
@@ -3556,6 +3841,7 @@ void c_init_device(device* d)
 
 void drop_device_resources()
 {
+	ribbon_release();
 	mask_release_all();
 	g_depth_at_present.release();
 	g_depth_at_clear.release();
@@ -3708,6 +3994,7 @@ void c_present(command_queue* queue, swapchain* sc)
 		}
 	}
 	harvest_shots();
+	ribbon_tick();
 	g_frame++;
 	device* dev = sc->get_device();
 	if (dev->get_api() != device_api::d3d11) return;

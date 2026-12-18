@@ -282,7 +282,7 @@ check(with_g and all(float(f[11]) < 5.0 + 0.1 for f in with_g) and any(float(f[1
 check(with_g and with_g[0][with_g[0].index("G") + 1:with_g[0].index("G") + 3] == [f"{float(first[5]):.1f}", f"{float(first[7]):.1f}"] and with_g[0][with_g[0].index("G") + 3] == "g",
       f"SA5B55: the ground block centred where it was first seen: {with_g[0][with_g[0].index('G'):with_g[0].index('G') + 6] if with_g else None}")
 check(mo.get("SA2V755") == ["-"], f"SA2V755: not in the game's data, sent as '-': {mo.get('SA2V755')}")
-check(mo.get("SA-6_3M9") == ["-"] and not any(d.split()[3] == "121" and d.split()[4] != "SA-6_3M9" for d in msl), f"a name with a space goes out as one field (SA-6_3M9): {sorted(mo)}")
+check(mo.get("SA-6_3M9") == ["-"] and not any(d.split()[3] == "121" and d.split()[4] != "SA-6_3M9" for d in msl), f"a name with a space goes out as one field, and a type in the game's data with no motor in any layout (built in, like P_27T) goes out as '-', not as a smokeless motor (SA-6_3M9): {sorted(mo)} {mo.get('SA-6_3M9')}")
 unseen = {d.split()[3] for d in msl} & {"303", "808", "909", "101"}
 check(not unseen, f"missiles already flying when the hook started (launch unseen) get no motor smoke: {sorted(unseen)}")
 fl = sorted(float(d.split()[11]) for d in msl if d.split()[3] == "818")

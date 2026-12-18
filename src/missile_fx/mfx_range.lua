@@ -34,6 +34,8 @@ local R = {
 		{"F-16C_50", 230}, {"F-15C", 240}, {"FA-18C_hornet", 230}, {"F-4E-45MC", 240}, {"F-5E-3", 220},
 		{"A-10C", 170}, {"AV8BNA", 200}, {"Tornado IDS", 240}, {"F-14B", 240}, {"B-1B", 250},
 		{"B-52H", 220}, {"C-130", 150}, {"C-17A", 200}, {"KC-135", 200}, {"E-3A", 190}, {"MQ-9 Reaper", 80},
+		-- (the project lead 2026-12-18: "spawn more b-52's and b-1" - the big bombers' break-ups, picked 4x as often)
+		{"B-52H", 220}, {"B-52H", 220}, {"B-52H", 220}, {"B-1B", 250}, {"B-1B", 250}, {"B-1B", 250},
 	},
 	helos = {{"UH-1H", 50}, {"AH-64D_BLK_II", 60}, {"CH-47D", 60}, {"SH-60B", 55}},
 	helo_share = 0,                 -- helicopters (the SA-11 left two slow Chinooks alone for minutes and the loop stalled)

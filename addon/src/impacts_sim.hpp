@@ -1200,6 +1200,13 @@ struct Light {
 		auto v = [](const Json& a, V3 def) { return a.type == Json::Arr && a.arr.size() >= 3 ? V3(a[0].d(), a[1].d(), a[2].d()) : def; };
 		sun = v(L["sun"], V3(1.6, 1.41, 1.15));
 		sky = v(L["sky"], V3(0.36, 0.46, 0.66));
+		// sun_white (0..1): the day sun turned towards a neutral of the same brightness - white smoke stays white in full
+		// sun instead of taking the sun's warmth (the project lead 2026-12-18 on missile smoke: "under cloud it looks
+		// right, in bright sunlight it looks too beige or grey"); a low sun's warmth (live_sun below) still comes on top
+		if (const double sw = std::clamp(L["sun_white"].d(0.0), 0.0, 1.0); sw > 0) {
+			const double l = 0.2126 * sun.x + 0.7152 * sun.y + 0.0722 * sun.z;
+			sun = sun * (1.0 - sw) + V3(l, l, l) * sw;
+		}
 		smoke_alb = v(L["smoke_albedo"], V3(0.55, 0.53, 0.50));
 		soot_alb = v(L["soot_albedo"], V3(0.05, 0.05, 0.055));
 		double az = L["sun_dir_deg"]["azimuth"].d(120) * 0.017453292519943295;

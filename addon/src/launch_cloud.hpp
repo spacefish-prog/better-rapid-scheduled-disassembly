@@ -41,8 +41,14 @@ struct LaunchCfg {
 	// (the project lead 2026-12-18: "it needs to dissipate to 1/8th the amount over 10 seconds, and it needs to stop
 	// 'rotating' over that time too")
 	double decay_8x_s = 10.0;    // its smoke falls to 1/8 in this long (exponential)
+	// the dust's own (the project lead 2026-12-18: "now make the dust cloud linger longer"); <= 0: as the exhaust
+	double dust_life_s = -1, dust_decay_8x_s = -1;
+	double life_of(bool dust) const { return dust && dust_life_s > 0 ? dust_life_s : life_s; }
+	double decay_of(bool dust) const { return dust && dust_decay_8x_s > 0 ? dust_decay_8x_s : decay_8x_s; }
+	double life_max() const { return std::max(life_s, dust_life_s); }
 	double turn_s = 3.0;         // its billows' turning winds down over about this long, then stops
 	double dens = 0.55;          // a puff's density (1/m) at r0
+	double dust_x = 1.25;        // dust's density against the exhaust's (the project lead 2026-12-18: "turn the smoke from the launch down a bunch and instead add more dust")
 	double exh_alb = 0.80;       // white exhaust
 	V3 dust_brown = V3(0.42, 0.37, 0.30), dust_grey = V3(0.46, 0.45, 0.44);
 	double rise_ms = 0.35;       // the warm exhaust's slow lift once settled (m/s)
@@ -51,6 +57,11 @@ struct LaunchCfg {
 	// (the project lead 2026-12-17: "the rocket motor pushes all the exhaust back, but then when the motor is clear the
 	// smoke dissipates in all directions, vorticing up at the edges because it's hot. As it cools the vortices slow and
 	// stop and the smoke dissipates")
+	// (the project lead 2026-12-18: the SA-11's cloud should "roll out low, trace along the ground, vortex back up around
+	// the outer edges, and then dissipate"): the inner sheet's share of the vortex roll and of the hot lift (1 / 0.2 = as
+	// before; 0 = it stays on the ground), where the edge starts and is full (the puff's spread speed / spread_ms), and
+	// how fast a puff flattens onto the ground once it has struck it (s; < 0 = over settle_s, as before)
+	double inner_roll = 1.0, inner_lift = 0.2, edge_from = 0.6, edge_full = 1.2, hug_s = -1;
 	double jet_bias = 0.3;       // how much the spread follows the jet's heading (0 = every way alike)
 	double hot_rise_ms = 3.0;    // the hot edge's lift (m/s, the fastest-spreading puffs most), dying as it cools...
 	double cool_s = 4.0;         // ...over this long; the vortex roll stops with it
@@ -62,6 +73,27 @@ struct LaunchCfg {
 	double chunk_m = 0.25;       // a chunk's size (m)
 	V3 dirt = V3(0.22, 0.17, 0.12), grass = V3(0.20, 0.27, 0.10);
 	double ember_glow = 6.0, ember_life = 1.6, ember_m = 0.06;
+	// its size from the missile's (the project lead 2026-12-18: "adjust the launch cloud size to the size of the launcher.
+	// a manpads shouldn't have the same cloud as a buk"): the cloud as tuned is a missile ref_diam_m across (the SA-11's);
+	// another is k = (its diameter / ref_diam_m)^exp, clamped to [k_min, k_max] (no diameter known: 1)
+	double ref_diam = 0.40, k_exp = 1.0, k_min = 0.15, k_max = 2.5;
+	double size_k(double diam) const { return diam > 0 ? std::clamp(std::pow(diam / ref_diam, k_exp), k_min, k_max) : 1.0; }
+	// this cloud's settings at size k: lengths and speeds x k, times x sqrt(k) (a small cloud clears sooner, never just
+	// blinks out), puffs and pieces x sqrt(k) (at least a few), a small cloud's puffs denser by 1 / sqrt(k) - a MANPADS'
+	// puff stays a white puff, not a see-through wisp
+	LaunchCfg scaled(double k) const
+	{
+		LaunchCfg c = *this;
+		if (!(k > 0) || std::fabs(k - 1.0) < 1e-9) return c;
+		const double q = std::sqrt(k);
+		c.jet_speed *= k; c.spread_ms *= k; c.creep_ms *= k; c.roll_m *= k; c.r0 *= k; c.grow *= k; c.max_m *= k;
+		c.chunk_m *= k; c.hot_rise_ms *= q; c.rise_ms *= q; c.chunk_ms *= q;
+		if (c.hug_s > 0) c.hug_s *= q; c.jet_s *= q; c.jet_tau *= q; c.tau_s *= q; c.roll_s *= q; c.settle_s *= q; c.life_s *= q; c.decay_8x_s *= q; if (c.dust_life_s > 0) c.dust_life_s *= q; if (c.dust_decay_8x_s > 0) c.dust_decay_8x_s *= q; c.turn_s *= q; c.cool_s *= q;
+		c.dens /= q;
+		auto n = [&](int x) { return x <= 0 ? 0 : std::max(std::min(x, 4), int(std::lround(x * q))); };
+		c.n_exh = n(n_exh); c.n_dust = n(n_dust); c.n_chunks = n(n_chunks); c.n_embers = n(n_embers);
+		return c;
+	}
 	explicit LaunchCfg(const Json& cfg)
 	{
 		const Json& c = cfg["launch_cloud"];
@@ -86,8 +118,11 @@ struct LaunchCfg {
 		life_s = std::max(2.0, c["life_s"].d(life_s));
 		fade_from = std::clamp(c["fade_from"].d(fade_from), 0.0, 0.95);
 		decay_8x_s = std::max(0.5, c["decay_8x_s"].d(decay_8x_s));
+		dust_life_s = c["dust_life_s"].d(dust_life_s); if (dust_life_s > 0) dust_life_s = std::max(2.0, dust_life_s);
+		dust_decay_8x_s = c["dust_decay_8x_s"].d(dust_decay_8x_s); if (dust_decay_8x_s > 0) dust_decay_8x_s = std::max(0.5, dust_decay_8x_s);
 		turn_s = std::max(0.1, c["turn_s"].d(turn_s));
 		dens = std::max(0.0, c["density"].d(dens));
+		dust_x = std::max(0.0, c["dust_density_x"].d(dust_x));
 		exh_alb = std::clamp(c["exhaust_albedo"].d(exh_alb), 0.0, 1.0);
 		const Json& b = c["dust_brown"];
 		if (b.type == Json::Arr && b.arr.size() >= 3) dust_brown = V3(b[0].d(), b[1].d(), b[2].d());
@@ -100,6 +135,18 @@ struct LaunchCfg {
 		hot_rise_ms = std::max(0.0, c["hot_rise_ms"].d(hot_rise_ms));
 		cool_s = std::max(0.1, c["cool_s"].d(cool_s));
 		hot_glow = std::max(0.0, c["hot_glow"].d(hot_glow));
+		inner_roll = std::clamp(c["inner_roll"].d(inner_roll), 0.0, 1.0);
+		inner_lift = std::clamp(c["inner_lift"].d(inner_lift), 0.0, 2.0);
+		edge_from = std::max(0.0, c["edge_from"].d(edge_from));
+		edge_full = std::max(edge_from + 0.01, c["edge_full"].d(edge_full));
+		hug_s = c["hug_s"].d(hug_s);
+		const Json& sz = c["size_from_diam"];
+		if (sz.type == Json::Obj) {
+			ref_diam = std::max(0.01, sz["ref_m"].d(ref_diam));
+			k_exp = std::clamp(sz["exp"].d(k_exp), 0.0, 3.0);
+			k_min = std::clamp(sz["min"].d(k_min), 0.01, 1.0);
+			k_max = std::max(k_min, sz["max"].d(k_max));
+		}
 		const Json& ch = c["chunks"];
 		n_chunks = std::clamp(int(ch["count"].d(n_chunks)), 0, 300);
 		chunk_ms = std::max(0.0, ch["speed_ms"].d(chunk_ms));
@@ -118,10 +165,11 @@ struct LaunchCloud {
 	V3 p0;                       // the nozzle at launch
 	V3 u = V3(0, 1, 0);          // the launch line (the way the missile goes)
 	double acc = 60.0;           // the missile's early acceleration along u (m/s^2), from its first packets
+	double k = 1.0;              // its size (LaunchCfg::size_k of the missile's diameter): draw with LaunchCfg::scaled(k)
 	V3 wind;
 	ShotIn::Ground ground;
 	double gy(double x, double z) const { return ground.known() ? ground.at(x, z) : p0.y - 3.0; }
-	double end_t(const LaunchCfg& c) const { return t0 + c.life_s + 2.0; }
+	double end_t(const LaunchCfg& c) const { return t0 + c.life_max() + 2.0; }
 };
 
 namespace launch_detail {
@@ -151,7 +199,8 @@ inline bool launch_puff(const LaunchCloud& C, int i, double now, const LaunchCfg
 	const double te = c.jet_s * (dust ? 0.15 + 0.6 * u01(h, 2) : u01(h, 2));
 	const V3 e = C.p0 + C.u * (0.5 * C.acc * te * te);
 	const double a = now - C.t0 - te;   // this puff's age
-	if (a < 0 || a > c.life_s) return false;
+	const double life = c.life_of(dust);
+	if (a < 0 || a > life) return false;
 	// along the jet: x(t) = V tau (1 - exp(-t/tau)); where its path meets the ground (or never: a level jet)
 	const double vj = c.jet_speed * (0.8 + 0.4 * u01(h, 3));
 	auto jet_x = [&](double t) { return vj * c.jet_tau * (1.0 - std::exp(-t / c.jet_tau)); };
@@ -181,7 +230,7 @@ inline bool launch_puff(const LaunchCloud& C, int i, double now, const LaunchCfg
 	double r = r_noz;
 	double travelled = 0;
 	V3 pos;
-	double settle = 0, roll_k = 0;
+	double settle = 0, roll_k = 0, edge_w = 0;
 	V3 radial(1, 0, 0);
 	const bool struck = t_hit >= 0;
 	if (!struck) return false;   // shed too high for the jet to reach the ground: the missile's own trail is the smoke there
@@ -213,17 +262,19 @@ inline bool launch_puff(const LaunchCloud& C, int i, double now, const LaunchCfg
 		roll_k = std::exp(-ta / std::min(c.roll_s, c.cool_s));   // (the roll stops as it cools)
 		// (the edge - the fastest-spreading puffs - curls up like rising hot air: its vortex ring grows and lifts while
 		// hot, the project lead 2026-12-18; the slow inner smoke stays low)
-		const double edge = smooth01(0.6, 1.2, v0 / std::max(c.spread_ms, 1e-3));
-		const double rr = c.roll_m * (0.6 + 0.8 * u01(h, 7)) * smooth01(0.0, 0.6, ta) * (1.0 + 1.5 * edge * (1.0 - std::exp(-ta / c.cool_s)));
+		const double edge = smooth01(c.edge_from, c.edge_full, v0 / std::max(c.spread_ms, 1e-3));
+		edge_w = edge;
+		const double rr = c.roll_m * (0.6 + 0.8 * u01(h, 7)) * smooth01(0.0, 0.6, ta) * (1.0 + 1.5 * edge * (1.0 - std::exp(-ta / c.cool_s))) *
+		                  (c.inner_roll + (1.0 - c.inner_roll) * edge);   // (the inner sheet: its share of the roll)
 		const double turned = rr > 0.1 ? (v0 * c.tau_s * (1.0 - std::exp(-ta / c.tau_s))) / rr : 0.0;   // the front's travel / the roll's radius
 		const double ph = 1.2 * (u01(h, 8) - 0.5) + turned;   // (the front rolls together: a shared phase, a little scatter)
 		pos = pos + (radial * std::cos(ph) + up * std::sin(ph)) * (rr * roll_k);
-		settle = smooth01(0.0, c.settle_s, ta);
+		settle = smooth01(0.0, c.hug_s >= 0 ? std::max(c.hug_s, 0.05) : c.settle_s, ta);
 		// its height: riding the roll near the ground, then the blanket; the warm exhaust lifts a little later on
 		const double gy = C.gy(pos.x, pos.z);
 		const double lift = dust ? 0.0 : c.rise_ms * std::max(0.0, ta - c.settle_s * 0.5) * (0.5 + u01(h, 9));
 		// the hot edge curling up: buoyant while hot, the fastest-spreading (the edge) most, stopping as it cools
-		const double hot = c.hot_rise_ms * (0.2 + 1.6 * edge) * c.cool_s * (1.0 - std::exp(-ta / c.cool_s)) * (dust ? 0.6 : 1.0);
+		const double hot = c.hot_rise_ms * (c.inner_lift + 1.6 * edge) * c.cool_s * (1.0 - std::exp(-ta / c.cool_s)) * (dust ? 0.6 : 1.0);
 		pos.y = gy + (rr * roll_k) * (1.0 + std::sin(ph)) + lift + hot;
 	}
 	// its shape: round in the jet, flattening into the blanket; out on the ground at least a third as big as its distance
@@ -231,7 +282,7 @@ inline bool launch_puff(const LaunchCloud& C, int i, double now, const LaunchCfg
 	const double Rh = struck && a >= t_hit ? len(V3(pos.x - (e + d * s_hit).x, 0.0, pos.z - (e + d * s_hit).z)) : 0.0;
 	r = std::min(r_noz + 0.32 * travelled + 0.5 * c.grow * std::sqrt(std::max(a, 0.0)) * sz_k, c.max_m);
 	(void)Rh;
-	const double fl = 1.0 - (1.0 - c.flat) * settle;
+	const double fl = 1.0 - (1.0 - c.flat) * settle * (1.0 - 0.6 * edge_w);   // (the curling edge stays rounder than the sheet on the ground)
 	const double arc = std::clamp(1.0 + 0.6 * Rh / std::max(r, 0.5), 1.0, 3.0);
 	const V3 sig(r, r * fl, r * arc);
 	{   // never under the ground: its centre at least its half-height above the terrain under it
@@ -241,9 +292,9 @@ inline bool launch_puff(const LaunchCloud& C, int i, double now, const LaunchCfg
 	const V3 ax0 = radial, ax1 = up, ax2 = norm(cross(radial, up));
 	// how much smoke: fading in fast, thinning as it spreads (its smoke shared over a bigger puff), gone by life_s
 	// (dust is picked up as the front passes: fading in over 0.4 s of its own)
-	const double fin = dust ? smooth01(0.0, 0.5, a - std::max(t_hit, 0.0)) : smooth01(0.0, 0.3, a), fout = 1.0 - smooth01(c.fade_from * c.life_s, c.life_s, a);
+	const double fin = dust ? smooth01(0.0, 0.5, a - std::max(t_hit, 0.0)) : smooth01(0.0, 0.3, a), fout = 1.0 - smooth01(c.fade_from * life, life, a);
 	const double spread = std::min((c.r0 * sz_k) / r, 1.2);   // (small and young: denser; spread out: thin)
-	double rho = c.dens * fin * fout * std::exp(-2.0794 * a / c.decay_8x_s)   /* (ln 8: 1/8 over decay_8x_s) */ * std::pow(spread, c.thin_pow) * (1.0 / std::max(fl, 0.3)) * (dust ? 1.25 : 1.0);
+	double rho = c.dens * fin * fout * std::exp(-2.0794 * a / c.decay_of(dust))   /* (ln 8: 1/8 over decay_8x_s) */ * std::pow(spread, c.thin_pow) * (1.0 / std::max(fl, 0.3)) * (dust ? c.dust_x : 1.0);
 	(void)roll_k;
 	// its colour: white exhaust; dust from brown to grey
 	if (dust) {

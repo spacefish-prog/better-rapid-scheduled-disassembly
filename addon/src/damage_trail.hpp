@@ -247,10 +247,22 @@ struct DamageCfg {
 };
 
 // carry: how long the smoke is dragged along with what shed it (< 0: the config's carry_s; a tumbling wreck drags far more)
+// a buoyant plume off a fire on the ground (the project lead 2026-12-18: "Physically model a hot column of air rising
+// and dragging smoke with it"): smoke let go at the fire rides the column's updraft, which falls off with height as
+// w = w0 (z0 / (z + z0))^(1/3) (a plume from a source of radius ~z0); integrated: the height after t seconds
+inline double plume_z(double w0, double z0, double t)
+{
+	z0 = std::max(z0, 0.5);
+	const double a = (4.0 / 3.0) * w0 * std::cbrt(z0) * std::max(t, 0.0) + std::pow(z0, 4.0 / 3.0);
+	return std::pow(a, 0.75) - z0;
+}
+// ... and the column widens as it draws in air (entrainment): radius ~ 0.14 x the height risen, from the source's
+constexpr double PLUME_SPREAD = 0.14;
 struct TrailSample { double t; V3 p, v, wind; double sev, fire; uint64_t n; bool kill = false; double carry = -1;
                      double op = 1.0; V3 alb = V3(-1, 0, 0);   // op, alb: a missile motor's smoke strength and colour (alb.x < 0: by its damage)
                      double au = 0;
-                     double gy = -1e30; };   // the ground under it (a missile's near its launcher: its smoke rides along it)   // its place along the trail in starting radii, fixed when laid: the bulges ride with the smoke
+                     double gy = -1e30;
+                     double rise = -1, rtau = 20; };   // a plume off a fire on the ground (plume_z): rise = its updraft at the source (m/s), rtau = the source's radius (m); rise -1: damage smoke   // the ground under it (a missile's near its launcher: its smoke rides along it)   // its place along the trail in starting radii, fixed when laid: the bulges ride with the smoke
 
 // each stretch of a wreck's smoke lives its own time: kill.life_s x 0.6 .. 1.25 (the longest decides when it is all gone)
 constexpr double KILL_LIFE_MAX = 1.25;
@@ -266,11 +278,24 @@ struct LiveTrail {
 	double size = 1.0;   // DamageCfg::size_k of its span
 	uint32_t slot_base = 0;   // its puffs' lighting slots start here (a shot drawing other puffs too keeps them apart)
 	double carry = -1;   // given to every sample shed from now on (see TrailSample)
+	double rise_ms = -1, rise_tau = 20;   // smoke off a fire on the ground: its plume's updraft and source radius (TrailSample::rise / rtau)
+	double emit_s = -1;   // its own sampling interval (-1: damage_smoke.emit_s)
 	double dens_x = 1.0;   // its smoke's strength (a wreck's falling debris: lighter than the main wreck)
+	double r_cap = 0;   // its smoke never wider than this radius (m; 0: no cap) - a broken-off piece's thin column
 	// a missile's motor smoke: given to every sample shed from now on (its strength and colour this moment; see missile_smoke.hpp)
 	bool missile = false; bool sized = false;   // (sized: a missile's trail, by its diameter)
 	double op_now = 1.0;
 	V3 alb_now = V3(-1, 0, 0);
+	// the launch view (core.cpp): a missile launched beside the camera keeps the game's own trail for its first pieces;
+	// ours is drawn only for smoke laid from stock_end_t on (faded in over stock_blend_s before it); 1e30 = not yet known
+	bool handoff = false;
+	double stock_end_t = 1e30, stock_blend_s = 0.6;
+	double handoff_k(double t) const
+	{
+		if (!handoff) return 1.0;
+		if (stock_end_t > 1e29) return 0.0;
+		return smooth01(stock_end_t - stock_blend_s, stock_end_t, t);
+	}
 	// its fire trail burns out: gone fire_end_s after the kill, its length shrinking logarithmically till then
 	// (< 0: never - the main wreck). The project lead 2026-12-17: debris pieces' "flame trail that lasts [no] more than 4
 	// or 5 seconds and its length decreases logarithmically over that time"
@@ -305,10 +330,11 @@ inline void trail_feed(LiveTrail& T, const AirIn& a, const DamageCfg& dc)
 	T.head_p = ep; T.head_v = a.v; T.head_wind = a.wind; T.head_t = a.t; T.head_sev = sev; T.head_fire = dc.burning(a.damage) ? 1.0 : 0.0;
 	T.head_kill = a.damage >= dc.kill_damage;
 	T.sev_max = std::max(T.sev_max, sev);
-	const bool due = T.s.empty() || a.t - T.last_t >= dc.emit_s || len(ep - T.s.back().p) >= dc.max_seg_m;
+	const bool due = T.s.empty() || a.t - T.last_t >= (T.emit_s > 0 ? T.emit_s : dc.emit_s) || len(ep - T.s.back().p) >= dc.max_seg_m;
 	if (due && a.t > T.last_t) {
 		const double au_prev = T.s.empty() ? 0.0 : T.s.back().au + len(ep - T.s.back().p) / std::max((T.kind == 2 ? dc.r0_helo : dc.r0_plane) * T.size * (a.damage >= dc.kill_damage ? dc.kill_r : 1.0), 0.05);   // (sample_r0)
 		T.s.push_back({a.t, ep, a.v, a.wind, sev, T.head_fire, T.next_n++, a.damage >= dc.kill_damage, T.carry, T.op_now, T.alb_now});
+		if (T.rise_ms > 0) { T.s.back().rise = T.rise_ms; T.s.back().rtau = T.rise_tau; }
 		T.s.back().au = au_prev;
 		if (a.damage >= dc.kill_damage) T.any_kill = true;
 		T.last_t = a.t;
@@ -329,7 +355,8 @@ inline V3 trail_pos(const TrailSample& q, double now, const DamageCfg& dc)
 	const V3 carry = cs > 0 ? vrel * (cs * (1.0 - std::exp(-since / cs))) : V3();
 	// a wreck's soot settles like something a little heavier than air (the project lead 2026-12-17: "the black smoke needs
 	// to fall"): from rest, gathering to kill_sink m/s over ~kill_sink_s
-	const double up = q.kill ? -dc.kill_sink * (since - dc.kill_sink_s * (1.0 - std::exp(-since / std::max(dc.kill_sink_s, 1e-3))))
+	const double up = q.rise > 0 ? plume_z(q.rise, q.rtau, since)   // (riding a fire's plume)
+	                : q.kill ? -dc.kill_sink * (since - dc.kill_sink_s * (1.0 - std::exp(-since / std::max(dc.kill_sink_s, 1e-3))))
 	                         : dc.rise * (dc.rise_slow_s > 0 ? since / std::sqrt(1.0 + since / dc.rise_slow_s) : since);
 	V3 drift;
 	if (q.kill && dc.kill_drift > 0) {   // a burning wreck's smoke torn about: its own way, and its neighbours' (n / 6) partly
@@ -391,6 +418,16 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 	Prims P;
 	const DamageCfg dc(cfg);
 	if (T.s.empty()) return P;
+	// the launch core (the project lead 2026-12-18: "the core is still too thick. it looks good leaving the tube, but the
+	// launcher is left in an absolute haze for over a minute. the core of the launch smoke needs to keep expanding,
+	// rolling, and dissipating"): a missile's smoke laid low at its launcher (riding the ground: gy known) keeps growing
+	// by grow_ms (thinning with its area as all trail smoke does) and falls to 1/8 over decay_8x_s, instead of holding
+	// its body for a third of the trail's life; full under height_m[0] above the ground, none over height_m[1]
+	const Json& lcj = cfg["damage_smoke"]["launch_core"];
+	const bool core_on = T.missile && lcj.type == Json::Obj && (lcj["enabled"].type == Json::Null || lcj["enabled"].b);
+	const double core_grow = std::max(0.0, lcj["grow_ms"].d(1.2)), core_8x = std::max(0.5, lcj["decay_8x_s"].d(10.0));
+	const double core_h0 = lcj["height_m"].lo(8.0), core_h1 = std::max(core_h0 + 0.1, lcj["height_m"].hi(40.0));
+	auto core_w = [&](const TrailSample& q) { return core_on && q.gy > -1e29 ? 1.0 - smooth01(core_h0, core_h1, q.p.y - q.gy) : 0.0; };
 	Light L(cfg);
 	L.shade(sun_shade, sky_shade);
 	const bool nz_on = frame_settings(P, cfg, L);
@@ -463,13 +500,20 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 		}
 		const double build = (q.kill ? (T.build_s > 0 ? smooth01(0.0, T.build_s, q.t - T.ign_t) : (q.t >= T.ign_t ? 1.0 : 0.0)) : 1.0) *
 		                     (T.smoke_end_t < 1e29 ? 1.0 - smooth01(T.smoke_end_t, T.smoke_end_t + T.smoke_out_s, q.t) : 1.0);
-		return dc.density * (q.kill ? dc.kill_dens * T.dens_x : q.op) * (0.3 + 0.7 * q.sev) * sp * thin * fade(since, q.kill, q.n) * build / std::max(q0, 0.2);
+		// where it still burns (the fire trail's first fire_s), it is flame, not soot: the soot builds up as it leaves the
+		// fire (the project lead 2026-12-18: "a wedge shaped core of smoke, surrounded by fire" - the smoke started at full
+		// soot inside its own flame)
+		const double soot = (q.kill && fire_s > 1e-3) ? 0.12 + 0.88 * smooth01(0.35 * fire_s, 1.1 * fire_s, since) : 1.0;
+		return dc.density * (q.kill ? dc.kill_dens * T.dens_x : q.op) * (0.3 + 0.7 * q.sev) * sp * thin * fade(since, q.kill, q.n) * build * soot * T.handoff_k(q.t) / std::max(q0, 0.2) *
+		       (1.0 - core_w(q) * (1.0 - std::exp(-2.0794 * since / core_8x)));   // (the launch core: dissipating, 1/8 over decay_8x_s)
 	};
 	auto dens_of = [&](const TrailSample& q, double since, double r) { return dens_of0(q, since, r) * (q.kill ? 1.0 : 1.0 + dc.lump_dens * lump(q.n, 77)); };
 	auto rad_of = [&](const TrailSample& q, double since) {
-		if (q.kill) return trail_radius(sample_r0(T, q.kill, dc), since, dc, sample_grow(T, q.kill, dc), q.kill);
+		if (q.rise > 0) return std::min(0.7 * q.rtau + PLUME_SPREAD * plume_z(q.rise, q.rtau, since), dc.kill_max_m);   // (the plume, widening as it rises)
+		if (q.kill) { const double r = trail_radius(sample_r0(T, q.kill, dc), since, dc, sample_grow(T, q.kill, dc), q.kill); return T.r_cap > 0 ? std::min(r, T.r_cap) : r; }
 		const double gx = dc.lump_grow > 0 ? std::exp2(dc.lump_grow * lump(q.n, 41)) : 1.0;   // (its own rate of growth)
-		return trail_radius(sample_r0(T, q.kill, dc), since, dc, sample_grow(T, q.kill, dc) * gx, q.kill) * std::exp(dc.lump_size * lump(q.n, 13));
+		return trail_radius(sample_r0(T, q.kill, dc), since, dc, sample_grow(T, q.kill, dc) * gx, q.kill) * std::exp(dc.lump_size * lump(q.n, 13)) +
+		       core_w(q) * core_grow * since;   // (the launch core: still expanding)
 	};	// lumps pushed sideways too (the project lead 2026-12-18: "make it look less like it's just the width of the lumps
 	// but also their direction"): each stretch's centre off the line by lump_side x its radius, in a direction turning
 	// smoothly along the trail, square to its flight
@@ -706,7 +750,7 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 				const V3 a0 = norm(std::fabs(a2.y) < 0.9 ? cross(a2, V3(0, 1, 0)) : cross(a2, V3(1, 0, 0))), a1 = cross(a2, a0);
 				const V3 axes[3] = {a0, a1, a2};
 				make_M(axes, V3(r, r * (0.75 + 0.25 * u(5)), along), B.M);
-				B.rho = dc.kill_fire_dens * (0.15 + 0.85 * (1.0 - hot)) * fade * trail_k / std::max(r, 0.5);
+				B.rho = dc.kill_fire_dens * (0.15 + 0.85 * (1.0 - hot)) * fade * trail_k * std::min(T.dens_x, 1.0) / std::max(r, 0.5);   // (its soot by the fuel, like the smoke)
 				B.alb = dc.kill_alb;
 				B.col = L.lit(B.alb);
 				const double hue = std::clamp(0.12 + 0.88 * a, 0.0, 1.0);   // white-yellow, then orange, red

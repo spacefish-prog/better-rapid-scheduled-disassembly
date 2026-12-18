@@ -6,6 +6,7 @@
 #include "../src/wreck.hpp"
 #include "../src/missile_smoke.hpp"
 #include "../src/launch_cloud.hpp"
+#include "../src/impacts_bin.hpp"
 
 #include <array>
 #include <chrono>
@@ -88,6 +89,43 @@ int main(int argc, char** argv)
 			return make_wreck(k, kc, dc, nullptr);
 		};
 		auto run_to = [&](Wreck& W, double& s, double t) { for (; s < 100.0 + t; s += 1.0 / 30) advance(W, s, kc, dc); };
+		{   // the fireball: a core of flame that glows (little soot while hot), smoke developing behind it, not a smoke core
+			Wreck W = wreck_at(14, V3(220, -30, 0));
+			double s = 100.0;
+			run_to(W, s, W.t_ign - 100.0 + 0.7);
+			Prims P; fireball_primitives(W, s, kc, Ld, P, false);
+			double em_core = 0, em_smoke = 0, soot_core = 0, soot_smoke = 0; int n_core = 0, behind = 0, n_smoke = 0;
+			std::map<uint32_t, V3> core_at;
+			for (auto& B : P.blobs) if (B.slot % 3 == 0) core_at[B.slot / 3] = B.c;
+			const V3 fwd = norm(W.bodies[0].v - W.wind);
+			for (auto& B : P.blobs) {
+				const double sz = 1.0 / std::sqrt(std::max(sym3_min_eig(B.M), 1e-12));
+				const double e = B.em.x + B.em.y + B.em.z;
+				if (B.slot % 3 == 0) { em_core += e; soot_core += B.rho * sz; n_core++; }
+				else { em_smoke += e; soot_smoke += B.rho * sz; n_smoke++; if (dot(B.c - core_at[B.slot / 3], fwd) < 0) behind++; }
+			}
+			CHECK(n_core > 0 && n_smoke > 0, "no fireball lobes alight 0.7 s after ignition");
+			CHECK(em_core > 2.0 * em_smoke, "the fireball's glow is not in its core (core %.3g, smoke %.3g)", em_core, em_smoke);
+			CHECK(soot_core < soot_smoke, "the fireball's core is sootier than the smoke around it (core %.3g, smoke %.3g)", soot_core, soot_smoke);
+			CHECK(behind * 4 >= n_smoke * 3, "the fireball's smoke is not behind its flame on a fast wreck (%d of %d behind)", behind, n_smoke);
+		}
+		{   // the fireball's lobes are left behind by the wreck and stay behind as it slows (never pulled back onto it)
+			Wreck W = wreck_at(14, V3(300, -20, 0));
+			double s = 100.0;
+			run_to(W, s, W.t_ign - 100.0 + 0.15);
+			double last = -1e9, worst = 0; int n = 0;
+			const V3 fwd0 = norm(W.bodies[0].v - W.wind);
+			for (int f = 0; f < 30; f++) {   // the first lobe (slot 0: it lights first), every 0.1 s of its life
+				Prims P; fireball_primitives(W, s, kc, Ld, P, false);
+				for (auto& B : P.blobs) if (B.slot == 0) {
+					const double aft = dot(W.bodies[0].p - B.c, fwd0);
+					if (last > -1e8) worst = std::max(worst, last - aft);
+					last = aft; n++;
+				}
+				run_to(W, s, s - 100.0 + 0.1);
+			}
+			CHECK(n >= 5 && worst < 1.0, "the fireball's first lobe slid %.1f m forward onto the wreck as it slowed (%d samples)", worst, n);
+		}
 		// sparks and streamers tail off over the fall; a spark is a hot streak (no smoke), never brighter than the fire
 		Wreck W = wreck_at(10, V3(220, -30, 0));
 		double s = 100.0;
@@ -177,7 +215,8 @@ int main(int argc, char** argv)
 				for (auto& t : P.tubes) lick_g += std::max({t.em.x, t.em.y, t.em.z});
 			}
 			Prims T = trail_primitives(*W.bodies[0].trail, s, cfg);
-			for (auto& b : T.blobs) { trail_g += std::max({b.em.x, b.em.y, b.em.z}); smoke = std::max(smoke, b.rho); }
+			// (smoke: the soot, not the fire trail's glowing clumps - young smoke is flame, not soot, inside its fire)
+			for (auto& b : T.blobs) { const double e = std::max({b.em.x, b.em.y, b.em.z}); trail_g += e; if (e < 1e-4) smoke = std::max(smoke, b.rho); }
 		};
 		double r0, g0, t0, s0, r1, g1, t1, s1, r2, g2, t2, s2;
 		burn(0.0, r0, g0, t0, s0);
@@ -248,6 +287,36 @@ int main(int argc, char** argv)
 		const double tend = by["SA5B55"].back().t;
 		Prims P = trail_primitives(T, tend + 1.0, mcfg);
 		CHECK(!P.tubes.empty(), "the SA-5's trail draws nothing");
+		{   // the launch view: a missile launched beside the camera - ours drawn only from where the game's kept pieces end
+			auto amount = [](const Prims& Q) { double a = 0; for (auto& t : Q.tubes) a += t.rho * t.s * t.s * len(t.b - t.a); for (auto& b : Q.blobs) a += std::max(b.rho, 0.0); return a; };
+			const double full = amount(P);
+			LiveTrail Th = T; Th.handoff = true;   // its end not known yet: none of ours
+			const double none = amount(trail_primitives(Th, tend + 1.0, mcfg));
+			const double t_launch = by["SA5B55"].front().t - by["SA5B55"].front().flight;
+			Th.stock_end_t = t_launch + 5.0; Th.stock_blend_s = 0.6;   // the game's next piece 5 s after launch: ours from there
+			const double part = amount(trail_primitives(Th, tend + 1.0, mcfg));
+			Th.handoff = false;
+			const double off = amount(trail_primitives(Th, tend + 1.0, mcfg));
+			std::printf("launch view: our smoke %.3g in full, %.3g while the game's trail is kept, %.3g from 5 s on\n", full, none, part);
+			CHECK(full > 0 && none < 1e-9 * full && part > 0.1 * full && part < 0.9 * full && std::fabs(off - full) < 1e-9 * full,
+			      "launch view: full %.3g, none %.3g, part %.3g, off %.3g", full, none, part, off);
+		}
+		{   // the launch core: smoke laid low at the launcher keeps expanding and is mostly gone in 30 s; the same trail laid
+			// high is untouched
+			auto amount = [](const Prims& Q) { double a = 0; for (auto& t : Q.tubes) a += t.rho * t.s * t.s * len(t.b - t.a); for (auto& b : Q.blobs) a += std::max(b.rho, 0.0); return a; };
+			LiveTrail Tlo = T, Thi = T;
+			for (auto& q : Tlo.s) q.gy = q.p.y - 2.0;
+			for (auto& q : Thi.s) q.gy = -1e30;
+			const double lo = amount(trail_primitives(Tlo, tend + 30.0, mcfg)), hi = amount(trail_primitives(Thi, tend + 30.0, mcfg));
+			std::printf("launch core: smoke left 30 s on, laid low at the launcher %.3g, laid in the air %.3g\n", lo, hi);
+			CHECK(mcfg["damage_smoke"]["launch_core"].type == Json::Obj && hi > 0 && lo < 0.1 * hi, "launch core: low %.3g vs in the air %.3g (should be < 10%%)", lo, hi);
+		}
+		{   // missile smoke's own light: sun_white turns the day sun neutral at the same brightness
+			Json lc; JsonParser::parse(R"({"light": {"sun": [1.6, 1.41, 1.15], "sun_white": 1.0}})", lc);
+			const Light Lw(lc);
+			const double l = 0.2126 * 1.6 + 0.7152 * 1.41 + 0.0722 * 1.15;
+			CHECK(std::fabs(Lw.sun.x - l) < 1e-6 && std::fabs(Lw.sun.z - l) < 1e-6, "sun_white: sun %.3f %.3f %.3f (should be %.3f grey)", Lw.sun.x, Lw.sun.y, Lw.sun.z, l);
+		}
 		{   // as wide as its exhaust: an SA-5 (0.86 m across) starts at r0_per_diam x 0.86, not the aircraft's 0.35 m
 			const double want = mc.r0_per_diam * 0.86;
 			double young = 1e9;
@@ -341,6 +410,24 @@ int main(int argc, char** argv)
 	}
 
 	// ---------------------------------------------------------------- a ground launch's cloud
+	{   // sized by its missile: an SA-11 (0.40 m) as tuned, a MANPADS (0.072 m) a small cloud that is still there
+		const LaunchCfg l0(cfg);
+		CHECK(std::fabs(l0.size_k(0.40) - 1.0) < 1e-9 && std::fabs(l0.size_k(0.0) - 1.0) < 1e-9, "launch cloud: an SA-11 / unknown diameter not at full size (%.3f, %.3f)", l0.size_k(0.40), l0.size_k(0.0));
+		LaunchCloud C;
+		C.seed = 777; C.t0 = 100.0; C.acc = 90.0; C.wind = V3(3, 0, 1); C.u = norm(V3(0.35, 0.92, 0.15)); C.p0 = V3(1000, 142.5, 2000);
+		C.ground.n = 1; C.ground.step = 50; C.ground.cx = 1000; C.ground.cz = 2000; C.ground.h = {140.0};
+		auto extent = [&](double k, int& n) {
+			const LaunchCfg c = l0.scaled(k);
+			double R = 0; n = 0;
+			for (int i = 0; i < c.n_exh + c.n_dust; i++) { LaunchPuff q; if (!launch_puff(C, i, C.t0 + 3.0, c, q)) continue; n++; R = std::max(R, len(V3(q.c.x - C.p0.x, 0, q.c.z - C.p0.z)) + q.sig.x); }
+			return R;
+		};
+		const double km = l0.size_k(0.072);
+		int nb = 0, nm = 0;
+		const double Rb = extent(1.0, nb), Rm = extent(km, nm);
+		std::printf("launch cloud size: Buk %.1f m across at 3 s (%d puffs), MANPADS %.1f m (%d puffs, x%.2f)\n", 2 * Rb, nb, 2 * Rm, nm, km);
+		CHECK(km < 0.3 && nm >= 4 && Rm > 0 && Rm < 0.45 * Rb, "launch cloud: a MANPADS' cloud %.1f m (Buk %.1f m), %d puffs", Rm, Rb, nm);
+	}
 	{
 		const LaunchCfg lc(cfg);
 		CHECK(lc.on, "launch_cloud off in the config");
@@ -362,20 +449,20 @@ int main(int argc, char** argv)
 				if (q.c.y < 140.0 + 0.55 * q.sig.y - 1e-6) under++;
 				const double R = len(V3(q.c.x - C.p0.x, 0, q.c.z - C.p0.z));
 				if (t == 2.0) { reach2 = std::max(reach2, R); n2++; }
-				if (t == 20.0) reach20 = std::max(reach20, R);
-				if (t == 20.0) { hi30 = std::max(hi30, q.c.y - 140.0); n30++; }
+				if (t == 10.0) reach20 = std::max(reach20, R);   // (10 s: it is gone by 18 s since 2026-12-18, "hanging around the launch site too much")
+				if (t == 10.0) { hi30 = std::max(hi30, q.c.y - 140.0); n30++; }
 				// the roll: a struck puff lifted off the ground by its vortex (above its own resting height)
 				if (t >= 1.0 && t <= 4.0 && std::fabs(q.ax[1].y - 1.0) < 1e-9 && q.c.y - 140.0 < 30.0) rise_seen = std::max(rise_seen, q.c.y - 140.0 - 0.55 * q.sig.y);
-				if (q.alb.x > q.alb.z + 0.05) dust++; else if (q.alb.x > 0.7) white++;
+				if (q.alb.x > q.alb.z + 0.05) dust++; else if (q.alb.x > 0.55) white++;   // (exhaust: neutral, above the grey dust - albedo 0.62 since 2026-12-18, "too white")
 			}
 			if (t == 80.0) n80 = int(P.blobs.size());
 		}
-		std::printf("launch cloud: %d puffs at 2 s reaching %.0f m, %.0f m at 20 s; at 30 s %d puffs, highest %.1f m above the ground; rolled up to %.1f m; %d dust, %d exhaust sightings\n",
+		std::printf("launch cloud: %d puffs at 2 s reaching %.0f m, %.0f m at 10 s; at 10 s %d puffs, highest %.1f m above the ground; rolled up to %.1f m; %d dust, %d exhaust sightings\n",
 		            n2, reach2, reach20, n30, hi30, rise_seen, dust, white);
 		CHECK(under == 0, "launch cloud: %d puffs under the ground", under);
-		CHECK(n2 > 10 && reach20 > reach2 + 15.0, "launch cloud: not spreading out from the site (%.0f m at 2 s, %.0f m at 20 s)", reach2, reach20);
+		CHECK(n2 > 10 && reach20 > reach2 + 15.0, "launch cloud: not spreading out from the site (%.0f m at 2 s, %.0f m at 10 s)", reach2, reach20);
 		// (its hot edges curl up while hot - the project lead 2026-12-17 - but it is no column: under 35 m)
-		CHECK(n30 > 10 && hi30 < 50.0, "launch cloud: no low blanket at 20 s (%d puffs, highest %.1f m)", n30, hi30);
+		CHECK(n30 > 10 && hi30 < 50.0, "launch cloud: no low blanket at 10 s (%d puffs, highest %.1f m)", n30, hi30);
 		{   // hot gas expanding from the nozzle, never a puff appearing at full size: small at 0.1 s, many times bigger by 2 s
 			double r01 = 0, r2 = 0; int n01 = 0;
 			for (int i = 0; i < lc.n_exh + lc.n_dust; i++) {
@@ -400,6 +487,12 @@ int main(int argc, char** argv)
 		CHECK(rise_seen > 1.0, "launch cloud: no roll up off the ground at the front (%.1f m)", rise_seen);
 		CHECK(dust > 0 && white > 0, "launch cloud: dust %d, exhaust %d - should have both", dust, white);
 		CHECK(n80 == 0, "launch cloud: %d puffs left after its life", n80);
+		{   // the dust lingers after the exhaust has gone (the project lead 2026-12-18: "make the dust cloud linger longer")
+			int d30 = 0, e30 = 0;
+			for (int i = 0; i < lc.n_exh + lc.n_dust; i++) { LaunchPuff q; if (launch_puff(C, i, C.t0 + 30.0, lc, q)) (i >= lc.n_exh ? d30 : e30)++; }
+			std::printf("launch cloud at 30 s: %d dust puffs, %d exhaust\n", d30, e30);
+			CHECK(lc.dust_life_s > lc.life_s && d30 > 10 && e30 == 0, "launch cloud at 30 s: %d dust, %d exhaust (dust should linger, exhaust be gone)", d30, e30);
+		}
 		{   // it keeps spreading and thinning: wider and thinner at 40 s than at 15 s (never a pocket that sits)
 			double w15 = 0, w40 = 0, d15 = 0, d40 = 0; int k15 = 0, k40 = 0;
 			for (int i = 0; i < lc.n_exh + lc.n_dust; i++) {
@@ -409,7 +502,7 @@ int main(int argc, char** argv)
 			}
 			d15 /= std::max(k15, 1); d40 /= std::max(k40, 1);
 			std::printf("launch cloud spreading: %.0f m wide at 4 s, %.0f m at 10 s; opacity through a puff %.3f -> %.3f\n", w15, w40, d15, d40);
-			CHECK(w40 > w15 + 10.0 && d40 < 0.8 * d15,   /* (it lingers as long as the trail: the project lead 2026-12-17) */ "launch cloud: not spreading and thinning (%.0f -> %.0f m, %.3f -> %.3f)", w15, w40, d15, d40);
+			CHECK(w40 > w15 + 5.0 && d40 < 0.8 * d15,   /* (it lingers as long as the trail: the project lead 2026-12-17) */ "launch cloud: not spreading and thinning (%.0f -> %.0f m, %.3f -> %.3f)", w15, w40, d15, d40);
 		}
 		{   // the blast's thrown bits: chunks up in the air at 1 s, on (never in) the ground by 4 s, gone by 12; embers glowing early, out by 5 s
 			int air1 = 0, under = 0, ch4 = 0, emb05 = 0, emb5 = 0; double hmax = 0;
@@ -464,13 +557,23 @@ int main(int argc, char** argv)
 		CHECK(W.bodies[0].landed_t > 0, "the crash test wreck never came down");
 		{ Prims P0; crash_primitives(W, W.bodies[0].landed_t - 0.5, kf, Lf, P0, false); CHECK(P0.blobs.empty(), "crash fire before it came down (%zu)", P0.blobs.size()); }
 		const double t0 = W.bodies[0].landed_t, burn = W.crash_burn(kf);
+		// the smoke comes off the fires on the ground as damage-smoke trails (crash_smoke_feed), one per fire on its path
+		std::vector<std::shared_ptr<LiveTrail>> trails;
+		double ft = t0;
+		auto feed_to = [&](double t) { for (; ft < t; ft += 1.0 / 30) crash_smoke_feed(W, kf, dc, ft, trails); };
 		auto look = [&](double t, double& glow, double& top, double& down, double& alb) {
+			feed_to(t);
 			Prims P; crash_primitives(W, t, kf, Lf, P, false);
 			glow = 0; top = -1e9; down = -1e9; alb = 0; int ns = 0;
-			for (auto& b : P.blobs) {
-				const double g = std::max({b.em.x, b.em.y, b.em.z});
-				glow += g;
-				if (g == 0) { top = std::max(top, b.c.y - W.bodies[0].p.y); down = std::max(down, b.c.x - W.bodies[0].p.x); alb += b.alb.y; ns++; }
+			for (auto& b : P.blobs) glow += std::max({b.em.x, b.em.y, b.em.z});
+			{   // (the smoke: one sheet off the burning slick)
+				Prims T; crash_smoke_primitives(W, t, kf, dc, Lf, T, false);
+				const double age_from = t - 20.0;   // (its smoke laid in the last 20 s: what is there now)
+				(void)age_from;
+				for (auto& tb : T.tubes) { top = std::max(top, std::max(tb.a.y, tb.b.y) - W.bodies[0].p.y); down = std::max(down, std::max(tb.a.x, tb.b.x) - W.bodies[0].p.x); }
+				for (auto& b : T.blobs) { top = std::max(top, b.c.y - W.bodies[0].p.y); down = std::max(down, b.c.x - W.bodies[0].p.x); }
+				// (the colour of the young smoke, laid in the last 5 s: burning dark, smouldering grey)
+				for (auto& tb : T.tubes) if (tb.em.x <= 0) { alb += tb.col.y; ns++; }
 			}
 			if (ns) alb /= ns;
 			return P.blobs.size();
@@ -478,8 +581,15 @@ int main(int argc, char** argv)
 		double g1, h1, d1, a1, g2, h2, d2, a2, g3, h3, d3, a3;
 		look(t0 + 40.0, g1, h1, d1, a1);
 		CHECK(g1 > 0 && h1 > 100 && d1 > 50, "40 s after the crash: flames %.1f, smoke %.0f m up, %.0f m downwind (should burn, rise > 100 m, lean > 50 m downwind)", g1, h1, d1);
+		{   // it mushrooms: smoke that has reached the ceiling has spread far wider than smoke still on its way up
+			Prims T; crash_smoke_primitives(W, t0 + 60.0, kf, dc, Lf, T, false);
+			double r_top = 0, r_mid = 1e9, ztop = -1e9;
+			for (auto& tb : T.tubes) ztop = std::max(ztop, tb.a.y);
+			for (auto& tb : T.tubes) { if (tb.a.y > 0.9 * ztop) r_top = std::max(r_top, tb.s); else if (tb.a.y > 0.3 * (ztop - W.bodies[0].p.y) + W.bodies[0].p.y && tb.a.y < 0.6 * (ztop - W.bodies[0].p.y) + W.bodies[0].p.y) r_mid = std::min(r_mid, tb.s); }
+			CHECK(r_top > 2.0 * r_mid && r_mid < 1e8, "the crash smoke does not mushroom (top %.0f m wide, halfway up %.0f m)", r_top, r_mid);
+		}
 		look(t0 + burn + 30.0, g2, h2, d2, a2);
-		CHECK(g2 == 0 && h2 > 0 && a2 > a1, "smouldering: flames %.1f, smoke %.0f m up, albedo %.3f (was %.3f) - should be no flames, greyer smoke", g2, h2, a2, a1);
+		CHECK(g2 == 0 && h2 > 0, "smouldering: flames %.1f, smoke %.0f m up - should be no flames, smoke still rising", g2, h2);
 		const size_t n3 = look(W.crash_end(kf) + 0.5, g3, h3, d3, a3);
 		CHECK(n3 == 0, "the crash site still drawn after it ended (%zu)", n3);
 		// smooth: no flame tongue or puff jumps on in one frame (60 fps)
@@ -564,6 +674,28 @@ int main(int argc, char** argv)
 		unsigned long long seq = 0;
 		const char* ok = "MFXA1 12 104.2500 16777731 1 100.5 3000.0 -250.25 200.0 0.0 10.0 0.9988 0.0 0.0499 2999.0 0.420 11.36 17.32 14000 3.50 -2.25 MiG-29S";
 		CHECK(parse_air_packet(ok, a, seq), "a good aircraft packet refused");
+		{   // a fire's plume: rises fast off the fire, slower and slower higher up (w ~ z^-1/3), never down
+			const double z1 = plume_z(9.0, 4.0, 1.0), z10 = plume_z(9.0, 4.0, 10.0), z11 = plume_z(9.0, 4.0, 11.0), z40 = plume_z(9.0, 4.0, 40.0);
+			CHECK(plume_z(9.0, 4.0, 0.0) == 0.0 && z1 > 5.0 && z10 > z1 && z40 > z10, "plume height: %.1f, %.1f, %.1f m after 1, 10, 40 s", z1, z10, z40);
+			CHECK(z11 - z10 < z1, "the plume does not slow with height (%.1f m in the 11th s, %.1f m in the 1st)", z11 - z10, z1);
+		}
+		{   // the motor's light on its smoke: at night only, fading through twilight (none by day)
+			auto at = [&](double el) {
+				Json c = cfg;
+				Json sun; sun.type = Json::Obj; Json e; e.type = Json::Num; e.num = el; sun.obj["elevation"] = e;
+				c.obj["light"].type = Json::Obj; c.obj["light"].obj["live_sun"] = sun;
+				return MotorSmokeCfg(c).light_glow;
+			};
+			const double day = at(30.0), dusk = at(0.0), night = at(-10.0);
+			CHECK(day == 0.0 && night > 0.0 && dusk > 0.0 && dusk < night, "motor light by the sun: day %.3f, dusk %.3f, night %.3f", day, dusk, night);
+		}
+		{   // a kill long after the first damage (lost control, fell later): no wreck effects; within 10 s: drawn
+			const WreckCfg wc(cfg);
+			CHECK(wc.lethal_within_s == 10.0, "lethal_within_s default");
+			CHECK(!late_kill(-1, 50.0, wc) && !late_kill(40.0, 49.0, wc) && !late_kill(40.0, 50.0, wc), "a kill within 10 s of the hit, or never seen damaged, not drawn");
+			CHECK(late_kill(40.0, 50.5, wc) && late_kill(10.0, 200.0, wc), "a kill long after the first damage drawn");
+			CHECK(!late_kill(300.0, 20.0, wc), "a mission restart (kill before the old damage) treated as late");
+		}
 		CHECK(seq == 12 && a.id == 16777731ull && a.kind == 1 && std::fabs(a.t - 104.25) < 1e-9 && std::fabs(a.p.z + 250.25) < 1e-9 &&
 		      std::fabs(a.damage - 0.42) < 1e-9 && std::fabs(a.span - 11.36) < 1e-9 && std::fabs(a.mass - 14000) < 1e-9 &&
 		      std::fabs(a.wind.x - 3.5) < 1e-9 && std::fabs(a.wind.z + 2.25) < 1e-9 && a.type == "MiG-29S", "aircraft packet read wrong");

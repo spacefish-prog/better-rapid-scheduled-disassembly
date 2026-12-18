@@ -529,9 +529,9 @@ end
 --   neither: the old t_b / t_acc / t_marsh times with exhaust.
 -- Returned as the packet's fields "d b0 b1 ob s0 s1 os r g b cold xback" (times in s after launch), or nil: unknown.
 local function motor_of(name)
-	-- (its own name per layout of the answer: a reloaded hook keeps cb, and an older cache had no diameter)
-	cb.motors_d = cb.motors_d or {}
-	local c = cb.motors_d[name]
+	-- (its own name per layout of the answer: a reloaded hook keeps cb; older caches had no diameter, or read a built-in missile as smokeless)
+	cb.motors_e = cb.motors_e or {}
+	local c = cb.motors_e[name]
 	if c ~= nil then return c or nil end
 	local ok, res = pcall(function()
 		local R = rawget(_G, "resource_by_unique_name")
@@ -575,11 +575,14 @@ local function motor_of(name)
 			if ta > 0 then b0, b1, ob = d, d + ta, op end
 			if tm > 0 then s0, s1, os_ = d + ta, d + ta + tm, op end
 		end
+		-- no burn time in any layout (the game's built-in missiles, e.g. P_27T: a diameter and an exhaust, no motor):
+		-- not known, so the renderer's defaults - never read as a motor that makes no smoke
+		if b1 <= b0 and s1 <= s0 then return false end
 		return string.format("%.2f %.2f %.2f %.3f %.2f %.2f %.3f %.3f %.3f %.3f %d %.2f %.3f", b0, b0, b1, ob, s0, s1, os_, r, g, b, cold and 1 or 0, xb, dm)
 	end)
-	cb.motors_d[name] = (ok and res) or false
-	L(string.format("missile motor %s: %s", tostring(name), ok and (res or "not in the game's data (drawn with the defaults)") or ("error " .. tostring(res))))
-	return cb.motors_d[name] or nil
+	cb.motors_e[name] = (ok and res) or false
+	L(string.format("missile motor %s: %s", tostring(name), ok and (res or "no motor in the game's data (drawn with the defaults)") or ("error " .. tostring(res))))
+	return cb.motors_e[name] or nil
 end
 -- every motor_every frames: the flying missiles nearest the camera, with their motor (MFXM1)
 local function send_missiles(t, cam)
@@ -728,7 +731,9 @@ local function keep_range(frame)
 	local f = io.open(RANGE_FILE, "rb")
 	local src = f and f:read("*a")
 	if f then f:close() end
-	local live = in_mission(cb.env, "return tostring(mfx_range ~= nil and mfx_range.on == true and (mfx_range.beat == nil or timer.getTime() - mfx_range.beat < 15) and mfx_range.sig)")
+	-- (a beat AHEAD of mission time is an old mission's: a restart keeps the range's table but starts the clock again -
+	-- read as alive, the range was never put back, 2026-12-18)
+	local live = in_mission(cb.env, "local d = mfx_range and mfx_range.beat and timer.getTime() - mfx_range.beat return tostring(mfx_range ~= nil and mfx_range.on == true and (d == nil or (d > -1 and d < 15)) and mfx_range.sig)")
 	if frame % (240 * 15) == 7 then   -- what the range keeper sees, once in a while (diagnosis)
 		L(string.format("test range keeper: file %s, live %s, reload pending %s", src and #src or "none", tostring(live), cb.reload and (cb.reload.flown and "flown" or (cb.reload.failed and "failed" or "waiting for the briefing")) or "no"))
 	end

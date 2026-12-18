@@ -116,6 +116,8 @@ resource_by_unique_name = {
 	["weapons.missiles.AIM_9X"] = {name = "AIM_9X", Diam = 127, exhaust = {1, 1, 1, 1}, X_back = -1.5, controller = {boost_start = 0, march_start = 0},
 		booster = {work_time = 0.001, smoke_transparency = 0.5},
 		march = {work_time = 5.2, smoke_transparency = 0.5, smoke_color = {0.7, 0.7, 0.7}, smoke_opacity_type = 1}},
+	-- a built-in missile (the game's P_27T): a diameter, an exhaust and a nozzle, but no motor in any layout
+	["weapons.missiles.SA-6_3M9"] = {name = "SA-6_3M9", Diam = 330, exhaust = {1, 1, 1, 1}, X_back = -2.0},
 }
 local sam_v = {x = 700 * math.cos(math.rad(30)) * math.cos(math.rad(60)), y = 700 * math.sin(math.rad(30)),
 	z = 700 * math.cos(math.rad(30)) * math.sin(math.rad(60))}

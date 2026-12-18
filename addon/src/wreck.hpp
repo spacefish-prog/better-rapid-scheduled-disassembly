@@ -28,6 +28,10 @@ namespace mfx {
 struct WreckCfg {
 	bool on = false;
 	int max_wrecks = 4;
+	// a kill more than this long after the aircraft was first damaged is not drawn (the project lead 2026-12-18: a
+	// damaged jet that loses control and falls out of the sky much later threw a huge column of smoke; only a hit that
+	// kills it within 10 s gets our fire and break-up smoke)
+	double lethal_within_s = 10.0;
 	double vt_lo = 70, vt_hi = 130, lift_decay_s = 0.8, tumble_lo = 0.3, tumble_hi = 1.6;
 	double piece_span = 30, piece_dv = 6, carry_s = 0.4, root = 0.22;
 	int pieces_max = 2;
@@ -45,6 +49,9 @@ struct WreckCfg {
 	// falling debris (the project lead 2026-12-17): pieces' smoke lighter than the main wreck's, their fire trail gone
 	// within piece_fire_s; streamers and sparks (debris_primitives)
 	double piece_smoke = 0.4, piece_fire_s = 4.5, piece_fire_tau = 0.6;
+	// a broken-off piece's smoke never spreads like the main column (the project lead 2026-12-18: "thinner and more
+	// transparent, and limited to how wide it can spread"): at most this radius
+	double piece_smoke_max_m = 10.0;
 	// a broken-off piece burns burn_lo .. hi s from the ignition, then burns out over burnout_s: shimmering, flashing,
 	// reddening and shrinking (the project lead 2026-12-17: "burn for only a few seconds and then burn out. The burn
 	// out should shimmer and flash and turn more red over the course of a second or 2")
@@ -60,6 +67,25 @@ struct WreckCfg {
 	double crash_flame_h = 2.2, crash_glow = 7.0, crash_fire_dens = 0.6;
 	double crash_emit_s = 0.5, crash_rise_ms = 7.0, crash_rise_tau = 25.0, crash_grow_ms = 0.9, crash_max_m = 120.0;
 	double crash_smoke_life = 80.0, crash_smoke_dens = 1.6, crash_smoke_alb = 0.035, crash_smoulder_alb = 0.12;
+	// the impact path (the project lead 2026-12-18: "make the smoke generate from the ground where the plane impacts for a
+	// variable amount of time, affected by the wind ... spread along the impact path. fire on impact, and along the
+	// impact path as it extends" - "it should look like fuel being spread across the impact area and igniting. mushroom
+	// cloud and all that"): from where it hits, along its way over the ground, path_s of its ground speed long
+	// (path_min_m .. path_max_m); a fire front runs along it, slowing (front_tau_s), lighting a fire every path_step_m
+	// (at most path_points), each burning path_burn_s (the impact point: burn_s), with its own smoke from the ground.
+	// The fuel's splash ignites as it goes: a rolling fireball along the path that rises into a mushroom (splash_*).
+	double path_s = 1.0, path_min_m = 15, path_max_m = 300, front_tau_s = 1.2, path_step_m = 25;
+	int path_points = 10;
+	double path_burn_lo = 20, path_burn_hi = 90, path_smoke_x = 1.0;
+	double splash_s = 6.0, splash_r_span = 0.5, splash_rise_ms = 14.0, splash_glow = 9.0, splash_density = 0.7;
+	bool splash_burst = false;
+	bool splash_mushroom = false;
+	// the smoke as one sheet off the whole burning slick (a line plume) instead of a trail per fire; it rises until it
+	// runs out of lift at a ceiling (ceiling_m + ceiling_per_m x the fire's size) and spreads out there - the mushroom
+	bool line_smoke = true;
+	double line_every_s = 0.6, line_ceiling_m = 120, line_ceiling_per_m = 25, line_spread_ms = 2.5;
+	double day_glow = 0.3;   // the fires' glow by day (x; full at night, through twilight like the scene light)   // the hand-built mushroom (big round puffs: "a giant gumdrop" - off)   // the impact's mushroom drawn as a burst ("Crash fuel"), not by crash_primitives
+	double splash_burst_kg = 60;   // its size: for a 12 m span full of fuel (x (span/12)^3 x fuel)
 	// the fire catches onset_lo .. hi s after the kill, starts small and flares up over flare_s; its smoke builds up over
 	// smoke_build_s (the project lead 2026-12-17: "appear anywhere from 1 to 5 seconds from the detonation ... a flare up
 	// period so it appears the fire is starting and not just burning at full blast ... smoke generation needs to build up")
@@ -76,6 +102,7 @@ struct WreckCfg {
 		if (w.type != Json::Obj) return;
 		on = w["enabled"].type == Json::Null ? true : w["enabled"].b;
 		max_wrecks = std::clamp(int(w["max_wrecks"].d(max_wrecks)), 0, 32);
+		lethal_within_s = std::clamp(w["lethal_within_s"].d(lethal_within_s), 0.0, 1e6);
 		vt_lo = std::clamp(w["terminal_speed_ms"].lo(vt_lo), 10.0, 400.0); vt_hi = std::clamp(w["terminal_speed_ms"].hi(vt_hi), vt_lo, 400.0);
 		lift_decay_s = std::clamp(w["lift_decay_s"].d(lift_decay_s), 0.01, 20.0);
 		tumble_lo = std::clamp(w["tumble_rad_s"].lo(tumble_lo), 0.0, 20.0); tumble_hi = std::clamp(w["tumble_rad_s"].hi(tumble_hi), tumble_lo, 20.0);
@@ -104,6 +131,7 @@ struct WreckCfg {
 		smoke_build_s = std::clamp(ig["smoke_build_s"].d(smoke_build_s), 0.0, 60.0);
 		const Json& pc = w["pieces"];
 		piece_smoke = std::clamp(pc["smoke_x"].d(piece_smoke), 0.0, 1.0);
+		piece_smoke_max_m = std::clamp(pc["smoke_max_m"].d(piece_smoke_max_m), 0.0, 1000.0);
 		piece_fire_s = std::clamp(pc["fire_s"].d(piece_fire_s), 0.0, 60.0);
 		piece_fire_tau = std::clamp(pc["fire_tau_s"].d(piece_fire_tau), 0.01, 60.0);
 		piece_burn_lo = std::clamp(pc["burn_s"].lo(piece_burn_lo), 0.1, 120.0); piece_burn_hi = std::clamp(pc["burn_s"].hi(piece_burn_hi), piece_burn_lo, 120.0);
@@ -127,6 +155,30 @@ struct WreckCfg {
 			const Json& m = c["smoke"];
 			crash_emit_s = std::clamp(m["emit_s"].d(crash_emit_s), 0.1, 10.0);
 			crash_rise_ms = std::clamp(m["rise_ms"].d(crash_rise_ms), 0.0, 50.0);
+			const Json& pa = c["path"];
+			path_s = std::clamp(pa["s"].d(path_s), 0.0, 10.0);
+			path_min_m = std::clamp(pa["min_m"].d(path_min_m), 0.0, 2000.0); path_max_m = std::clamp(pa["max_m"].d(path_max_m), path_min_m, 3000.0);
+			front_tau_s = std::clamp(pa["front_tau_s"].d(front_tau_s), 0.05, 30.0);
+			path_step_m = std::clamp(pa["step_m"].d(path_step_m), 3.0, 500.0);
+			path_points = std::clamp(int(pa["points"].d(path_points)), 1, 32);
+			path_burn_lo = std::clamp(pa["burn_s"].lo(path_burn_lo), 1.0, 3600.0); path_burn_hi = std::clamp(pa["burn_s"].hi(path_burn_hi), path_burn_lo, 3600.0);
+			path_smoke_x = std::clamp(pa["smoke_x"].d(path_smoke_x), 0.0, 10.0);
+			const Json& sp = c["splash"];
+			splash_s = std::clamp(sp["s"].d(splash_s), 0.0, 60.0);
+			splash_burst = sp["burst"].b;
+			splash_mushroom = sp["mushroom"].b;
+			const Json& ls = c["smoke"];
+			line_smoke = ls["line"].type == Json::Null ? true : ls["line"].b;
+			line_every_s = std::clamp(ls["line_every_s"].d(line_every_s), 0.1, 5.0);
+			line_ceiling_m = std::clamp(ls["ceiling_m"].d(line_ceiling_m), 10.0, 5000.0);
+			line_ceiling_per_m = std::clamp(ls["ceiling_per_m"].d(line_ceiling_per_m), 0.0, 500.0);
+			line_spread_ms = std::clamp(ls["spread_ms"].d(line_spread_ms), 0.0, 50.0);
+			day_glow = std::clamp(c["day_glow"].d(day_glow), 0.0, 1.0);
+			splash_burst_kg = std::clamp(sp["burst_kg"].d(splash_burst_kg), 1.0, 5000.0);
+			splash_r_span = std::clamp(sp["radius_span"].d(splash_r_span), 0.0, 10.0);
+			splash_rise_ms = std::clamp(sp["rise_ms"].d(splash_rise_ms), 0.0, 100.0);
+			splash_glow = std::clamp(sp["glow"].d(splash_glow), 0.0, 100.0);
+			splash_density = std::clamp(sp["density"].d(splash_density), 0.0, 20.0);
 			crash_rise_tau = std::clamp(m["rise_tau_s"].d(crash_rise_tau), 1.0, 600.0);
 			crash_grow_ms = std::clamp(m["grow_ms"].d(crash_grow_ms), 0.0, 20.0);
 			crash_max_m = std::clamp(m["max_m"].d(crash_max_m), 1.0, 2000.0);
@@ -262,6 +314,9 @@ struct Wreck {
 	double t_kill = 0, t_sim = 0, span = 12, length = 15;
 	double t_ign = 0;   // when its fire catches: 1 .. 5 s after the kill (WreckCfg onset)
 	V3 wind, p0, gdir = V3(1, 0, 0), lift_dir = V3(0, 1, 0);
+	V3 crash_dir = V3(1, 0, 0);   // its way over the ground when it hit, and its ground speed then (the impact path)
+	double crash_vh = 0, crash_vy = 0;   // (and how fast it was coming down)
+	double sp0 = 0;   // its airspeed at the kill (the fireball's lobes are left behind by it, never pulled back as it slows)
 	double g_step = 0, g_flat = 0;
 	std::vector<double> ground;
 	std::vector<WreckBody> bodies;
@@ -295,6 +350,35 @@ struct Wreck {
 	}
 };
 
+// one fire on the impact path: where, when the front reaches it, how long it burns, how big
+struct CrashPoint { V3 p; double s = 0, t_ign = 0, burn = 0, size = 1; };
+inline std::vector<CrashPoint> crash_points(const Wreck& W, const WreckCfg& wc)
+{
+	std::vector<CrashPoint> out;
+	if (!W.crashed()) return out;
+	const WreckBody& b = W.bodies[0];
+	const double fk = std::sqrt(std::max(W.fuel, 0.05));
+	const double pool = std::max(wc.crash_pool_min, wc.crash_pool_span * W.span * fk);
+	const double L = W.crash_vh > 2.0 ? std::clamp(W.crash_vh * wc.path_s * (0.6 + 0.4 * fk), wc.path_min_m, wc.path_max_m) : 0.0;
+	const int n = L > 0 ? std::clamp(1 + int(L / wc.path_step_m), 1, wc.path_points) : 1;
+	const V3 side = norm(cross(W.crash_dir, V3(0, 1, 0)));
+	Rng R(W.seed ^ 0xC2A5Bull);
+	for (int k = 0; k < n; k++) {
+		CrashPoint c;
+		c.s = n > 1 ? L * (double(k) + (k ? R.uni(-0.3, 0.3) : 0.0)) / double(n - 1) : 0.0;
+		c.s = std::clamp(c.s, 0.0, L);
+		V3 p = b.p + W.crash_dir * c.s + side * (k ? R.uni(-0.12, 0.12) * std::max(W.span, 8.0) : 0.0);
+		p.y = k ? W.ground_at(p) : b.p.y;
+		c.p = p;
+		// the fire front: fast at the impact, slowing as the wreckage slides to a stop (s = L (1 - e^-t/tau))
+		c.t_ign = b.landed_t + (L > 0 ? -wc.front_tau_s * std::log(std::max(1.0 - 0.97 * c.s / L, 1e-3)) : 0.0);
+		c.burn = k == 0 ? W.crash_burn(wc) : R.uni(wc.path_burn_lo, wc.path_burn_hi) * (0.4 + 0.6 * W.fuel);
+		c.size = k == 0 ? pool : pool * R.uni(0.35, 0.7);
+		out.push_back(c);
+	}
+	return out;
+}
+
 inline V3 rotate(const V3& x, const V3& axis_angle)
 {
 	const double th = len(axis_angle);
@@ -320,7 +404,7 @@ inline Wreck make_wreck(const KillIn& k, const WreckCfg& wc, const DamageCfg& dc
 	}
 	W.span = a.span > 0 ? a.span : (a.kind == 2 ? 14.0 : 12.0);
 	W.length = a.length > 0 ? a.length : W.span * 1.2;
-	W.wind = a.wind; W.p0 = a.p;
+	W.wind = a.wind; W.p0 = a.p; W.sp0 = len(a.v - a.wind);
 	const V3 vh(a.v.x, 0, a.v.z);
 	// the way the hook sampled the ground (mfx_logic.lua kill_packet: the same tests)
 	W.gdir = len(vh) >= 1 ? norm(vh) : (len(V3(a.f.x, 0, a.f.z)) >= 1e-3 ? norm(V3(a.f.x, 0, a.f.z)) : V3(1, 0, 0));
@@ -345,7 +429,7 @@ inline Wreck make_wreck(const KillIn& k, const WreckCfg& wc, const DamageCfg& dc
 		else { b.trail = std::make_shared<LiveTrail>(); b.trail->seed = W.seed + 7919ull * uint64_t(i + 1); }
 		b.trail->carry = wc.carry_s;
 		b.trail->slot_base = 64;   // 0..63: the fireball's puffs
-		if (i > 0) { b.trail->dens_x = wc.piece_smoke; b.trail->fire_end_s = wc.piece_fire_s; b.trail->fire_tau_s = wc.piece_fire_tau; }
+		if (i > 0) { b.trail->dens_x = wc.piece_smoke; b.trail->r_cap = wc.piece_smoke_max_m; b.trail->fire_end_s = wc.piece_fire_s; b.trail->fire_tau_s = wc.piece_fire_tau; }
 		b.trail->ign_t = W.t_ign; b.trail->build_s = wc.smoke_build_s; b.trail->flare_s = wc.flare_s;
 		if (i > 0) {   // a broken-off piece: a few seconds of fire, then out (its fire trail and smoke with it)
 			uint64_t hb = W.seed ^ (0x9E3779B97F4A7C15ull * uint64_t(i + 11)); hb ^= hb >> 31; hb *= 0xBF58476D1CE4E5B9ull; hb ^= hb >> 29;
@@ -382,6 +466,11 @@ inline Wreck make_wreck(const KillIn& k, const WreckCfg& wc, const DamageCfg& dc
 	return W;
 }
 inline void feed_body(const Wreck& W, WreckBody& b, const WreckCfg& wc, const DamageCfg& dc);
+// a kill too long after the aircraft was first damaged (first_hurt_t < 0: never seen damaged) - not drawn
+inline bool late_kill(double first_hurt_t, double kill_t, const WreckCfg& wc)
+{
+	return first_hurt_t >= 0 && kill_t >= first_hurt_t && kill_t - first_hurt_t > wc.lethal_within_s;
+}
 // every piece's trail starts where it was killed (never an empty trail: its box and life come from its samples)
 inline void start_trails(Wreck& W, const WreckCfg& wc, const DamageCfg& dc) { for (auto& b : W.bodies) feed_body(W, b, wc, dc); }
 
@@ -466,6 +555,13 @@ inline void advance(Wreck& W, double now, const WreckCfg& wc, const DamageCfg& d
 			if (b.p.y <= g) b.p.y = g;
 			feed_body(W, b, wc, dc);   // (it sheds a sample only every emit_s)
 			if (down_reported ? len(b.p - b.meas_p) < 2.0 : b.p.y <= g) {   // down: the trail stops; its column stays
+				if (&b == &W.bodies[0]) {   // the impact: its way over the ground (the path its fuel spreads along)
+					const V3 vh(b.v.x, 0.0, b.v.z), mh(b.meas_v.x, 0.0, b.meas_v.z);
+					const V3 h = len(vh) > 1.0 ? vh : mh;
+					W.crash_vh = len(h);
+					W.crash_vy = std::fabs(len(vh) > 1.0 ? b.v.y : b.meas_v.y);
+					if (W.crash_vh > 0.5) W.crash_dir = h / W.crash_vh;
+				}
 				b.landed_t = W.t_sim;
 				b.trail->ended = true; b.trail->head_t = -1e9;
 			}
@@ -494,29 +590,54 @@ inline void fireball_primitives(const Wreck& W, double now, const WreckCfg& wc, 
 		// swept aft by the air: further the faster, and more once it has let go
 		// (at most fb_sweep_len x the airframe's length behind it: the fireball stays round the airframe; swept 100 m+
 		// back off a fast wreck it left the airframe ahead of the fire)
-		const double sweep = std::min(sp * (Lb.lag * std::min(age / 0.3, 1.0) + 0.6 * held * held * std::min(age, 1.5)), wc.fb_sweep_len * std::max(W.length, 5.0));
+		// (by the speed at the kill, not today's: the wreck slows hard, and a sweep that shrank with it pulled the lobes
+		// back onto the fuselage over a few seconds - the project lead 2026-12-18: they "seek or zip toward the fuselage")
+		const double sp_sweep = std::max(sp, W.sp0);
+		const double sweep = std::min(sp_sweep * (Lb.lag * std::min(age / 0.3, 1.0) + 0.6 * held * held * std::min(age, 1.5)), wc.fb_sweep_len * std::max(W.length, 5.0));
 		const V3 c = b.p + o - dir * sweep + V3(0, 2.0 * age * age, 0);
 		const double hot = std::clamp(1.0 - u / wc.burn, 0.0, 1.0);
 		const double fade = (1.0 - smooth01(0.7, 1.0, u)) * smooth01(0.0, 0.1, age);   // in as it lights, out as it goes
 		const double along = std::min(r * Lb.ratio + 0.5 * sweep, wc.stretch_max * r);
 		const V3 a2 = dir, a0 = norm(std::fabs(a2.y) < 0.9 ? cross(a2, V3(0, 1, 0)) : cross(a2, V3(1, 0, 0))), a1 = cross(a2, a0);
-		// a few churning puffs per lobe: the boiling, never twice the same
+		// a core of flame that flickers and pulses, and smoke that develops behind it (the project lead 2026-12-18: "the
+		// fireball on aircraft leaves a core of smoke AROUND which the fire dances. this looks odd. should have a core of
+		// flame that flickers and pulses and develops smoke behind"). k 0: the flame - little soot while it is hot, all of
+		// the glow; k 1, 2: smoke shed behind it (aft on a fast wreck, rising on a slow one), thickening as it cools.
+		const double sp_k = smooth01(5.0, 40.0, sp);
+		const V3 shed = norm(dir * (-sp_k) + V3(0, 1, 0) * (1.0 - sp_k) + V3(0, 0.25, 0));
+		const V3 axes[3] = {a0, a1, a2};
 		for (int k = 0; k < 3; k++) {
-			const double ph = Lb.phase + 2.0944 * k + Lb.spin * age + 0.6 * std::sin(boil * age + Lb.phase * (k + 1));
-			const V3 jit = rotate(a0 * std::cos(ph) + a1 * std::sin(ph), Lb.axis * (0.7 * age)) * (0.45 * r);
-			const double sz = 0.55 + 0.25 * std::sin(Lb.phase * (k + 2) + boil * 0.7 * age) * (k == 0 ? 0.5 : 1.0);
-			const V3 axes[3] = {a0, a1, a2};
-			const V3 sig(r * sz, r * sz * (0.8 + 0.2 * k), along * sz);
 			Blob B;
-			B.c = c + jit;
-			make_M(axes, sig, B.M);
-			// a fire is thin when it is young, thick with soot as it cools; the same smoke depth whatever its size
-			B.rho = wc.density * (0.35 + 0.65 * (1.0 - hot)) * fade / std::max(r * sz, 0.5);
+			const double ph = Lb.phase + 2.0944 * k + Lb.spin * age + 0.6 * std::sin(boil * age + Lb.phase * (k + 1));
+			const V3 jit = rotate(a0 * std::cos(ph) + a1 * std::sin(ph), Lb.axis * (0.7 * age));
+			if (k == 0) {
+				// flicker and pulse: two waves out of step, never twice the same
+				const double fl = 0.72 + 0.18 * std::sin(boil * 2.3 * age + Lb.phase) + 0.10 * std::sin(boil * 5.1 * age + 2.0 * Lb.phase);
+				const double pulse = 1.0 + 0.14 * std::sin(boil * 1.3 * age + 3.0 * Lb.phase);
+				const double rc = r * 0.45 * pulse;   // (small and bright, not a big soft glow: "too vague")
+				const V3 sig(rc, rc, std::min(along * 0.6, wc.stretch_max * rc));
+				B.c = c + jit * (0.12 * r);
+				make_M(axes, sig, B.M);
+				const double cool = 1.0 - hot;
+				B.rho = wc.density * (0.04 + 0.7 * cool * cool) * fade / std::max(rc, 0.5);   // (soot only as it cools)
+				const double hue = std::clamp(0.1 + 0.85 * cool, 0.0, 1.0);
+				B.em = glow_color(hue) * (wc.glow * std::pow(hot, 1.2) * fl * fade * 0.9 / std::max(rc / 5.0, 0.5));
+			}
+			else {
+				// the smoke behind it: it builds up after the flame lights, further back and bigger as it ages
+				const double grow = std::min(age / 0.8, 1.0);
+				const double rs = r * (0.55 + 0.35 * k) * (0.6 + 0.6 * grow);
+				const V3 sig(rs, rs * (0.85 + 0.15 * k), std::min(along * 0.7, wc.stretch_max * rs));
+				B.c = c + shed * (r * (0.5 + 0.7 * k) * (0.4 + 0.8 * grow)) + jit * (0.3 * r);
+				make_M(axes, sig, B.M);
+				const double build = smooth01(0.0, 0.5, age);
+				B.rho = wc.density * (0.3 + 0.7 * (1.0 - hot)) * build * fade / std::max(rs, 0.5);
+				const double hue = std::clamp(0.45 + 0.55 * (1.0 - hot), 0.0, 1.0);
+				B.em = glow_color(hue) * (wc.glow * std::pow(hot, 2.0) * 0.12 * fade / std::max(rs / 5.0, 0.5));   // (lit from the flame)
+			}
 			const V3 soot = V3(0.05, 0.045, 0.045) * (1.0 - 0.5 * u) + V3(0.3, 0.3, 0.31) * (0.5 * u);
 			B.alb = soot;
 			B.col = L.lit(soot);
-			const double hue = std::clamp(0.15 + 0.85 * (1.0 - hot), 0.0, 1.0);
-			B.em = glow_color(hue) * (wc.glow * std::pow(hot, 1.3) * fade / 3.0 / std::max(r * sz / 5.0, 0.5));
 			if (noise) { B.seed = double((W.seed + i * 31 + k) % 4096); B.churn = 0.6 * age; }
 			B.key = uint32_t(W.seed) + uint32_t(i * 3 + k);
 			B.slot = uint32_t(i * 3 + k);
@@ -854,98 +975,290 @@ inline void fire_light(Prims& P, double k)
 // leans downwind, spreads and thins. It flares up over flare_s, burns crash_burn(wc) (longer with more fuel), dies down
 // over the last decline_last of it, then smoulders: greyer, thinner smoke for smoulder_s, no flames. Every puff and tongue
 // is placed from its own birth time (no state), so the plume is the same whenever it is drawn.
+inline double splash_rho(const WreckCfg& wc, double k) { return wc.splash_density * k; }
+// the smoke off the burning slick as one sheet (wreck.crash.smoke.line; the project lead 2026-12-18: "make the fire
+// along the impact path one continuous area, along with the smoke instead of multiple samples", "the smoke still isn't
+// mushrooming enough"). Every line_every_s a parcel of smoke as long as the slick has burnt leaves the ground and rides
+// the fire's plume up; the plume slows toward its ceiling (where the hot air runs out of lift) and the smoke spreads
+// out there: the mushroom. Each parcel is a few tube pieces along the slick, wandering, with billow noise.
+inline void crash_smoke_primitives(const Wreck& W, double now, const WreckCfg& wc, const DamageCfg& dc, const Light& L, Prims& P, bool noise)
+{
+	if (!wc.crash_on || !wc.line_smoke || !W.crashed()) return;
+	const WreckBody& b = W.bodies[0];
+	const std::vector<CrashPoint> pts = crash_points(W, wc);
+	if (pts.empty()) return;
+	const double Lp = pts.back().s, t0 = b.landed_t, burn0 = W.crash_burn(wc), life = wc.crash_smoke_life;
+	const double fk = std::sqrt(std::max(W.fuel, 0.05));
+	const double z0 = std::max(pts[0].size, 4.0);   // (the plume's source: the fire's size)
+	const double H = wc.line_ceiling_m + wc.line_ceiling_per_m * z0 * fk;   // its ceiling
+	const V3 wind(W.wind.x, 0.0, W.wind.z);
+	const V3 fwd = W.crash_dir, side = norm(cross(W.crash_dir, V3(0, 1, 0)));
+	auto hsh = [&](uint64_t k) { k ^= W.seed * 0xD6E8FEB86659FD93ull; k += 0x632BE59BD9B4E019ull; k = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9ull; k = (k ^ (k >> 27)) * 0x94D049BB133111EBull; return k ^ (k >> 31); };
+	auto u = [&](uint64_t h, int k) { return double((h >> ((k % 6) * 10)) & 0x3FF) / 1023.0; };
+	const double es = wc.line_every_s;
+	const int64_t j_new = int64_t(std::floor((now - t0) / es)), j_old = std::max<int64_t>(0, int64_t(std::floor((now - life - t0) / es)));
+	const double w0 = wc.crash_rise_ms * (0.7 + 0.3 * fk);
+	for (int64_t j = j_old; j <= j_new; j++) {
+		const double tj = t0 + double(j) * es, a = now - tj;
+		if (a < 0 || a > life) continue;
+		// (older smoke in pairs and fours: every 2nd parcel past 20 s, every 4th past 45 s, each standing for the ones
+		// left out - the same smoke, half and a quarter the pieces to draw)
+		const int lod = a > 45.0 ? 4 : a > 20.0 ? 2 : 1;
+		if (j % lod != 0) continue;
+		// how hard the slick burnt when this parcel left it, and how much of it was alight
+		const double ab = tj - t0;
+		const double fire = ab > burn0 + wc.crash_smoulder_s ? 0.0 : ab > burn0 ? 0.3 * (1.0 - smooth01(burn0, burn0 + wc.crash_smoulder_s, ab))
+		                  : smooth01(0.0, wc.crash_flare_s, ab) * (1.0 - smooth01(burn0 * (1.0 - wc.crash_decline), burn0, ab)) * 0.8 + 0.2;
+		if (fire <= 0.01) continue;
+		const double Lb = Lp > 1.0 ? Lp * (1.0 - std::exp(-ab / wc.front_tau_s)) : 0.0;
+		// up the plume to its ceiling: fast off the fire (plume_z), slowing toward H and stopping there
+		const double zf = plume_z(w0 * (0.5 + 0.5 * fire), z0, a);
+		const double z = H * std::tanh(zf / H);
+		const double stall = std::max(0.0, zf - z);   // (how far it "would" have risen: the lift it has run out of)
+		// wider as it rises (entrainment), and spreading out fast once it stalls at the ceiling - the mushroom's cap
+		const double r = 0.7 * z0 + PLUME_SPREAD * z + wc.line_spread_ms * stall / std::max(w0, 1.0) * 1.5 + 0.02 * a * a;
+		const V3 drift = wind * (a - 3.0 * (1.0 - std::exp(-a / 3.0)));
+		const double r0 = 0.7 * z0;
+		const double fin = smooth01(0.0, 1.0, a), fout = 1.0 - smooth01(0.65 * life, life, a);
+		const double rho = wc.crash_smoke_dens * fire * fin * fout * std::pow(r0 / r, 1.5) / std::max(r0, 0.5) * (0.6 + 0.4 * fk) * std::sqrt(double(lod));
+		if (rho * r < 5e-4) continue;
+		const uint64_t hj = hsh(uint64_t(j) * 7919u + 13u);
+		const double g = wc.crash_smoke_alb + (wc.crash_smoulder_alb - wc.crash_smoke_alb) * (ab > burn0 ? 1.0 : 0.3 * smooth01(10.0, life, a));
+		const V3 col = L.lit(V3(g * 1.02, g, g * 0.97));
+		// along the burnt length (at least a short piece over the impact), in pieces that wander on their own
+		const int NS = Lb > 2.0 * r ? std::clamp(int(Lb / std::max(r, 5.0)) + 1, 2, 5) : 1;
+		V3 prev;
+		for (int q = 0; q <= NS; q++) {
+			const double sq = NS > 0 ? Lb * q / NS : 0.0;
+			const uint64_t hq = hsh(hj ^ (uint64_t(q) * 0x9E3779B97F4A7C15ull));
+			V3 p = b.p + fwd * sq + side * ((u(hq, 0) - 0.5) * 0.6 * r) + V3(0, z + r * 0.3 * (u(hq, 1) - 0.5), 0) + drift;
+			p = p + fwd * ((u(hq, 2) - 0.5) * 0.4 * r);
+			if (q > 0 || NS == 1) {
+				Tube Tb{};
+				Tb.a = q > 0 ? prev : p; Tb.b = NS == 1 ? p + side * (0.3 * r) : p;
+				Tb.s = r; Tb.rho = rho; Tb.col = col; Tb.em = V3();
+				if (noise && dc.bulge_radii > 0) {
+					Tb.nk = 16.0 / dc.bulge_radii;
+					const double seed_off = double(W.seed % 997) * 3.1 + double(j % 64) * 11.0;
+					const double ua = seed_off, ub = seed_off + len(Tb.b - Tb.a) / std::max(r, 1.0) * Tb.nk / std::max(dc.bulge_along_stretch, 1.0);
+					// the billows roll up the plume's sides: turning round the sheet's long axis at the plume's own rate,
+					// its rise over its radius - fast low down, slowing as it reaches the ceiling (the project lead
+					// 2026-12-18: "i need to see the billows rising and rolling too")
+					const double roll = 1.6 * (z + 0.5 * stall) / std::max(r, 2.0);
+					Tb.no = V3(ua, ub, std::fmod(6.2832 * u(hj, 3) + roll, 6283.0));
+				}
+				P.tubes.push_back(Tb);
+				if (NS == 1) break;
+			}
+			prev = p;
+		}
+	}
+}
+// the impact's burst (when wreck.crash.splash.burst): the fuel thrown off the ground and igniting - where, how fast
+// (on along its way with its ground speed, up with its sink rate reflected: off the ground, never into it), how big
+inline bool crash_burst(const Wreck& W, const WreckCfg& wc, V3& pos, V3& vel, double& kg)
+{
+	if (!wc.crash_on || !wc.splash_burst || !W.crashed()) return false;
+	pos = W.bodies[0].p + V3(0, 2.0, 0);
+	vel = W.crash_dir * (std::min(W.crash_vh, 150.0) * 0.5) + V3(0, std::min(W.crash_vy, 80.0) * 0.4 + 5.0, 0);
+	const double sk = std::max(W.span, 6.0) / 12.0;
+	kg = std::clamp(wc.splash_burst_kg * sk * sk * sk * std::max(W.fuel, 0.1), 10.0, 3000.0);
+	return true;
+}
+// the smoke off the fires on the impact path: one damage-smoke trail per fire, laid from the ground while it burns and
+// smoulders, rising off the heat and carried by the wind. Trails it starts are named in `born` (the core draws them).
+inline void crash_smoke_feed(const Wreck& W, const WreckCfg& wc, const DamageCfg& dc, double now, std::vector<std::shared_ptr<LiveTrail>>& trails, std::vector<size_t>* born = nullptr)
+{
+	if (!wc.crash_on || !W.crashed() || !dc.on || wc.line_smoke) return;
+	const std::vector<CrashPoint> pts = crash_points(W, wc);
+	if (trails.size() < pts.size()) trails.resize(pts.size());
+	const double fk = std::sqrt(std::max(W.fuel, 0.05));
+	for (size_t k = 0; k < pts.size(); k++) {
+		const CrashPoint& cp = pts[k];
+		const double a = now - cp.t_ign;
+		if (a < 0) continue;
+		const double end = cp.burn + wc.crash_smoulder_s * (k == 0 ? 1.0 : 0.5);
+		auto& T = trails[k];
+		if (a > end) { if (T && !T->ended) T->ended = true; continue; }
+		if (!T) {
+			T = std::make_shared<LiveTrail>();
+			T->seed = W.seed * 31ull + 0xC5A5ull + uint64_t(k) * 7919ull;
+			T->emit_s = 0.5;   // (a parcel every half second: each rides the plume up on its own - the billows)
+			T->dens_x = wc.path_smoke_x * (0.35 + 0.65 * W.fuel) * (k == 0 ? 1.0 : 0.6);
+			if (born) born->push_back(k);
+		}
+		if (T->ended) continue;
+		const double fire = a > cp.burn ? 0.0 : smooth01(0.0, wc.crash_flare_s, a) * (1.0 - smooth01(cp.burn * (1.0 - wc.crash_decline), cp.burn, a));
+		const bool smoulder = fire < 0.3 && a > 0.5 * cp.burn;
+		T->rise_ms = wc.crash_rise_ms * (smoulder ? 0.35 : 0.4 + 0.6 * std::max(fire, 0.3)) * (0.7 + 0.3 * fk);   // (the plume's updraft at the fire)
+		T->rise_tau = std::max(cp.size, 4.0);   // (the plume's source: the fire's own size)
+		AirIn A;
+		A.id = (W.id << 6) + uint64_t(k) + (1ull << 60);
+		A.kind = 1; A.t = now; A.type = W.type;
+		A.p = cp.p + V3(0, 1.0, 0); A.v = V3(); A.f = V3(1, 0, 0); A.wind = W.wind;
+		A.length = 1e-6;
+		// the falling wreck's own smoke (the project lead 2026-12-18: "just reuse the smoke we have from the falling wreck"),
+		// rising off the fire instead of settling; each source as wide as its stretch of the slick, so they merge
+		A.span = std::max(wc.path_step_m * 1.2, std::max(cp.size * 2.0, 6.0));
+		A.damage = 1.0;
+		T->dens_x = wc.path_smoke_x * (0.35 + 0.65 * W.fuel) * (k == 0 ? 1.0 : 0.6) * (smoulder ? 0.35 : 0.4 + 0.6 * std::max(fire, 0.3));
+		trail_feed(*T, A, dc);
+	}
+}
 inline void crash_primitives(const Wreck& W, double now, const WreckCfg& wc, const Light& L, Prims& P, bool noise)
 {
 	if (!wc.crash_on || !W.crashed()) return;
 	const WreckBody& b = W.bodies[0];
-	const double t0 = b.landed_t, burn = W.crash_burn(wc), t_out = t0 + burn + wc.crash_smoulder_s;
-	if (now < t0 || now > W.crash_end(wc)) return;
-	const V3 base = b.p;   // where it came to rest (DCS reports it on the ground)
+	if (now < b.landed_t || now > W.crash_end(wc)) return;
 	const V3 wind(W.wind.x, 0.0, W.wind.z);
 	const double ws = len(wind);
 	const V3 wdir = ws > 0.1 ? wind / ws : V3(1, 0, 0);
 	const double fk = std::sqrt(std::max(W.fuel, 0.05));
-	const double pool = std::max(wc.crash_pool_min, wc.crash_pool_span * W.span * fk);
-	// how hard it burns at time t: flaring up, steady, dying down; then smouldering (smoke only)
-	auto fire_at = [&](double t) {
-		const double a = t - t0;
-		if (a < 0 || a > burn) return 0.0;
-		return smooth01(0.0, wc.crash_flare_s, a) * (1.0 - smooth01(burn * (1.0 - wc.crash_decline), burn, a));
-	};
-	auto smoke_at = [&](double t) {   // 0..1 how much smoke the site gives off at t (smouldering: a third)
-		const double a = t - t0;
-		if (a < 0 || t > t_out) return 0.0;
-		const double f = fire_at(t);
-		const double sm = a > burn * (1.0 - wc.crash_decline) ? 0.33 * (1.0 - smooth01(burn + 0.6 * wc.crash_smoulder_s, burn + wc.crash_smoulder_s, a)) : 0.0;
-		return std::max(f, sm) * smooth01(0.0, 1.5, a);
-	};
 	auto hsh = [&](uint64_t k) { k ^= W.seed * 0x9E3779B97F4A7C15ull; k += 0x632BE59BD9B4E019ull; k = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9ull; k = (k ^ (k >> 27)) * 0x94D049BB133111EBull; return k ^ (k >> 31); };
 	// (six 10-bit draws per hash; past those, a fresh hash: a shift of 64 bits or more is undefined)
 	auto u01 = [&](uint64_t h, int k) { const uint64_t x = k < 6 ? h : hsh(h + uint64_t(k)); return double((x >> ((k % 6) * 10)) & 0x3FF) / 1023.0; };
-	// the smoke column: one puff every emit_s
-	const double es = wc.crash_emit_s, life = wc.crash_smoke_life;
-	const int64_t i_new = int64_t(std::floor((now - t0) / es)), i_old = std::max<int64_t>(0, int64_t(std::floor((now - life - t0) / es)));
-	const double r0 = 0.7 * pool;
-	for (int64_t i = i_old; i <= i_new; i++) {
-		const double tb = t0 + double(i) * es;
-		const double a = now - tb;
-		if (a < 0 || a > life) continue;
-		const double str = smoke_at(tb);
-		if (str <= 0.01) continue;
-		const uint64_t h = hsh(uint64_t(i) * 7919u + 17u);
-		const double sm = tb - t0 > burn * (1.0 - wc.crash_decline) && fire_at(tb) < 0.33 ? 1.0 : 0.0;   // a smouldering puff
-		// up: fast off the heat, slowing as it cools (a hotter fire lifts it higher); downwind: picking up the wind
-		const double rise = wc.crash_rise_ms * (0.4 + 0.6 * str) * (0.8 + 0.4 * u01(h, 0));
-		const double up = rise * wc.crash_rise_tau * (1.0 - std::exp(-a / wc.crash_rise_tau)) + 0.15 * a;
-		const double dw = ws * (a - 4.0 * (1.0 - std::exp(-a / 4.0)));
-		const double r = std::min(r0 + wc.crash_grow_ms * a * (0.8 + 0.4 * u01(h, 1)), wc.crash_max_m);
-		const V3 jit = V3(u01(h, 2) - 0.5, 0.3 * (u01(h, 3) - 0.5), u01(h, 4) - 0.5) * (0.5 * r);
-		const V3 c = base + V3(0, 0.6 * r0 + up, 0) + wdir * dw + jit;
-		const double fin = smooth01(0.0, 1.0, a), fout = 1.0 - smooth01(0.7 * life, life, a);
-		const double rho = wc.crash_smoke_dens * str * (r0 / r) * (r0 / r) * std::sqrt(r / r0) * fin * fout / std::max(r0, 0.5);
-		if (rho * r < 5e-4) continue;
-		const V3 lean = norm(V3(0, 1, 0) * std::max(rise * std::exp(-a / wc.crash_rise_tau), 0.3) + wdir * std::max(ws, 0.1));
-		const V3 a0 = norm(std::fabs(lean.y) < 0.9 ? cross(lean, V3(0, 1, 0)) : cross(lean, V3(1, 0, 0))), a1 = cross(lean, a0);
-		const V3 axes[3] = {a0, a1, lean};
-		const V3 sig(r, r * (0.8 + 0.3 * u01(h, 5)), r * 1.3);
-		Blob B;
-		B.c = c;
-		make_M(axes, sig, B.M);
-		B.rho = rho;
-		const double g = wc.crash_smoke_alb + (wc.crash_smoulder_alb - wc.crash_smoke_alb) * (sm > 0 ? 1.0 : smooth01(10.0, life, a) * 0.5);
-		B.alb = V3(g * 1.02, g, g * 0.97);
-		B.col = L.lit(B.alb);
-		if (noise) { B.seed = double(h % 4096); B.churn = 0.8 * a; }
-		B.key = uint32_t(W.seed) + 40000u + uint32_t(i % 4096);
-		P.blobs.push_back(B);
+	const std::vector<CrashPoint> pts = crash_points(W, wc);
+	const V3 fwd = W.crash_dir, side = norm(cross(W.crash_dir, V3(0, 1, 0)));
+	uint32_t slot = 0;
+	for (size_t k = 0; k < pts.size(); k++) {
+		const CrashPoint& cp = pts[k];
+		const double a = now - cp.t_ign;
+		if (a < 0) continue;
+		// ---- the splash: the fuel thrown along the ground, igniting - a burning sheet, then a mushroom rising off it
+		const double life = wc.splash_s * (k == 0 ? 1.0 : 0.25);   // (along the path: the burning sheet only, as the front passes)
+		const double R0 = std::max(wc.splash_r_span * std::max(W.span, 8.0) * fk * (k == 0 ? 1.0 : 0.55), 4.0);
+		if (a < life && wc.splash_s > 0) {
+			const double hot = 1.0 - smooth01(0.25, 2.6, a);
+			const double fin = smooth01(0.0, 0.12, a), fout = 1.0 - smooth01(0.6 * life, life, a);
+			const double drift = ws * 0.6 * a;
+			// thrown off the ground, not into it (the project lead 2026-12-18: "the vector for the impact needs to 'bounce' off
+			// the ground"): on along its way with its ground speed and up with its sink rate reflected, both damped fast
+			const double thr_f = std::min(W.crash_vh, 120.0) * 0.45 * 0.8 * (1.0 - std::exp(-a / 0.8)) * (k == 0 ? 1.0 : 0.5);
+			const double thr_u = std::min(W.crash_vy, 80.0) * 0.35 * 0.6 * (1.0 - std::exp(-a / 0.6)) * (k == 0 ? 1.0 : 0.5);
+			const V3 thrown = fwd * thr_f + V3(0, thr_u, 0);
+			auto put = [&](const V3& c, const V3 axes[3], const V3& sig, double rho, double em_k, double hue_add, uint32_t salt) {
+				Blob B;
+				B.c = c;
+				make_M(axes, sig, B.M);
+				const double rr = std::max(std::min({sig.x, sig.y, sig.z}), 0.5);
+				B.rho = rho / rr;
+				const double g = 0.035 + 0.05 * smooth01(1.5, life, a);
+				B.alb = V3(g * 1.02, g, g * 0.97);
+				B.col = L.lit(B.alb);
+				B.em = glow_color(std::clamp(0.15 + 0.8 * (1.0 - hot) + hue_add, 0.0, 1.0)) * (wc.splash_glow * em_k / std::max(rr / 4.0, 0.5));
+				if (noise) { B.seed = double((W.seed + salt) % 4096); B.churn = 0.9 * a; }
+				B.key = uint32_t(W.seed) + 60000u + salt;
+				B.slot = 200u + (slot++ % 200u);
+				P.blobs.push_back(B);
+			};
+			// the burning sheet: flat along the ground, stretched along the path, for its first moments
+			if (a < 1.6) {
+				const double sh = 1.0 - smooth01(0.5, 1.6, a);
+				const double Ls = std::max(wc.path_step_m * 0.7, R0) * (0.6 + 0.6 * smooth01(0.0, 0.4, a));
+				const V3 axes[3] = {fwd, side, V3(0, 1, 0)};
+				put(cp.p + fwd * (0.3 * Ls + 0.5 * thr_f) + V3(0, 1.5 + 0.3 * thr_u, 0), axes, V3(Ls, R0 * 0.9, 2.0 + 2.0 * a), splash_rho(wc, 0.05) * sh * fin, std::pow(hot, 1.2) * sh * fin, 0.0, uint32_t(k) * 64u + 1u);
+			}
+			// the mushroom (at the impact only - the project lead 2026-12-18: "one long slick that burns", not a row of fires):
+			// a stem off the ground into a rising cap that rolls outward, flame cooling to black smoke
+			if (k == 0 && wc.splash_mushroom && !wc.splash_burst) {
+			const double tr = 2.5;
+			const double h = wc.splash_rise_ms * (k == 0 ? 1.0 : 0.7) * tr * (1.0 - std::exp(-a / tr)) + 1.0 * a;
+			const double Rc = R0 * (0.5 + 1.1 * (1.0 - std::exp(-a / 1.6)));
+			const V3 top = cp.p + V3(0, h + 0.4 * R0, 0) + wdir * drift + thrown;
+			const double soot = 0.06 + 0.94 * std::pow(1.0 - hot, 1.5);
+			const V3 up(0, 1, 0);
+			const V3 ax_up[3] = {fwd, side, up};
+			// the cap: a centre and a ring curling down at its rim
+			put(top, ax_up, V3(Rc * 0.7, Rc * 0.7, Rc * 0.5), wc.splash_density * soot * fin * fout, std::pow(hot, 1.3) * fin * fout, 0.0, uint32_t(k) * 64u + 2u);
+			const int M = k == 0 ? 7 : 4;
+			for (int m = 0; m < M; m++) {
+				const uint64_t hm = hsh(uint64_t(k) * 977u + uint64_t(m) * 31u + 5u);
+				const double ang = 6.2832 * (double(m) + 0.5 * u01(hm, 0)) / M + 0.4 * a;
+				const double curl = smooth01(0.3, 3.0, a);
+				const V3 radial = fwd * std::cos(ang) + side * std::sin(ang);
+				const V3 c = top + radial * (Rc * (0.55 + 0.35 * curl)) + V3(0, -Rc * (0.1 + 0.45 * curl), 0);
+				const V3 sig(Rc * (0.42 + 0.15 * u01(hm, 1)), Rc * 0.4, Rc * (0.38 + 0.1 * u01(hm, 2)));
+				put(c, ax_up, sig, wc.splash_density * soot * fin * fout * 0.9, std::pow(hot, 1.5) * fin * fout * 0.8, 0.05, uint32_t(k) * 64u + 3u + uint32_t(m));
+			}
+			// the stem: from the fire on the ground up into the cap, narrower, glowing low down while it burns
+			const int S = 3;
+			for (int j = 0; j < S; j++) {
+				const double sj = (double(j) + 0.5) / S;
+				const V3 c = cp.p + V3(0, std::max(h * sj, 1.0), 0) + wdir * (drift * sj) + thrown * sj;
+				const double rs = R0 * (0.32 - 0.1 * sj) * (0.7 + 0.3 * smooth01(0.0, 1.0, a));
+				put(c, ax_up, V3(rs, rs, std::max(h / S * 0.7, rs)), wc.splash_density * soot * fin * fout * 0.7, std::pow(hot, 1.1) * (1.0 - 0.5 * sj) * fin * fout, 0.1, uint32_t(k) * 64u + 20u + uint32_t(j));
+			}
+			}
+		}
 	}
-	// the flames: tongues over the pool, each swelling up and dying back on its own cycle, staggered
-	const double fnow = fire_at(now);
-	if (fnow <= 0) return;
-	const int n = int(std::lround(wc.crash_flames * (0.5 + 0.5 * fk)));
-	for (int i = 0; i < n; i++) {
+	// ---- the burning slick: one band of fire along the path (the project lead 2026-12-18: "it shouldn't be multiple
+	// independent fires, instead it should be one long 'slick' that burns") - flame tongues spread over its length and
+	// width, each lit as the fire front reaches it and burning out on its own clock (longest at the impact), so the
+	// slick dies back patchily; each swells up and dies back on its own cycle
+	if (pts.empty()) return;
+	const double Lp = pts.back().s;
+	const double pool0 = pts[0].size;
+	const double t_land = b.landed_t;
+	// (by day a fire's glow is lost in the sunlight: day_glow of it with the sun up - "during the day the glow looks ridiculous")
+	const double dayk = 1.0 - (1.0 - wc.day_glow) * smooth01(-0.1, 0.1, L.sun_dir.y);
+	// the band of fire: one glowing sheet low over the burning length, in a few pieces that burn out on their own clocks
+	if (Lp > 1.0) {
+		const int NB = std::clamp(int(Lp / 20.0) + 1, 2, 8);
+		for (int g = 0; g < NB; g++) {
+			const double sa = Lp * g / NB, sb = Lp * (g + 1) / NB, sm = 0.5 * (sa + sb);
+			const double t_g = t_land - wc.front_tau_s * std::log(std::max(1.0 - 0.97 * sb / Lp, 1e-3));
+			const double ag = now - t_g;
+			const uint64_t hg = hsh(uint64_t(g) * 2654435761u + 91u);
+			const double at_imp = 1.0 - sm / Lp;
+			const double burn_g = (wc.path_burn_lo + (wc.path_burn_hi - wc.path_burn_lo) * u01(hg, 0)) * (0.4 + 0.6 * W.fuel) * (1.0 - at_imp) + W.crash_burn(wc) * at_imp;
+			if (ag < 0 || ag > burn_g) continue;
+			const double fg = smooth01(0.0, 1.5, ag) * (1.0 - smooth01(burn_g * (1.0 - wc.crash_decline), burn_g, ag));
+			const double flick = 0.75 + 0.15 * std::sin(7.1 * now + 6.2832 * u01(hg, 1)) + 0.1 * std::sin(17.3 * now + 6.2832 * u01(hg, 2));
+			const double rb = pool0 * (0.3 + 0.25 * at_imp);
+			V3 pa = b.p + fwd * sa, pb = b.p + fwd * sb;
+			pa.y = sa > 1.0 ? W.ground_at(pa) : b.p.y; pb.y = W.ground_at(pb);
+			pa = pa + V3(0, 0.6 * rb, 0); pb = pb + V3(0, 0.6 * rb, 0);
+			Tube Tb{};
+			Tb.a = pa; Tb.b = pb; Tb.s = rb;
+			Tb.rho = wc.crash_fire_dens * 0.2 * fg / std::max(rb, 0.5);
+			Tb.col = L.lit(V3(0.03, 0.028, 0.027));
+			Tb.em = glow_color(0.45) * (wc.crash_glow * dayk * 0.5 * fg * flick / std::max(rb / 3.0, 0.5));
+			P.tubes.push_back(Tb);
+		}
+	}
+	const int nf = std::clamp(int(std::lround((Lp / 8.0 + 0.5 * wc.crash_flames) * (0.5 + 0.5 * fk))), 4, 24);
+	for (int i = 0; i < nf; i++) {
 		const uint64_t hp = hsh(uint64_t(i) * 104729u + 3u);
+		const double sf = i == 0 ? 0.0 : Lp * std::pow(u01(hp, 2), 0.8);   // (a little denser at_impact the impact)
+		const double t_i = t_land + (Lp > 0 ? -wc.front_tau_s * std::log(std::max(1.0 - 0.97 * sf / std::max(Lp, 1e-3), 1e-3)) : 0.0);
+		const double at_impact = Lp > 0 ? 1.0 - sf / Lp : 1.0;
+		const double burn = (wc.path_burn_lo + (wc.path_burn_hi - wc.path_burn_lo) * u01(hp, 3)) * (0.4 + 0.6 * W.fuel) * (1.0 - at_impact) + W.crash_burn(wc) * at_impact * (0.6 + 0.4 * u01(hp, 4));
+		const double a = now - t_i;
+		if (a < 0 || a > burn) continue;
+		const double fnow = smooth01(0.0, wc.crash_flare_s * (0.3 + 0.7 * at_impact), a) * (1.0 - smooth01(burn * (1.0 - wc.crash_decline), burn, a));
+		if (fnow <= 0) continue;
+		const double pool = pool0 * (0.45 + 0.55 * at_impact);
 		const double cyc = wc.crash_cycle_lo + (wc.crash_cycle_hi - wc.crash_cycle_lo) * u01(hp, 0);
-		const double tt = (now - t0) / cyc + (i + 0.4 * u01(hp, 1)) / std::max(n, 1);
+		const double tt = a / cyc + 0.37 * double(i % 7) + u01(hp, 1);
 		const uint64_t ci = uint64_t(tt);
-		const double a = tt - double(ci);
+		const double fa = tt - double(ci);
 		const uint64_t h = hsh(hp ^ (ci * 0xD1B54A32D192ED03ull));
-		const double fade = smooth01(0.0, 0.33, a) * (1.0 - smooth01(0.6, 1.0, a)) * fnow;
+		const double fade = smooth01(0.0, 0.33, fa) * (1.0 - smooth01(0.6, 1.0, fa)) * fnow;
 		if (fade <= 0) continue;
-		const double hot = std::clamp(0.55 + 0.45 * smooth01(0.0, 0.3, a) - 0.9 * smooth01(0.35, 1.0, a), 0.0, 1.0);
-		const double ang = 6.2832 * u01(h, 0), rr = pool * std::sqrt(u01(h, 1));
-		const V3 root = base + V3(std::cos(ang) * rr, 0.0, std::sin(ang) * rr);
-		const double rt = pool * (0.25 + 0.25 * u01(h, 2)) * (0.6 + 0.4 * fnow);
-		const double Hh = rt * wc.crash_flame_h * (1.5 + u01(h, 3)) * (0.4 + 0.6 * smooth01(0.0, 0.45, a));
-		const V3 up = norm(V3(0, 1, 0) + wdir * (0.06 * ws + 0.15 * (u01(h, 4) - 0.5)) + V3(0.2 * (u01(h, 5) - 0.5), 0, 0.2 * (u01(h, 6) - 0.5)));
-		const V3 s0 = norm(cross(up, V3(0, 0, 1)) + V3(0, 0, 1e-3)), s1 = cross(up, s0);
+		const double hot = std::clamp(0.55 + 0.45 * smooth01(0.0, 0.3, fa) - 0.9 * smooth01(0.35, 1.0, fa), 0.0, 1.0);
+		V3 root = b.p + fwd * sf + side * ((u01(h, 0) - 0.5) * 1.2 * pool);
+		root.y = sf > 1.0 ? W.ground_at(root) : b.p.y;
+		const double rt = pool * (0.22 + 0.22 * u01(h, 2)) * (0.6 + 0.4 * fnow);
+		const double Hh = rt * wc.crash_flame_h * (1.5 + u01(h, 3)) * (0.4 + 0.6 * smooth01(0.0, 0.45, fa));
+		const V3 upd = norm(V3(0, 1, 0) + wdir * (0.06 * ws + 0.15 * (u01(h, 4) - 0.5)) + V3(0.2 * (u01(h, 5) - 0.5), 0, 0.2 * (u01(h, 6) - 0.5)));
+		const V3 s0 = norm(cross(upd, V3(0, 0, 1)) + V3(0, 0, 1e-3)), s1 = cross(upd, s0);
 		const int K = 4;
 		for (int j = 0; j < K; j++) {
 			const double sj = double(j) / (K - 1);
-			const double wv = std::sin(6.2832 * u01(h, 7) + 4.0 * sj - 6.0 * a * cyc);
-			const V3 c = root + up * (Hh * (0.1 + 0.85 * sj) + a * cyc * 1.5 * sj) + (s0 * wv + s1 * std::cos(wv * 1.3)) * (0.35 * rt * sj);
-			const double rj = rt * (1.0 - 0.55 * sj) * (0.6 + 0.4 * smooth01(0.0, 0.3, a));
-			const V3 axes[3] = {s0, s1, up};
+			const double wv = std::sin(6.2832 * u01(h, 7) + 4.0 * sj - 6.0 * fa * cyc);
+			const V3 c = root + upd * (Hh * (0.1 + 0.85 * sj) + fa * cyc * 1.5 * sj) + (s0 * wv + s1 * std::cos(wv * 1.3)) * (0.35 * rt * sj);
+			const double rj = rt * (1.0 - 0.55 * sj) * (0.6 + 0.4 * smooth01(0.0, 0.3, fa));
+			const V3 axes[3] = {s0, s1, upd};
 			const V3 sig(rj, rj, std::max(rj, Hh / K * 0.8));
 			const double hj = std::clamp(hot * (1.0 - 0.5 * sj), 0.0, 1.0);
 			Blob B;
@@ -955,8 +1268,8 @@ inline void crash_primitives(const Wreck& W, double now, const WreckCfg& wc, con
 			const V3 soot(0.03, 0.028, 0.027);
 			B.alb = soot;
 			B.col = L.lit(soot);
-			B.em = glow_color(std::clamp(0.3 + 0.7 * (1.0 - hj), 0.0, 1.0)) * (wc.crash_glow * std::pow(hj, 1.4) * fade * (0.7 + 0.6 * u01(h, 8)) / std::max(rj / 3.0, 0.5));
-			if (noise) { B.seed = double((h >> 40) % 4096); B.churn = 1.2 * a * cyc; }
+			B.em = glow_color(std::clamp(0.3 + 0.7 * (1.0 - hj), 0.0, 1.0)) * (wc.crash_glow * dayk * std::pow(hj, 1.4) * fade * (0.7 + 0.6 * u01(h, 8)) / std::max(rj / 3.0, 0.5));
+			if (noise) { B.seed = double((h >> 40) % 4096); B.churn = 1.2 * fa * cyc; }
 			B.key = uint32_t(W.seed) + 50000u + uint32_t(i * K + j);
 			P.blobs.push_back(B);
 		}

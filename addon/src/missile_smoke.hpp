@@ -100,6 +100,14 @@ struct MotorSmokeCfg {
 		unknown_burn = std::clamp(m["unknown"]["burn_s"].d(unknown_burn), 0.0, 600.0);
 		r0_per_diam = std::clamp(m["r0_per_diam"].d(r0_per_diam), 0.0, 20.0);
 		light_glow = std::max(0.0, m["motor_light"]["glow"].d(0.0));
+		{   // at night only, fading through twilight like the scene light (the project lead 2026-12-18: "we shouldn't be
+			// drawing a light behind the rocket in daytime. this looks bad"): the mission's sun, written into the config's
+			// light.live_sun by the core; full with it 6 deg under the horizon, none 6 deg up (no live sun: daylight)
+			const Json& ls = cfg["light"]["live_sun"];
+			const double el = ls.type == Json::Obj ? ls["elevation"].d(35.0) : 35.0;
+			const double x = std::clamp((el + 6.0) / 12.0, 0.0, 1.0);
+			light_glow *= 1.0 - x * x * (3.0 - 2.0 * x);
+		}
 		light_radius_m = std::max(0.5, m["motor_light"]["radius_m"].d(light_radius_m));
 		const Json& lc = m["motor_light"]["colour"];
 		if (lc.type == Json::Arr && lc.arr.size() >= 3) light_col = V3(lc[0].d(), lc[1].d(), lc[2].d());
