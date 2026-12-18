@@ -57,6 +57,9 @@ local R = {
 	-- every target at this height above sea level instead (alt_m / ceiling_m unused): above the cloud deck, so the
 	-- trails climb through it (the project lead 2026-12-18: "move their spawn altitude up to 17,000 feet"); nil = alt_m
 	msl_m = 17000 * 0.3048,
+	-- some below the cloud layer instead (the project lead 2026-12-18: "move some target aircraft to below the cloud layer
+	-- at 6000ft"): this share of them at low_msl_m
+	low_share = 0.5, low_msl_m = 6000 * 0.3048,
 	planes = {
 		{"F-16C_50", 230}, {"F-15C", 240}, {"FA-18C_hornet", 230}, {"F-4E-45MC", 240}, {"F-5E-3", 220},
 		{"A-10C", 170}, {"AV8BNA", 200}, {"Tornado IDS", 240}, {"F-14B", 240}, {"B-1B", 250},
@@ -207,7 +210,7 @@ local function spawn_air()
 	local p2 = {x = ox + dx * R.past_km * 1500, y = oz + dz * R.past_km * 1500}
 	local gnd = land.getHeight(p0)
 	local galt = math.min(math.max(land.getHeight(p1), gnd) + alt, R.ceiling_m)
-	if R.msl_m and not helo then galt = R.msl_m end
+	if R.msl_m and not helo then galt = (math.random() < (R.low_share or 0)) and R.low_msl_m or R.msl_m end
 	R.seq = R.seq + 1
 	local name = string.format("MFX range %s %d", t[1], R.seq)
 	local wp = function(p) return {x = p.x, y = p.y, alt = galt, alt_type = "BARO", speed = spd, type = "Turning Point", action = "Turning Point", task = {id = "ComboTask", params = {tasks = {}}}} end

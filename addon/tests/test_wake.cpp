@@ -658,6 +658,14 @@ int main(int argc, char** argv)
 			for (auto& b : Qf.blobs) if (b.em.x <= 0) { far_n++; far_rho += b.rho; }
 			std::printf("launch debris from 5 km: %d of %d chunks drawn, %.4f of their density\n", far_n, near_n, far_rho / std::max(near_rho, 1e-12));
 			CHECK(far_n < near_n / 2 && far_rho < 0.05 * near_rho, "launch debris from 5 km: %d of %d chunks, %.3f of the density", far_n, near_n, far_rho / std::max(near_rho, 1e-12));
+			// and the embers: their glow as small as they are, never a whole glowing pixel (the project lead 2026-12-18:
+			// at distance the dust "look[s] like glowing embers but not up close")
+			Prims En, Ef; launch_debris(C, C.t0 + 0.5, lc, Lt, En); launch_debris(C, C.t0 + 0.5, lc, Lt, Ef, C.p0 + V3(0, 3000, 4000), 2.0 * std::tan(0.5 * 0.9) / 1080.0);
+			double near_em = 0, far_em = 0; int near_e = 0;
+			for (auto& b : En.blobs) if (b.em.x > 0) { near_em += b.em.x; near_e++; }
+			for (auto& b : Ef.blobs) if (b.em.x > 0) far_em += b.em.x;
+			std::printf("launch embers from 5 km: %.5f of their glow\n", far_em / std::max(near_em, 1e-12));
+			CHECK(near_e > 5 && far_em < 0.01 * near_em, "launch embers from 5 km keep %.3f of their glow (%d near)", far_em / std::max(near_em, 1e-12), near_e);
 		}
 		{   // up in the air (an aircraft's launch): the jet meets no ground - no dust, nothing rolls along it
 			LaunchCloud A = C; A.p0.y = 140.0 + 3000.0; int d2 = 0;

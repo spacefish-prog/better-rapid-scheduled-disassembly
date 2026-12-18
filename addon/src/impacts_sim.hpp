@@ -267,6 +267,7 @@ struct Shot {
 	double rise_k = 1.0, rise_slow_s = 0;
 	// how much of the sun / the sky's light reaches this burst (1 = all): set by the caller each frame, e.g. under a cloud
 	double sun_shade = 1.0, sky_shade = 1.0;
+	double overcast = -1.0;   // its fill light under a cloud (Light::overcast) when >= 0; < 0: the config's
 	double lift(double age) const
 	{
 		const double t = rise_slow_s > 0 ? rise_slow_s : slow_s;
@@ -1605,6 +1606,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	P.tubes.reserve(std::min<size_t>(tubes_hint + 64, 8192)); P.blobs.reserve(std::min<size_t>(blobs_hint + 64, 4096));
 	const double ex = cfg["exposure_s"].d(0.0125);
 	Light L(cfg);
+	if (S.overcast >= 0) L.overcast = S.overcast;
 	L.shade(S.sun_shade, S.sky_shade);
 	V3 smoke_c = L.lit(L.smoke_alb), soot_c = L.lit(L.soot_alb);
 	const Json& bc = cfg["billow"];

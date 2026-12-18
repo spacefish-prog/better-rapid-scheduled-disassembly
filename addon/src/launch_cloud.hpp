@@ -529,6 +529,12 @@ inline void launch_debris(const LaunchCloud& C, double now, const LaunchCfg& c, 
 		B.alb = V3();
 		B.col = V3();
 		B.em = V3(1.0, 0.45, 0.12) * (c.ember_glow * k * k * fl);
+		if (px_angle > 0) {   // smaller than a pixel: its glow as small as it is (the project lead 2026-12-18: at distance the
+			// dust "look[s] like glowing embers but not up close") - the renderer widens a shape under a pixel to a pixel
+			// at the same brightness, so a 6 cm ember 3 km off shone ~2000x its own light as a whole glowing pixel
+			const double px = len(p - cam) * px_angle;
+			if (c.ember_m < px) { const double kp = c.ember_m / px; B.em = B.em * (kp * kp); if (kp < 0.05) continue; }
+		}
 		B.key = uint32_t(C.seed) * 31u + 80000u + uint32_t(i);
 		B.slot = uint32_t(2000 + i);
 		P.blobs.push_back(B);

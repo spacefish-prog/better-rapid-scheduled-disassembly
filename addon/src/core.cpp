@@ -2709,6 +2709,15 @@ bool impacts_frame(int stage)
 	// trails the same shadow"): its sun by the full shadow, its sky light by the clouds' AO (cloud_shadow_ao)
 	const double msl_sun_k = std::clamp(g_icfg["cloud_shadow_ao"]["missile_sun"].d(1.0), 0.0, 1.0);
 	const double msl_ao_k = std::clamp(g_icfg["cloud_shadow_ao"]["missile"].d(1.0), 0.0, 1.0);
+	// and every other smoke - bursts, wrecks, damage trails - the same (the project lead 2026-12-18: "give the bursts and
+	// wreck smoke the same shadow")
+	const double smoke_sun_k = std::clamp(g_icfg["cloud_shadow_ao"]["smoke_sun"].d(1.0), 0.0, 1.0);
+	const double smoke_ao_k = std::clamp(g_icfg["cloud_shadow_ao"]["smoke"].d(1.0), 0.0, 1.0);
+	// but an explosion's cloud as it was before (the project lead 2026-12-18: "revert the shadowed explosive cloud to its
+	// earlier value"): 0.85 of the shadow on its sun, no AO, the flat fill light under a cloud
+	const double burst_sun_k = std::clamp(g_icfg["cloud_shadow_ao"]["burst_sun"].d(0.85), 0.0, 1.0);
+	const double burst_ao_k = std::clamp(g_icfg["cloud_shadow_ao"]["burst"].d(0.0), 0.0, 1.0);
+	const double burst_overcast = std::clamp(g_icfg["cloud_shadow_ao"]["burst_overcast"].d(0.35), 0.0, 2.0);
 	// a launch cloud's fill light under a cloud (light.overcast_light: the lost sun given back flat; the game's ground gets
 	// none, and with it shadowed dust stayed at ~60% of its sunlit light - the project lead 2026-12-18: a site "in deep
 	// shadow that is still being rendered as bright as the others")
@@ -2773,10 +2782,17 @@ bool impacts_frame(int stage)
 				}
 			if (vol && sun_at[si].empty()) { auto it = g_shot_sun.find({s.id, 0}); if (it != g_shot_sun.end()) sh = it->second; }
 			s.sim.sun_shade = 1.0 - shade_k * (1.0 - sh); s.sim.sky_shade = 1.0 - shade_sky * (1.0 - sh);   // (1 when each piece has its own)
-			if (vol && s.trail && s.trail->missile && !s.wreck && sun_at[si].empty()) {   // a missile's trail lit as one: as the game
-				s.sim.sun_shade = std::min(s.sim.sun_shade, 1.0 - msl_sun_k * (1.0 - sh));
+			const bool burst = !s.trail && !s.wreck && !s.launch;   // an explosion's cloud
+			if (burst) {
+				s.sim.sun_shade = 1.0 - burst_sun_k * (1.0 - sh);
+				s.sim.overcast = burst_overcast;
+				if (vol) { auto ia = g_shot_ao.find({s.id, 0}); if (ia != g_shot_ao.end()) s.sim.sky_shade = std::min(s.sim.sky_shade, 1.0 - burst_ao_k * (1.0 - double(ia->second))); }
+			}
+			else if (vol && !s.launch && sun_at[si].empty()) {   // a wreck, or a trail lit as one: as the game shades its ground
+				const bool msl = s.trail && s.trail->missile && !s.wreck;
+				s.sim.sun_shade = std::min(s.sim.sun_shade, 1.0 - (msl ? msl_sun_k : smoke_sun_k) * (1.0 - sh));
 				auto ia = g_shot_ao.find({s.id, 0});
-				if (ia != g_shot_ao.end()) s.sim.sky_shade = std::min(s.sim.sky_shade, 1.0 - msl_ao_k * (1.0 - double(ia->second)));
+				if (ia != g_shot_ao.end()) s.sim.sky_shade = std::min(s.sim.sky_shade, 1.0 - (msl ? msl_ao_k : smoke_ao_k) * (1.0 - double(ia->second)));
 			}
 			if (s.launch && vol) {   // a launch site's dust and smoke, on the ground: its sky light dimmed by the clouds' AO
 				// there, as the game dims its own ground and dust (the project lead 2026-12-18: "the dust around the launch
@@ -2819,7 +2835,7 @@ bool impacts_frame(int stage)
 		} else
 		per[si] = s.trail ? mfx::trail_primitives(*s.trail, g_cam.t, s.trail->missile ? g_mcfg : g_icfg, s.sim.sun_shade, s.sim.sky_shade,
 		                                          s.trail->missile ? mfx::TrailShade{sun_at[si].empty() ? nullptr : &sun_at[si], std::max(shade_k, msl_sun_k), shade_sky, &ao_at[si], msl_ao_k}
-		                                                           : mfx::TrailShade{sun_at[si].empty() ? nullptr : &sun_at[si], shade_k, shade_sky})
+		                                                           : mfx::TrailShade{sun_at[si].empty() ? nullptr : &sun_at[si], std::max(shade_k, smoke_sun_k), shade_sky, &ao_at[si], smoke_ao_k})
 		                  : mfx::primitives(s.sim, g_cam.t - s.t0, cfg, 0);
 		if (s.trail && s.trail->missile) mfx::motor_light(*s.trail, g_cam.t, mfx::MotorSmokeCfg(g_icfg), mfx::DamageCfg(g_mcfg), per[si]);   // the burning motor lighting its smoke
 
@@ -2956,6 +2972,7 @@ bool impacts_frame(int stage)
 		auto& P = per[si];
 		mfx::Light light = s.classic ? light_classic : (s.trail && s.trail->missile ? light_missile : light_new);   // (a missile's motor smoke: its own)
 		if (s.launch) { light.overcast = launch_overcast; light.overcast_grey = launch_grey; }
+		else if (s.sim.overcast >= 0) light.overcast = s.sim.overcast;   // (an explosion's cloud: its own fill)
 		light.shade(s.sim.sun_shade, s.sim.sky_shade);   // under a cloud
 		light_of[si] = light;
 		if (s.lit_frame == 0) {   // a new burst: lit now (below), so it never shows unlit
