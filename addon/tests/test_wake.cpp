@@ -371,7 +371,7 @@ int main(int argc, char** argv)
 			LiveTrail Th; for (size_t k = 0; k < 120 && k < by["SA5B55"].size(); k++) missile_feed(Th, by["SA5B55"][k], mc, mdc);
 			const double tn = by["SA5B55"][std::min<size_t>(119, by["SA5B55"].size() - 1)].t + 0.01;
 			const Prims Q = trail_primitives(Th, tn, mcfg);
-			const V3 N = Th.head_p + Th.head_v * 0.01;
+			const V3 N = head_pos(Th, tn, mdc);   // (where its smoke starts: head_gap_s behind the nozzle)
 			const double L = mcfg["damage_smoke"]["head_taper"]["length_radii"].d(10) * sample_r0(Th, false, mdc);
 			double near_os = 0, far_os = 0, near_s = 1e9, far_s = 0;
 			for (auto& t : Q.tubes) {
@@ -380,7 +380,10 @@ int main(int argc, char** argv)
 				if (d > 1.5 * L && d < 3.0 * L) { far_os = std::max(far_os, t.rho * t.s); far_s = std::max(far_s, t.s); }
 			}
 			std::printf("head taper: at the nozzle density x width %.3g, radius %.2f m; past the taper %.3g, %.2f m (taper %.1f m)\n", near_os, near_s, far_os, far_s, L);
-			CHECK(far_os > 0 && near_os < 0.15 * far_os && near_s < 0.6 * far_s, "head taper: nozzle %.3g / %.2f m vs behind %.3g / %.2f m", near_os, near_s, far_os, far_s);
+			// (narrower at the nozzle by about the configured tip_r: 0.5 since the project lead 2026-12-18, "slightly narrower
+			// than the exhaust flame"; no taper would leave it as wide as behind)
+			const double tip_r = mcfg["damage_smoke"]["head_taper"]["tip_r"].d(0.25);
+			CHECK(far_os > 0 && near_os < 0.15 * far_os && near_s < (tip_r + 0.2) * far_s, "head taper: nozzle %.3g / %.2f m vs behind %.3g / %.2f m (tip_r %.2f)", near_os, near_s, far_os, far_s, tip_r);
 		}
 		{   // wind (the project lead 2026-12-18): by height from MFXP1, the layers shearing a climbing trail, fading it faster
 			WindProfile wp;
@@ -407,11 +410,55 @@ int main(int argc, char** argv)
 			std::printf("wind fade: trail smoke 15 s on, calm %.3g, in 20 m/s %.3g\n", calm, windy);
 			CHECK(mdc.wfade_ref > 0 && windy < 0.7 * calm && windy > 0, "wind fade: calm %.3g, windy %.3g", calm, windy);
 		}
-		{   // missile smoke's own light: sun_white turns the day sun neutral at the same brightness
-			Json lc; JsonParser::parse(R"({"light": {"sun": [1.6, 1.41, 1.15], "sun_white": 1.0}})", lc);
+		{   // missile smoke's own light: sun_white makes the whole sunlit light (sun x 0.6 + sky x 0.9) neutral at the same
+			// brightness - not the sun alone, which left the sky's blue on every sunlit trail (the project lead 2026-12-18)
+			Json lc; JsonParser::parse(R"({"light": {"sun": [1.6, 1.41, 1.15], "sky": [0.36, 0.46, 0.66], "sun_white": 1.0}})", lc);
 			const Light Lw(lc);
-			const double l = 0.2126 * 1.6 + 0.7152 * 1.41 + 0.0722 * 1.15;
-			CHECK(std::fabs(Lw.sun.x - l) < 1e-6 && std::fabs(Lw.sun.z - l) < 1e-6, "sun_white: sun %.3f %.3f %.3f (should be %.3f grey)", Lw.sun.x, Lw.sun.y, Lw.sun.z, l);
+			const V3 all = Lw.sun * 0.6 + Lw.sky * 0.9;
+			const double l0 = 0.2126 * (1.6 * 0.6 + 0.36 * 0.9) + 0.7152 * (1.41 * 0.6 + 0.46 * 0.9) + 0.0722 * (1.15 * 0.6 + 0.66 * 0.9);
+			CHECK(std::fabs(all.x - all.y) < 1e-6 && std::fabs(all.z - all.y) < 1e-6 && std::fabs(all.y - l0) < 1e-6,
+			      "sun_white: sunlit light %.3f %.3f %.3f (should be %.3f grey)", all.x, all.y, all.z, l0);
+			const V3 white = Lw.lit(V3(0.81, 0.81, 0.81));
+			CHECK(std::fabs(white.x - white.z) < 1e-6, "sunlit white smoke tinted: %.3f %.3f %.3f", white.x, white.y, white.z);
+			Light Ls = Lw; Ls.shade(0.0, 1.0);
+			const V3 shaded = Ls.lit(V3(0.81, 0.81, 0.81));
+			CHECK(shaded.z > shaded.x * 1.3, "in full shade the sky's blue still shows: %.3f %.3f %.3f", shaded.x, shaded.y, shaded.z);
+		}
+		{   // a missile's smoke starts behind it, never over it (the project lead 2026-12-18: "projects ahead of the missile")
+			const_cast<DamageCfg&>(mdc).head_gap_s = 0.03;   // (shipped at 0 since the render lag fix; the gap itself still works)
+			LiveTrail Tg; Tg.missile = true; Tg.head_t = 10.0; Tg.head_p = V3(0, 3000, 0); Tg.head_v = V3(470, 0, 0);
+			const double fresh = head_pos(Tg, 10.0, mdc).x, old = head_pos(Tg, 10.042, mdc).x;
+			std::printf("missile head: %.1f m behind a fresh packet, %.1f m on from a 42 ms old one (drawn ~a frame behind: %.1f m)\n", -fresh, old, 470.0 * (0.042 - 0.0167));
+			CHECK(fresh < -5.0 && old < 470.0 * (0.042 - 0.0167), "missile smoke ahead of the drawn missile: fresh %.1f, old %.1f", fresh, old);
+			const_cast<DamageCfg&>(mdc).head_gap_s = 0.0;
+		}
+		{   // the exhaust swells by how much faster than the missile it leaves (the project lead 2026-12-18: "missile is engulfed
+			// in its smoke while flying"): the full bloom at launch, a narrow trail behind a fast missile
+			CHECK(mdc.swell_speed > 0, "swell_speed_ms missing from the shipped missile trail");
+			const double r0 = 2.0, sw = std::clamp(1.0 - 470.0 / mdc.swell_speed, mdc.swell_min, 1.0);
+			const double fast_now = trail_radius(r0, 100.0 / 470.0, mdc, 1.0, false, 1.0), fast = trail_radius(r0, 100.0 / 470.0, mdc, 1.0, false, sw);
+			const double sl = std::clamp(1.0 - 30.0 / mdc.swell_speed, mdc.swell_min, 1.0);
+			const double slow_full = trail_radius(r0, 100.0 / 30.0, mdc, 1.0, false, 1.0), slow = trail_radius(r0, 100.0 / 30.0, mdc, 1.0, false, sl);
+			std::printf("exhaust swell: 100 m behind a missile at 470 m/s %.1f m wide (full swell %.1f); 100 m from the launcher %.1f (%.1f)\n", 2 * fast, 2 * fast_now, 2 * slow, 2 * slow_full);
+			CHECK(fast < 0.6 * fast_now && slow > 0.95 * slow_full, "swell: fast %.2f vs %.2f, launch %.2f vs %.2f", fast, fast_now, slow, slow_full);
+		}
+		{   // far away a trail's puffs hand their smoke to its tube (the project lead 2026-12-18: a dotted line of beads)
+			LiveTrail Tp; for (size_t k = 0; k < 120 && k < by["SA5B55"].size(); k++) missile_feed(Tp, by["SA5B55"][k], mc, mdc);
+			const double tn = by["SA5B55"][std::min<size_t>(119, by["SA5B55"].size() - 1)].t + 5.0;
+			auto smoke = [](const Prims& P, double& tubes, double& puffs) {
+				tubes = 0; puffs = 0;
+				for (auto& t : P.tubes) tubes += t.rho * 3.14159 * t.s * t.s * len(t.b - t.a);
+				for (auto& b : P.blobs) puffs += b.rho * 5.568 / std::sqrt(std::max(b.M[0][0] * b.M[1][1] * b.M[2][2], 1e-30));
+			};
+			TrailShade near_ts; near_ts.cam = Tp.head_p + V3(300, 0, 0); near_ts.px = 2.0 * std::tan(0.5) / 1080.0;
+			TrailShade far_ts = near_ts; far_ts.cam = Tp.head_p + V3(60000, 0, 0);
+			double tn_, pn_, tf_, pf_;
+			smoke(trail_primitives(Tp, tn, mcfg, 1.0, 1.0, near_ts), tn_, pn_);
+			smoke(trail_primitives(Tp, tn, mcfg, 1.0, 1.0, far_ts), tf_, pf_);
+			std::printf("far trail: puffs %.3g -> %.3g, tube %.3g -> %.3g (all %.3g -> %.3g)\n", pn_, pf_, tn_, tf_, tn_ + pn_, tf_ + pf_);
+			CHECK(mdc.puff_px_hi > 0, "puff_fade_px missing from the shipped config");
+			CHECK(pn_ > 0 && pf_ < 0.05 * pn_, "a far trail keeps its puffs: %.3g of %.3g", pf_, pn_);
+			CHECK(tf_ > tn_ && (tf_ + pf_) > 0.5 * (tn_ + pn_) && (tf_ + pf_) < 2.0 * (tn_ + pn_), "a far trail's smoke: tube %.3g -> %.3g, all %.3g -> %.3g", tn_, tf_, tn_ + pn_, tf_ + pf_);
 		}
 		{   // as wide as its exhaust: an SA-5 (0.86 m across) starts at r0_per_diam x 0.86, not the aircraft's 0.35 m
 			const double want = mc.r0_per_diam * 0.86;
@@ -422,18 +469,44 @@ int main(int argc, char** argv)
 			LiveTrail T9s; for (auto& m : by["AIM_9X"]) missile_feed(T9s, m, mc, mdc);   // and a small one stays small
 			CHECK(T9s.sized && std::fabs(T9s.size * mdc.r0_plane - mc.r0_per_diam * 0.127) < 1e-6, "the AIM-9X's trail: r0 %.3f m (should be %.3f)", T9s.size * mdc.r0_plane, mc.r0_per_diam * 0.127);
 		}
-		{   // the burning motor lights its own smoke near the nozzle, not far back; nothing once it has burnt out
-			LiveTrail Tl; for (size_t k = 0; k < 120 && k < by["SA5B55"].size(); k++) missile_feed(Tl, by["SA5B55"][k], mc, mdc);   // (still burning)
+		{   // the burning motor lights its own smoke near the nozzle, not far back; nothing once it has burnt out (at night:
+			// by day it is off, and a day config made this check pass with no light at all)
+			Json nc = cfg;
+			{ Json sun; sun.type = Json::Obj; Json e; e.type = Json::Num; e.num = -20.0; sun.obj["elevation"] = e;
+			  nc.obj["light"].type = Json::Obj; nc.obj["light"].obj["live_sun"] = sun; }
+			const MotorSmokeCfg mn(nc);
+			CHECK(mn.light_glow > 0, "motor light: none at night in the shipped config");
+			LiveTrail Tl; for (size_t k = 0; k < 120 && k < by["SA5B55"].size(); k++) missile_feed(Tl, by["SA5B55"][k], mn, mdc);   // (still burning)
 			const double tn = by["SA5B55"][std::min<size_t>(119, by["SA5B55"].size() - 1)].t;
 			Prims Pl = trail_primitives(Tl, tn, mcfg);
-			motor_light(Tl, tn, mc, mdc, Pl);
+			motor_light(Tl, tn, mn, mdc, Pl);
+			// (what is seen: a tube's glow per metre x its width - the light is spread thinner over wider smoke - the brightest
+			// within 20 m of the nozzle against the brightest past four of the light's radii; per metre alone, narrowing the
+			// trail, the project lead 2026-12-18, raised it with no change on the screen)
 			double near_em = 0, far_em = 0;
-			for (auto& t : Pl.tubes) { const double d = len((t.a + t.b) * 0.5 - Tl.head_p); (d < 20 ? near_em : far_em) = std::max(d < 20 ? near_em : far_em, t.em.x); }
-			Prims Pb = trail_primitives(T, by["SA5B55"].back().t + 1.0, mcfg);   // (burnt out)
-			motor_light(T, by["SA5B55"].back().t + 1.0, mc, mdc, Pb);
+			const V3 hn = head_pos(Tl, tn, mdc);   // (where its smoke starts and its light sits: head_gap_s behind the packet)
+			for (auto& t : Pl.tubes) { const double d = len((t.a + t.b) * 0.5 - hn); if (d < 20) near_em = std::max(near_em, t.em.x * t.s); else if (d > 4.0 * mn.light_radius_m) far_em = std::max(far_em, t.em.x * t.s); }
+			LiveTrail To; for (auto& m : by["SA5B55"]) missile_feed(To, m, mn, mdc);
+			Prims Pb = trail_primitives(To, by["SA5B55"].back().t + 1.0, mcfg);   // (burnt out)
+			motor_light(To, by["SA5B55"].back().t + 1.0, mn, mdc, Pb);
 			double out_em = 0; for (auto& t : Pb.tubes) out_em = std::max(out_em, t.em.x);
 			std::printf("motor light: glow on the smoke near the nozzle %.2f, far back %.3f, after burnout %.3f\n", near_em, far_em, out_em);
-			CHECK(mc.light_glow <= 0 || (near_em > 0.05 && far_em < 0.5 * near_em && out_em == 0), "motor light: near %.2f, far %.3f, burnt out %.3f", near_em, far_em, out_em);
+			CHECK(near_em > 0.05 && far_em < 0.3 * near_em && out_em == 0, "motor light: near %.2f, far %.3f, burnt out %.3f", near_em, far_em, out_em);
+			// another plume it passes (the project lead 2026-12-18: "light up the smoke around them ... other smoke plumes
+			// they travel through"): a puff beside the nozzle lights, one far off does not
+			auto puff_at = [&](const V3& c) { Prims P; Blob b{}; b.c = c; const V3 ax[3] = {V3(1, 0, 0), V3(0, 1, 0), V3(0, 0, 1)};
+			                                  make_M(ax, V3(8, 8, 8), b.M); b.rho = 0.3; P.blobs.push_back(b); return P; };
+			Prims nearP = puff_at(Tl.motor_p + V3(15, 0, 0)), farP = puff_at(Tl.motor_p + V3(2000, 0, 0));
+			motor_light(Tl, tn, mn, mdc, nearP, 2.0); motor_light(Tl, tn, mn, mdc, farP, 2.0);
+			std::printf("motor light on other smoke: a puff 15 m off %.3f, 2 km off %.5f\n", nearP.blobs[0].em.x, farP.blobs[0].em.x);
+			CHECK(nearP.blobs[0].em.x > 0.05 && farP.blobs[0].em.x == 0.0, "motor light on other smoke: near %.3f, far %.5f", nearP.blobs[0].em.x, farP.blobs[0].em.x);
+			// a smokeless motor's flame lights it all the same (an AIM-120C made smokeless, in warm air, burning)
+			LiveTrail Ts; MissileIn ma = by["AIM_120C"].front(); ma.p.y = 1000; ma.flight = 4.0; ma.mo.ob = ma.mo.os = 0; ma.mo.cold = false;
+			CHECK(motor_smoke(ma, mn).op == 0, "(the test's smokeless motor lays smoke)");
+			missile_feed(Ts, ma, mn, mdc);
+			Prims sP = puff_at(Ts.motor_p + V3(10, 0, 0));
+			motor_light(Ts, ma.t, mn, mdc, sP, 2.0);
+			CHECK(motor_burning(Ts, ma.t, mn) && sP.blobs[0].em.x > 0.05, "a smokeless motor lights no smoke: %.3f", sP.blobs[0].em.x);
 		}
 		{   // chaotic puffing along the path: neighbouring stretches of one age differ in width (not one smooth tube)
 			Prims Pc = trail_primitives(T, by["SA5B55"].back().t + 3.0, mcfg);

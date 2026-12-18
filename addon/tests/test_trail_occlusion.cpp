@@ -233,6 +233,58 @@ int main()
 		}
 		CHECK(std::abs(lum(two[1].col) - lum(ref[0].col)) < 1e-12 && lum(two[1].col) < lum(two[0].col), "a puff's own shade: %.4f vs %.4f", lum(two[1].col), lum(ref[0].col));
 	}
+	{   // night cloud glow: the light the cloud takes from a burst's direct view comes back as a soft patch
+		Prims P;
+		Blob b{};
+		b.c = V3(100, 2000, 50);
+		const V3 ax[3] = {V3(1, 0, 0), V3(0, 1, 0), V3(0, 0, 1)};
+		make_M(ax, V3(6, 6, 6), b.M);
+		b.em = V3(10, 6, 2);
+		P.blobs.push_back(b);
+		const double vol = blob_volume(b.M);
+		CHECK(std::abs(vol - 5.568327996831708 * 216.0) < 1e-6 * vol, "Gaussian volume %.3f", vol);
+		{   // a small burst lights at least a cloud cell
+			GlowSpot c0;
+			CHECK(cloud_glow_spot(P, 0.6, GlowCfg{}, c0) && std::abs(c0.S - GlowCfg{}.min_spread_m) < 1e-9, "spread %.0f m, the cell's %.0f m", c0.S, GlowCfg{}.min_spread_m);
+		}
+		GlowCfg g;
+		g.min_spread_m = 1.0;   // (below: how the spread follows the cloud's depth, without the cell's floor)
+		GlowSpot a, d;
+		CHECK(!cloud_glow_spot(P, 1.0, g, a), "a burst in clear air lights no cloud");
+		CHECK(cloud_glow_spot(P, 0.6, g, a) && cloud_glow_spot(P, 0.02, g, d), "a burst behind cloud lights it");
+		// all the patch's light (centre x 2 pi S^2, its profile 1 / (1 + d^2 / S^2)^1.5) = strength x (1 - T) x the burst's own
+		const double La = a.I.x * 2.0 * 3.14159265358979 * a.S * a.S, want = g.strength * 0.4 * 10.0 * vol;
+		{   // (that profile does sum to 2 pi S^2 x its centre)
+			double sum = 0;
+			const double S0 = 1.0, dr = 1e-3;
+			for (double r = 0.5 * dr; r < 2000.0; r += dr * (1.0 + r)) { const double w = dr * (1.0 + r); sum += 2.0 * 3.14159265358979 * r * std::pow(1.0 + r * r / (S0 * S0), -1.5) * w; }
+			CHECK(std::abs(sum / (2.0 * 3.14159265358979) - 1.0) < 0.01, "profile sums to %.4f x 2 pi S^2", sum / (2.0 * 3.14159265358979));
+		}
+		CHECK(std::abs(La - want) < 1e-6 * want, "patch light %.3f, scattered light %.3f", La, want);
+		CHECK(d.S > a.S, "deeper in the cloud the patch spreads wider (%.0f m vs %.0f m)", d.S, a.S);
+		CHECK(d.I.x < a.I.x * 0.6, "and its centre is dimmer for it");
+		CHECK(a.S >= g.min_spread_m && d.S <= g.max_spread_m, "spread within its limits");
+		CHECK(len(a.c - b.c) < 1e-9, "centred on the light");
+		CHECK(std::abs(a.I.y / a.I.x - 0.6) < 1e-9, "the burst's colour kept");
+		Blob smoke = b;
+		smoke.em = V3(0, 0, 0);
+		smoke.c = V3(5000, 0, 0);
+		P.blobs.push_back(smoke);
+		GlowSpot e;
+		CHECK(cloud_glow_spot(P, 0.6, g, e) && len(e.c - b.c) < 1e-9, "dark smoke neither adds light nor moves the centre");
+		Prims dark;
+		dark.blobs.push_back(smoke);
+		CHECK(!cloud_glow_spot(dark, 0.1, g, e), "smoke without fire lights nothing");
+	}
+	{   // below the cloud: a burst lights the base above it as a lamp a ceiling
+		const V3 b(0, 1000, 0);
+		const double base = 1500, h = base - b.y;
+		const double over = cast_on_base(b, base, V3(0, base, 0)), side = cast_on_base(b, base, V3(h, base, 0));
+		CHECK(std::abs(over - 1.0 / (h * h)) < 1e-15, "straight above: 1 / h^2");
+		CHECK(std::abs(side / over - std::pow(0.5, 1.5)) < 1e-9, "h to the side: cos^3 = %.3f of straight above", side / over);
+		CHECK(cast_on_base(V3(0, 1600, 0), base, V3(0, base, 0)) == 0.0, "a burst above the base does not light it from below");
+		CHECK(cast_on_base(b, base, V3(0, base, 0)) > cast_on_base(V3(0, 500, 0), base, V3(0, base, 0)) * 3.9, "nearer the base, brighter");
+	}
 	std::printf("%s (trail occlusion)\n", fails ? "FAILED" : "ok");
 	return fails ? 1 : 0;
 }

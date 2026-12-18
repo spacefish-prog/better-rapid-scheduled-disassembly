@@ -115,6 +115,21 @@ int main(int argc, char** argv)
 	CHECK(simulate(in2, cfg).pieces[0].p.back().x != R73.pieces[0].p.back().x, "different seed must differ");
 	ShotIn i54 = in; i54.weapon = "AIM_54A_Mk47"; i54.kg = 60.8;
 	Shot A54 = simulate(i54, cfg);
+	{   // a burst small on the screen: fewer, bigger puffs, the same smoke; between two levels nothing pops (view_lod)
+		auto smoke_of = [](const Prims& P) { double m = 0; for (auto& b : P.blobs) m += b.rho * 5.568327996831708 / std::sqrt(std::max(
+			b.M[0][0] * (b.M[1][1] * b.M[2][2] - b.M[1][2] * b.M[2][1]) - b.M[0][1] * (b.M[1][0] * b.M[2][2] - b.M[1][2] * b.M[2][0]) + b.M[0][2] * (b.M[1][0] * b.M[2][1] - b.M[1][1] * b.M[2][0]), 1e-30)); return m; };
+		Shot F = A54;
+		const double age = 3.0;
+		F.view_lod = 1.0; const Prims full = primitives(F, age, cfg);
+		F.view_lod = 0.05; const Prims far = primitives(F, age, cfg);
+		F.view_lod = 0.30; const Prims a = primitives(F, age, cfg);
+		F.view_lod = 0.31; const Prims b = primitives(F, age, cfg);
+		const double sf = smoke_of(full), sr = smoke_of(far);
+		std::printf("view lod: puffs %zu at full detail, %zu at 0.05; smoke %.3g vs %.3g; 0.30 -> 0.31: %.3g -> %.3g\n", full.blobs.size(), far.blobs.size(), sf, sr, smoke_of(a), smoke_of(b));
+		CHECK(far.blobs.size() * 3 < full.blobs.size(), "a far burst keeps %zu of %zu puffs", far.blobs.size(), full.blobs.size());
+		CHECK(std::abs(sr / sf - 1.0) < 0.25, "a far burst's smoke %.3g vs %.3g at full detail", sr, sf);
+		CHECK(std::abs(smoke_of(b) / smoke_of(a) - 1.0) < 0.05, "a small step in detail jumps the smoke %.3g -> %.3g", smoke_of(a), smoke_of(b));
+	}
 	CHECK(A54.type == "continuous_rod" && A54.disc.R > 1.5 * R73.disc.R, "AIM-54: rod, larger disc (%.1f vs %.1f)", A54.disc.R, R73.disc.R);
 	ShotIn i120 = in; i120.weapon = "AIM_120C"; i120.kg = 22; i120.vel = V3(700, -100, 500);
 	Shot A120 = simulate(i120, cfg);
@@ -490,6 +505,16 @@ int main(int argc, char** argv)
 		CHECK(std::fabs(cn.y - c.y) < 0.01, "near smoke must keep its colour (%.3f)", cn.y);
 		CHECK(cf.y > c.y + 0.1 && ef.y < e.y, "far smoke must lighten towards the haze and its glow dim (%.2f, %.2f)", cf.y, ef.y);
 		std::printf("haze: T at 100 m %.3f, at 20 km low %.2f / %.2f / %.2f, climbing %.2f; grey 0.30 at 20 km -> %.2f\n", Tn.y, Tf.x, Tf.y, Tf.z, Th.y, cf.y);
+		{   // far black smoke takes on the haze's colour behind it, never bluer than it (the project lead 2026-12-18: a navy
+			// plume) - compared in the game's HDR scene, where the haze is mixed (the tone curve shifts a darker colour's ratios)
+			Haze hb = h; hb.I_hdr = V3(0.30, 0.40, 0.50);
+			V3 k(0.02, 0.02, 0.02), ke(0, 0, 0);
+			hb.apply(V3(40000, 300, 0), k, ke);
+			auto hdr = [&](double c) { return aces_inv_1(srgb_dec1(c)) / hb.exposure; };
+			const double kr = hdr(k.z) / hdr(k.x), br = hb.I_hdr.z / hb.I_hdr.x;
+			std::printf("haze on far black smoke (HDR): blue / red %.2f; the haze behind it %.2f\n", kr, br);
+			CHECK(kr <= br + 0.02, "far black smoke bluer than the haze behind it: %.2f vs %.2f", kr, br);
+		}
 	}
 
 	// binning is conservative: every pixel a shape visibly touches lies in a tile the shape was assigned to, for shapes

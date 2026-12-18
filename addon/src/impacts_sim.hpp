@@ -259,6 +259,10 @@ struct Shot {
 	// spread and rise slow down with age - slow(age) ~ age early, ~ sqrt(age * slow_s) later - while the whole cloud
 	// drifts with the wind at full speed. slow_s = 0: linear, as before (classic look)
 	double slow_s = 0;
+	// how much detail it is drawn with (0..1; set by the renderer each frame from its size on the screen, eased): its
+	// clouds' puff counts are multiplied by it - fewer, bigger puffs, the same smoke (the project lead 2026-12-18: "visible
+	// out to 100km, but at much lower detail ... LODs that switch dynamically and without popin")
+	double view_lod = 1.0;
 	double slow(double age) const { return slow_s > 0 ? age / std::sqrt(1.0 + age / slow_s) : age; }
 	V3 drift(double age) const { return in.wind * age; }
 	// how far the smoke has lifted, as a multiple of each kind's own rate (the project lead 2026-12-02: the cloud
@@ -1189,9 +1193,15 @@ struct Haze {
 	{
 		if (!on || !measured || exposure <= 0) return;
 		const V3 T = trans(p);
+		// the smoke's own light loses blue first (T per channel); the haze it takes on is the game's own picture behind it
+		// (I_hdr), which already carries the game's blue of distance - weighed by ONE grey share, 1 - T's luminance. Per
+		// channel it counted the blue twice: a black plume ~40 km off came out navy (28, 45, 83) in front of ground of
+		// (144, 176, 208), twice as saturated as the game's own haze at that distance (the project lead 2026-12-18: "the
+		// trails have a blue hue to them")
+		const double tl = std::clamp(0.2126 * T.x + 0.7152 * T.y + 0.0722 * T.z, 0.0, 1.0);
 		auto one = [&](double c, double t, double I) {
 			const double h = aces_inv_1(srgb_dec1(c)) / exposure;          // our display value -> DCS's HDR scene
-			return std::min(srgb_enc1(aces1((h * t + (1 - t) * I * gain) * exposure)), 0.98);
+			return std::min(srgb_enc1(aces1((h * t + (1 - tl) * I * gain) * exposure)), 0.98);
 		};
 		col = V3(one(col.x, T.x, I_hdr.x), one(col.y, T.y, I_hdr.y), one(col.z, T.z, I_hdr.z));
 		em = mul(em, T);
@@ -1206,12 +1216,26 @@ struct Light {
 		auto v = [](const Json& a, V3 def) { return a.type == Json::Arr && a.arr.size() >= 3 ? V3(a[0].d(), a[1].d(), a[2].d()) : def; };
 		sun = v(L["sun"], V3(1.6, 1.41, 1.15));
 		sky = v(L["sky"], V3(0.36, 0.46, 0.66));
-		// sun_white (0..1): the day sun turned towards a neutral of the same brightness - white smoke stays white in full
-		// sun instead of taking the sun's warmth (the project lead 2026-12-18 on missile smoke: "under cloud it looks
-		// right, in bright sunlight it looks too beige or grey"); a low sun's warmth (live_sun below) still comes on top
+		// sun_white (0..1): white smoke stays white in full sun (the project lead 2026-12-18 on missile smoke: "under cloud it
+		// looks right, in bright sunlight it looks too beige or grey"); a low sun's warmth (live_sun below) still comes on
+		// top. The sun is turned towards the colour that makes the WHOLE sunlit light (lit(): sun x 0.6 + sky x 0.9) a
+		// neutral of the same brightness - not towards a neutral sun: with the sun alone neutral, the blue sky's share
+		// tinted every sunlit trail sky-blue (the project lead 2026-12-18: "the trails have a blue hue to them"; measured
+		// 0.83 : 0.90 : 1 in a capture, against 0.81 : 0.88 : 1 from these weights). In shade (the sun taken away) the
+		// sky's blue still shows, as the game's own shaded ground does.
 		if (const double sw = std::clamp(L["sun_white"].d(0.0), 0.0, 1.0); sw > 0) {
-			const double l = 0.2126 * sun.x + 0.7152 * sun.y + 0.0722 * sun.z;
-			sun = sun * (1.0 - sw) + V3(l, l, l) * sw;
+			// (the sun that makes ws x sun + wk x sky neutral at the same brightness)
+			auto neutral_sun = [&](double ws, double wk) {
+				const V3 all = sun * ws + sky * wk;
+				const double l = 0.2126 * all.x + 0.7152 * all.y + 0.0722 * all.z;
+				const V3 n = (V3(l, l, l) - sky * wk) * (1.0 / ws);
+				return sun * (1.0 - sw) + V3(std::max(n.x, 0.0), std::max(n.y, 0.0), std::max(n.z, 0.0)) * sw;
+			};
+			const V3 s69 = neutral_sun(0.6, 0.9), s11 = neutral_sun(1.0, 1.0);
+			// lit() weighs sun and sky 0.6 : 0.9 (trails), light_blobs 1 : 1 (puffs in the open): each its own neutral - one
+			// sun for both left the puffs warm, and the roll-off then made full sun read dimmer than light shade
+			blob_sun = V3(s69.x > 1e-9 ? s11.x / s69.x : 1.0, s69.y > 1e-9 ? s11.y / s69.y : 1.0, s69.z > 1e-9 ? s11.z / s69.z : 1.0);
+			sun = s69;
 		}
 		smoke_alb = v(L["smoke_albedo"], V3(0.55, 0.53, 0.50));
 		soot_alb = v(L["soot_albedo"], V3(0.05, 0.05, 0.055));
@@ -1257,6 +1281,7 @@ struct Light {
 		}
 	}
 	V3 lit(const V3& alb) const { return clip(mul(alb, sun * 0.6 + sky * 0.9)); }
+	V3 blob_sun = V3(1, 1, 1);   // light_blobs' sun = sun x this (sun_white: its own neutral for its 1 : 1 weights)
 	// the brightest smoke rolls off from knee towards top (display values): a greyer smoke without sunlit sides that
 	// blow out cloud-white (the project lead 2026-12-02)
 	V3 clip(const V3& c) const { return soft_clip(c, knee, top) * dim; }
@@ -1540,7 +1565,7 @@ inline void light_blobs(std::vector<Blob>& bl, const Light& L, int occluder_stri
 				tb += o.rho * blob_integral(bl[i].c, -L.sun_dir, o.c, o.M, 1e7);
 			}
 			sun_sky(bl[i], Ls, Lk);
-			V3 sunl = Ls * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-L.floor_fall * ts));
+			V3 sunl = mul(Ls, L.blob_sun) * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-L.floor_fall * ts));
 			V3 skyl = Lk * (L.sky_floor + (1.0 - L.sky_floor) * std::exp(-0.35 * (ts + tb) * 0.5));
 			bl[i].col = L.clip(mul(bl[i].alb, sunl + skyl));
 		}
@@ -1565,7 +1590,7 @@ inline void light_blobs(std::vector<Blob>& bl, const Light& L, int occluder_stri
 			tb += bl[k].rho * wgt * blob_integral(bl[i].c, -L.sun_dir, bl[k].c, bl[k].M, 1e7);
 		}
 		sun_sky(bl[i], Ls, Lk);
-		V3 sunl = Ls * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-L.floor_fall * ts));
+		V3 sunl = mul(Ls, L.blob_sun) * (std::exp(-ts) * (1.0 - L.sun_floor) + L.sun_floor * std::exp(-L.floor_fall * ts));
 		V3 skyl = Lk * (L.sky_floor + (1.0 - L.sky_floor) * std::exp(-0.35 * (ts + tb) * 0.5));
 		bl[i].col = L.clip(mul(bl[i].alb, sunl + skyl));
 	}
@@ -1675,7 +1700,7 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 	                double k_mul = 1.0, bool shell = false) {
 		// an ageing, spreading cloud is drawn with fewer, bigger puffs (same smoke): lod 1 -> lod_min over lod_s.
 		// nf is fractional; the last puff fades by its fraction, so nothing pops as the count drops
-		const double lod = std::max(bc["lod_min"].d(1.0), 1.0 / (1.0 + age / std::max(bc["lod_s"].d(1e9), 1e-3)));
+		const double lod = std::max(bc["lod_min"].d(1.0), 1.0 / (1.0 + age / std::max(bc["lod_s"].d(1e9), 1e-3))) * std::clamp(S.view_lod, 0.0, 1.0);
 		const double nf = (billow && K > 1) ? std::clamp(K * k_mul * lod, 1.0, 64.0) : 1.0;
 		const int n = int(std::ceil(nf - 1e-9));
 		const double last_w = nf - std::floor(nf - 1e-9) > 1e-9 ? nf - std::floor(nf - 1e-9) : 1.0;
@@ -2099,9 +2124,19 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 }
 
 // widen primitives narrower than min_px pixels at their distance (density / emission scaled by the same factor)
-inline void footprint(Prims& P, const V3& cam, double px_angle, double min_px)
+// tube_filter_px > 0: a tube is blurred by that many pixels instead (width^2 + filter^2, the same smoke across it), the way
+// a pixel blurs a thin line - a hard floor drew every part of a far trail narrower than it at the floor's width, the
+// head included, so it started at its widest and never seemed to grow (the project lead 2026-12-18: "the trail starts out
+// at maximum fatness and then grows from there, but you can't really see the smoke behind it expanding")
+inline void footprint(Prims& P, const V3& cam, double px_angle, double min_px, double tube_filter_px = 0.0)
 {
 	for (auto& t : P.tubes) {
+		if (tube_filter_px > 0) {
+			const double f = len((t.a + t.b) * 0.5 - cam) * px_angle * tube_filter_px, s2 = std::sqrt(t.s * t.s + f * f);
+			const double k = t.s / std::max(s2, 1e-9);
+			t.s = s2; t.rho *= k; t.em = t.em * k;
+			continue;
+		}
 		double smin = len((t.a + t.b) * 0.5 - cam) * px_angle * min_px;
 		if (t.s < smin) { double k = t.s / smin; t.s = smin; t.rho *= k; t.em = t.em * k; }
 	}

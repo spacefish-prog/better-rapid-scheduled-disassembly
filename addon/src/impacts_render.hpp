@@ -30,6 +30,7 @@ public:
 		rel(ps_hgm_); rel(ps_hgs_); rel(ps_hput_); rel(cb_heal_); rel(blend_rgb_); rel(heal_tex_); rel(heal_rtv_); rel(heal_srv_); heal_w_ = 0;
 		rel(ps_upm_); rel(ps_ups_); rel(cb_up_); rel(lo_tex_); rel(lo_rtv_); rel(lo_srv_); rel(loa_tex_); rel(loa_rtv_); rel(loa_srv_); lo_w_ = lo_h_ = 0;
 		rel(light_srv_); rel(light_tex_); light_w_ = 0;
+		rel(ps_glow_); rel(cb_glow_); rel(clamp_smp_); rel(cloud_srv_); cloud_res_ = nullptr; cloud_slices_ = 0;
 		rel(scene_srv_); scene_res_ = nullptr; rel(scene_rtv_); scene_rtv_res_ = nullptr;
 		for (auto& b : bufs_) { rel(b.buf); rel(b.srv); b.cap = 0; }
 		rel(depth_srv_); depth_res_ = nullptr;
@@ -111,8 +112,9 @@ public:
 	bool draw(ID3D11DeviceContext* ctx, ID3D11Texture2D* bb, ID3D11Resource* depth, const CamView& cv, const Binned& B,
 	          int tile, uint32_t debug_flags, const LogFn& log, float gain = 1.0f, float expo_cur = 0.0f, float expo_ref = 0.0f,
 	          float glow_gain = 1.0f, float depth_write_alpha = 0.0f, float scene_light = 0.0f, float scene_light_mip = 5.0f,
-	          const CamView* full = nullptr)
+	          const CamView* full = nullptr, ID3D11Buffer* dcs_ctx = nullptr)
 	{
+		// dcs_ctx: DCS's own context constants for this pass (impacts.hlsl DcsContext): every shape moved by its exact camera
 		// full: drawing at half size - cv (and B's tiles) are the half-size view, full the scene's own (see ps_up)
 		if (!dev_ || B.list.empty()) return false;
 		const bool half = full != nullptr && ps_upm_ && ps_ups_ && cb_up_ && lo_for(UINT(cv.W), UINT(cv.H));
@@ -154,6 +156,7 @@ public:
 			f.noise6[0] = float(B.nz.c_detail); f.noise6[1] = float(B.nz.c_edge); f.noise6[2] = float(B.nz.c_wisp); f.noise6[3] = float(B.nz.c_sharp);
 			f.lift[1] = scene_light > 0 && light_ok_for(bb) ? scene_light : 0.0f;
 			f.order[0] = float(B.order_lo); f.order[1] = float(B.order_k); f.order[2] = B.order_k > 0 ? 1.0f : 0.0f; f.order[3] = 0.0f;
+			f.camPos[0] = float(cv.pos.x); f.camPos[1] = float(cv.pos.y); f.camPos[2] = float(cv.pos.z); f.camPos[3] = dcs_ctx ? 1.0f : 0.0f;
 			D3D11_MAPPED_SUBRESOURCE m;
 			if (FAILED(ctx->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) ok = false;
 			else { std::memcpy(m.pData, &f, sizeof f); ctx->Unmap(cb_, 0); }
@@ -174,6 +177,7 @@ public:
 			if (scene_light > 0 && light_for(ctx, bb)) ctx->PSSetShaderResources(12, 1, &light_srv_);
 			ctx->PSSetSamplers(0, 1, &noise_smp_);
 			ctx->PSSetConstantBuffers(0, 1, &cb_);
+			if (dcs_ctx) ctx->PSSetConstantBuffers(5, 1, &dcs_ctx);
 			// writing depth: our smoke's depth + opacity go to an extra target (same size / samples as the picture),
 			// then a depth-only pass writes them into DCS's scene depth
 			const bool wd = depth_write_alpha > 0 && dsrv && aux_for(bb, ms) && dsv_for(depth) && ps_dms_ && ps_dss_ && dss_write_;
@@ -237,6 +241,7 @@ public:
 			q_end(ctx);
 			ID3D11ShaderResourceView* none[6] = {};
 			ctx->PSSetShaderResources(0, 6, none);
+			if (dcs_ctx) { ID3D11Buffer* nb = nullptr; ctx->PSSetConstantBuffers(5, 1, &nb); }
 			{ ID3D11ShaderResourceView* n1 = nullptr; ctx->PSSetShaderResources(12, 1, &n1); }
 			ctx->OMSetRenderTargets(0, nullptr, nullptr);
 			c1->SwapDeviceContextState(prev, nullptr);
@@ -346,6 +351,80 @@ public:
 		return true;
 	}
 
+	// night cloud glow (impacts.hlsl ps_cloud_glow): each patch added into the HDR scene bb (the scene's size W x H) where
+	// DCS's cloud march `cloud` (this frame's) has cloud. Returns false (nothing drawn) on any failure.
+	// kind 0, in the cloud: x, y its centre (scene px), z 1 / spread^2 (px); kind 1, under the base: x, y, z the burst from the camera (m)
+	struct GlowGpu { float x, y, z, kind; float r, g, b, pad; };
+	std::string glow_note;   // (what the glow pass did last, for the status file)
+	bool cloud_glow(ID3D11DeviceContext* ctx, ID3D11Texture2D* bb, ID3D11Resource* cloud, int W, int H, const std::vector<GlowGpu>& S,
+	                float expo_ref, float glow_gain, float gain, float mask_pow, const float structure[4],
+	                const float cam[12], const LogFn& log)
+	{
+		if (!dev_ || S.empty() || W <= 0 || H <= 0) return false;
+		if (!ps_glow_ || !vs_ || !state_ || !blend_ || !rs_ || !dss_) { glow_note = "shader not ready"; return false; }
+		if (!cloud) { glow_note = "no cloud march this frame"; return false; }
+		if (!cloud_view(cloud, log) || !rtv_for(bb)) return false;
+		if (!cb_glow_) { D3D11_BUFFER_DESC cbd{sizeof(GlowCB), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0}; dev_->CreateBuffer(&cbd, nullptr, &cb_glow_); }
+		if (!clamp_smp_) {
+			D3D11_SAMPLER_DESC sd{};
+			sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+			sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+			sd.MaxLOD = D3D11_FLOAT32_MAX;
+			dev_->CreateSamplerState(&sd, &clamp_smp_);
+		}
+		if (!cb_glow_ || !clamp_smp_) { glow_note = "could not make its buffer / sampler"; return false; }
+		ID3D11DeviceContext1* c1 = nullptr;
+		if (FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1)))) return false;
+		GlowCB g{};
+		const size_t n = std::min<size_t>(S.size(), 8);
+		g.info[0] = float(n); g.info[1] = float(cloud_slices_); g.info[2] = mask_pow;
+		g.scr[0] = float(W); g.scr[1] = float(H); g.scr[2] = 1.0f / float(W); g.scr[3] = 1.0f / float(H);
+		g.expo[0] = expo_ref; g.expo[1] = glow_gain; g.expo[2] = expo_ref > 0 ? 1.0f : 0.0f; g.expo[3] = gain;
+		for (int k = 0; k < 4; k++) { g.str[k] = structure[k]; g.camF[k] = cam[k]; g.camR[k] = cam[4 + k]; g.camU[k] = cam[8 + k]; }
+		for (size_t i = 0; i < n; i++) {
+			g.p[i][0] = S[i].x; g.p[i][1] = S[i].y; g.p[i][2] = S[i].z; g.p[i][3] = S[i].kind;
+			g.c[i][0] = S[i].r; g.c[i][1] = S[i].g; g.c[i][2] = S[i].b;
+		}
+		D3D11_MAPPED_SUBRESOURCE m;
+		if (FAILED(ctx->Map(cb_glow_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { c1->Release(); return false; }
+		std::memcpy(m.pData, &g, sizeof g);
+		ctx->Unmap(cb_glow_, 0);
+		ID3DDeviceContextState* prev = nullptr;
+		c1->SwapDeviceContextState(state_, &prev);
+		const D3D11_VIEWPORT vp{0, 0, float(W), float(H), 0, 1};
+		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx->IASetInputLayout(nullptr);
+		ctx->VSSetShader(vs_, nullptr, 0);
+		// the cloud's shape: the scene as it is before us, down its mip chain (shared with the scene light, which then
+		// takes it again after this pass - our smoke is lit by the glow too)
+		const bool shape = structure[3] > 0 && light_for(ctx, bb);
+		if (!shape && structure[3] > 0) {
+			g.str[3] = 0;
+			if (SUCCEEDED(ctx->Map(cb_glow_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &g, sizeof g); ctx->Unmap(cb_glow_, 0); }
+		}
+		if (shape) ctx->PSSetShaderResources(12, 1, &light_srv_);
+		ctx->PSSetShader(ps_glow_, nullptr, 0);
+		ctx->PSSetShaderResources(13, 1, &cloud_srv_);
+		ctx->PSSetSamplers(1, 1, &clamp_smp_);
+		ctx->PSSetConstantBuffers(4, 1, &cb_glow_);
+		ctx->OMSetRenderTargets(1, &bb_rtv_, nullptr);
+		const float bf[4] = {0, 0, 0, 0};
+		ctx->OMSetBlendState(blend_, bf, 0xffffffff);
+		ctx->OMSetDepthStencilState(dss_, 0);
+		ctx->RSSetState(rs_);
+		ctx->RSSetViewports(1, &vp);
+		ctx->Draw(3, 0);
+		ID3D11ShaderResourceView* off = nullptr;
+		ctx->PSSetShaderResources(13, 1, &off);
+		ctx->PSSetShaderResources(12, 1, &off);
+		ctx->OMSetRenderTargets(0, nullptr, nullptr);
+		c1->SwapDeviceContextState(prev, nullptr);
+		if (prev) prev->Release();
+		c1->Release();
+		glow_note = "drawn, " + std::to_string(n) + " patch(es), cloud shape " + (shape ? "on" : structure[3] > 0 ? "unavailable (" + light_note + ")" : "off");
+		return true;
+	}
+
 	bool half_ready() const { return ps_upm_ && ps_ups_ && cb_up_; }   // (the half-size upsample compiled)
 	std::string depth_path;  // how depth is read, for the status file
 	bool depth_written = false;   // last frame wrote our smoke's depth into DCS's scene depth
@@ -434,6 +513,47 @@ private:
 		ctx->GenerateMips(light_srv_);
 		light_note += ": copied, mips made";
 		return true;
+	}
+	// the night cloud glow: its shader, constants, a clamping sampler and a view of DCS's cloud march (kept per texture)
+	struct GlowCB { float info[4], scr[4], expo[4], str[4], camF[4], camR[4], camU[4], p[8][4], c[8][4]; };   // (impacts.hlsl cbuffer Glow, in order)
+	ID3D11PixelShader* ps_glow_ = nullptr;
+	ID3D11Buffer* cb_glow_ = nullptr;
+	ID3D11SamplerState* clamp_smp_ = nullptr;
+	ID3D11ShaderResourceView* cloud_srv_ = nullptr;
+	ID3D11Resource* cloud_res_ = nullptr;
+	UINT cloud_slices_ = 0;
+	bool cloud_view(ID3D11Resource* cloud, const LogFn& log)
+	{
+		if (cloud == cloud_res_) { if (!cloud_srv_) glow_note = "the cloud march is not readable"; return cloud_srv_ != nullptr; }
+		rel(cloud_srv_); cloud_slices_ = 0;
+		cloud_res_ = cloud;
+		ID3D11Texture2D* t = nullptr;
+		if (FAILED(cloud->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t)))) { glow_note = "the cloud march is not a 2-D texture"; return false; }
+		D3D11_TEXTURE2D_DESC d;
+		t->GetDesc(&d);
+		DXGI_FORMAT f = DXGI_FORMAT_UNKNOWN;   // (only formats with an alpha channel: alpha = the cloud's opacity)
+		switch (d.Format) {
+		case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: f = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+		case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: f = DXGI_FORMAT_R32G32B32A32_FLOAT; break;
+		default: break;
+		}
+		char m[200];
+		if (f == DXGI_FORMAT_UNKNOWN || d.SampleDesc.Count != 1 || !(d.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
+			std::snprintf(m, sizeof m, "night cloud glow: DCS's cloud march is not readable (fmt %d, %u samples, bind flags %u) - no glow", int(d.Format), d.SampleDesc.Count, d.BindFlags);
+			log(m); glow_note = m; t->Release();
+			return false;
+		}
+		D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+		sv.Format = f;
+		sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+		sv.Texture2DArray.MostDetailedMip = 0; sv.Texture2DArray.MipLevels = 1;
+		sv.Texture2DArray.FirstArraySlice = 0; sv.Texture2DArray.ArraySize = d.ArraySize;
+		if (FAILED(dev_->CreateShaderResourceView(t, &sv, &cloud_srv_))) cloud_srv_ = nullptr;
+		cloud_slices_ = std::min<UINT>(d.ArraySize, 4);
+		std::snprintf(m, sizeof m, "night cloud glow: reading DCS's cloud march (%ux%ux%u fmt %d)%s", d.Width, d.Height, d.ArraySize, int(d.Format), cloud_srv_ ? "" : " - view FAILED");
+		log(m);
+		t->Release();
+		return cloud_srv_ != nullptr;
 	}
 	ID3D11ShaderResourceView* scene_srv_ = nullptr;
 	ID3D11RenderTargetView* scene_rtv_ = nullptr;
@@ -615,6 +735,12 @@ private:
 		}
 		rel(bum); rel(bus);
 		if (!cb_up_) { D3D11_BUFFER_DESC cbd{16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0}; dev_->CreateBuffer(&cbd, nullptr, &cb_up_); }
+		ID3DBlob* bg = nullptr;
+		if (one("ps_cloud_glow", "ps_5_0", false, &bg)) {   // (on its own: a failure leaves the rest running, without the glow)
+			ID3D11PixelShader* a = nullptr;
+			if (SUCCEEDED(dev_->CreatePixelShader(bg->GetBufferPointer(), bg->GetBufferSize(), nullptr, &a))) { rel(ps_glow_); ps_glow_ = a; }
+		}
+		rel(bg);
 		ID3DBlob* bp = nullptr;
 		if (one("ps_probe", "ps_5_0", false, &bp)) {
 			ID3D11PixelShader* a = nullptr;

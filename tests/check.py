@@ -160,7 +160,7 @@ air = [d.split() for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("
 check(len(air) > 0 and all(h == "127.0.0.1" and p == "42071" for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXA1")), "aircraft packets go to 127.0.0.1:42071")
 check(all(len(a) == 22 for a in air), "aircraft packets are 'MFXA1' + 21 fields")
 ids = {a[3] for a in air}
-check(ids == {"401", "402", "404", "405", "407"}, f"the aircraft near the camera are sent, the one 50 km away is not ({sorted(ids)})")
+check(ids == {"401", "402", "404", "405", "407"}, f"the aircraft near the camera are sent, the one 150 km away is not ({sorted(ids)})")
 jet = [a for a in air if a[3] == "401"]
 helo = [a for a in air if a[3] == "402"]
 check(all(a[4] == "1" and a[21] == "MiG-29S" for a in jet) and all(a[4] == "2" and a[21] == "Mi-8MT" for a in helo), "kind 1 aeroplane / 2 helicopter, the DCS type name")

@@ -134,6 +134,13 @@ int main()
 		CHECK(hi - lo < 0.01);                                                          // reading noise +-0.1 -> under 1%
 	}
 
+	{   // the hook's place / time packet, with and without the mission's cloud layer
+		mfx::Geo g;
+		CHECK(mfx::parse_geo_packet("MFXG1 42.17800 42.48000 2026 12 18 64800.0 4.00", g) && g.cloud_base_m < 0);   // (an older hook)
+		CHECK(mfx::parse_geo_packet("MFXG1 42.17800 42.48000 2026 12 18 64800.0 4.00 2286 1500", g) && g.cloud_base_m == 2286 && g.cloud_thick_m == 1500);
+		CHECK(mfx::parse_geo_packet("MFXG1 42.17800 42.48000 2026 12 18 64800.0 4.00 2286 0", g) && g.cloud_base_m < 0);   // (no layer)
+		CHECK(!mfx::parse_geo_packet("MFXG1 42.17800 42.48000 2026 12 18 64800.0 4.00 2286", g));
+	}
 	std::printf(fails ? "%d FAILED\n" : "math OK\n", fails);
 	return fails ? 1 : 0;
 }

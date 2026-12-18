@@ -174,4 +174,93 @@ inline void trail_dim(Prims& P, const std::vector<AnchorT>& A)
 	}
 }
 
+
+// a burst's light scattered by the cloud round it, at night (the project lead 2026-12-18: "blur this out so it looks like an
+// explosion in the cloud, as in the water vapour flashing and diffusing the explosion, kind of like lightning in a
+// cloud"). Cloud occlusion dims a burst's glow by T, the cloud's transmittance in front of it (the direct light). The
+// rest, 1 - T, is not lost: the droplets scatter it many times and it leaves the cloud over a wide area round the burst
+// (impacts.hlsl ps_cloud_glow lights the cloud's own shape with it). The patch is wider the deeper the burst sits (light
+// spreads about as far as it travels through the cloud: mean free path x optical depth -ln T, never less than a cloud
+// cell's min_spread_m) and holds the light taken from the direct view. Its profile, 1 / (1 + d^2 / S^2)^1.5, has a long
+// tail and no edge; over the plane it sums to 2 pi S^2 x its centre, so centre x 2 pi S^2 = strength x (1 - T) x the
+// burst's whole glow. Units as the shader's: a primitive's em is glow per metre along the ray,
+// so its whole light is em x its volume (Gaussian: pi^1.5 / sqrt(det M) for a blob, pi s^2 L for a tube), and the
+// patch's centre is glow integrated along the ray, the quantity ps_main draws.
+struct GlowCfg { double strength = 0.6, mfp_m = 60.0, min_spread_m = 150.0, max_spread_m = 1500.0, min_T = 0.01; };
+struct GlowSpot { V3 c; V3 I; double S = 0; };   // centre (world), glow at the patch's centre (integrated em), spread (m, Gaussian sigma)
+
+inline double blob_volume(const double M[3][3])
+{
+	const double det = M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
+	                   M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+	return det > 1e-30 ? 5.568327996831708 / std::sqrt(det) : 0.0;   // pi^1.5 / sqrt(det M)
+}
+
+// a burst's whole light (sum of em x volume, per channel), where it comes from (weighted by brightness) and how far it
+// spreads round that centre (m^2); false: nothing glows
+struct GlowSource { V3 c, L; double r2 = 0; };
+inline bool glow_source(const Prims& P, GlowSource& out)
+{
+	V3 L(0, 0, 0), cw(0, 0, 0);
+	double W = 0;
+	struct Src { V3 c; double w, r2; };
+	std::vector<Src> src;
+	auto add = [&](const V3& c, const V3& em, double vol, double r2) {
+		const double e = std::max({em.x, em.y, em.z});
+		if (!(e > 0) || !(vol > 0)) return;
+		L = L + em * vol;
+		const double w = e * vol;
+		cw = cw + c * w; W += w;
+		src.push_back({c, w, r2});
+	};
+	for (const auto& b : P.blobs) {
+		const double v = blob_volume(b.M);
+		add(b.c, b.em, v, std::cbrt(v * v) / 3.14159265358979);   // (a sphere of that volume: sigma^2 = (v / pi^1.5)^(2/3))
+	}
+	for (const auto& t : P.tubes) {
+		const double l = len(t.b - t.a);
+		add((t.a + t.b) * 0.5, t.em, 3.14159265358979 * t.s * t.s * std::max(l, 1e-3), t.s * t.s + l * l / 12.0);
+	}
+	if (W <= 0) return false;
+	out.c = cw * (1.0 / W);
+	out.L = L;
+	double r2 = 0;
+	for (const auto& s : src) { const V3 d = s.c - out.c; r2 += s.w * (dot(d, d) + s.r2); }
+	out.r2 = r2 / W;
+	return true;
+}
+
+// the patch for one burst (its light before the cloud dims it) behind cloud of transmittance T; false: nothing to draw
+inline bool cloud_glow_spot(const GlowSource& G, double T, const GlowCfg& g, GlowSpot& out)
+{
+	T = std::clamp(T, 0.0, 1.0);
+	const double scat = 1.0 - T;
+	if (scat < 1e-3) return false;
+	const double tau = -std::log(std::max(T, g.min_T));
+	const double sc = g.mfp_m * tau;
+	const double S = std::clamp(std::sqrt(G.r2 + sc * sc), g.min_spread_m, std::max(g.max_spread_m, g.min_spread_m));
+	out.c = G.c;
+	out.S = S;
+	out.I = G.L * (g.strength * scat / (2.0 * 3.14159265358979 * S * S));
+	return std::max({out.I.x, out.I.y, out.I.z}) > 1e-5;
+}
+inline bool cloud_glow_spot(const Prims& P, double T, const GlowCfg& g, GlowSpot& out)
+{
+	GlowSource G;
+	return glow_source(P, G) && cloud_glow_spot(G, T, g, out);
+}
+
+// below the cloud (the project lead 2026-12-18: "below cloud, we should cast our fireball onto the dcs clouds"): the
+// burst lights the cloud's base above it as a lamp lights a ceiling. Where a pixel's ray meets the base, at r from the
+// burst and the light arriving at cos_i to the base, the base shows albedo / pi x the burst's light x cos_i / r^2
+// (Lambert; a Gaussian puff's light is its em x volume in every direction). This is the burst's part of that, worked
+// out per pixel by ps_cloud_glow from the burst's position under the base.
+inline double cast_on_base(const V3& burst, double base_y, const V3& at)
+{
+	const V3 v = at - burst;
+	const double r2 = dot(v, v), h = base_y - burst.y;
+	if (h <= 0 || r2 < 1e-6) return 0.0;
+	return (h / std::sqrt(r2)) / std::max(r2, 1.0);
+}
+
 }  // namespace mfx

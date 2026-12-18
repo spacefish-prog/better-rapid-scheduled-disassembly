@@ -164,7 +164,7 @@ struct MotorSmokeCfg {
 	double air_c(double y) const { return sea_c - lapse * std::clamp(y, 0.0, 11000.0) / 1000.0; }
 };
 // how much smoke the motor lays at this moment (0 = none: not burning, or smokeless in warm air), and its colour
-struct MotorSmoke { double op = 0; V3 col; const char* why = "off"; };
+struct MotorSmoke { double op = 0; V3 col; const char* why = "off"; bool burning = false; };
 inline MotorSmoke motor_smoke(const MissileIn& m, const MotorSmokeCfg& c)
 {
 	MotorSmoke r;
@@ -177,11 +177,20 @@ inline MotorSmoke motor_smoke(const MissileIn& m, const MotorSmokeCfg& c)
 		if (f >= m.mo.s0 && f < m.mo.s1) { burning = true; if (m.mo.os >= r.op) { r.op = m.mo.os; r.why = "sustain"; } }
 	} else if (f < c.unknown_burn) { burning = true; r.op = c.unknown_op; r.why = "unknown type"; }
 	if (!burning) { r.op = 0; r.why = "burnt out"; return r; }
+	r.burning = true;   // (lit, smoke or none: a smokeless motor's flame lights the smoke round it too)
 	// cold air: even a smokeless motor leaves a white trail
 	if (m.mo.cold && c.air_c(m.p.y) <= c.contrail_c && c.contrail_op > r.op) { r.op = c.contrail_op; r.col = V3(0.95, 0.95, 0.97); r.why = "contrail"; }
 	r.op *= c.density_x;
 	if (r.op < c.min_op) { r.op = 0; r.why = "smokeless"; }
 	return r;
+}
+
+// where its nozzle is: behind its centre along its body's axis (its flight path when no axis was sent)
+inline V3 nozzle_of(const MissileIn& m)
+{
+	const double sp = len(m.v);
+	const V3 f = len(m.fwd) > 0.5 ? m.fwd : (sp > 1 ? m.v / sp : V3(1, 0, 0));
+	return m.p - f * m.mo.xback;
 }
 
 // one missile packet into its trail: the smoke it lays now (none when the motor is out or smokeless), from its nozzle
@@ -196,6 +205,7 @@ inline MotorSmoke missile_feed(LiveTrail& T, const MissileIn& m, const MotorSmok
 	a.damage = ms.op > 0 ? 0.5 : 0.0;   // (below min_damage: nothing laid, the trail's head stops)
 	T.missile = true;
 	if (ms.op > 0) { T.op_now = ms.op; T.alb_now = ms.col * mc.albedo_x; }
+	if (ms.burning) { T.motor_t = m.t; T.motor_p = nozzle_of(m); T.motor_v = m.v; }
 	const size_t n_before = T.s.size();
 	trail_feed(T, a, dc);
 	// near its launcher: the ground under each new sample, for its smoke to ride along
@@ -208,14 +218,24 @@ inline MotorSmoke missile_feed(LiveTrail& T, const MissileIn& m, const MotorSmok
 	return ms;
 }
 
-// the motor's light on the trail's smoke, while it burns: added to each shape's glow by its distance from the nozzle
-// (a tube: from its nearest point), sized as wreck.hpp fire_light sizes it
+// the motor's light on smoke, while it burns: added to each shape's glow by its distance from the nozzle (a tube: from
+// its nearest point), sized as wreck.hpp fire_light sizes it. Its own trail and launch cloud, and (the project lead
+// 2026-12-18: "make our rocket motors light up the smoke around them at night, particularly from launch sites, or other
+// smoke plumes they travel through") any other smoke it passes: other launch clouds, trails, bursts, wrecks' smoke. A
+// smokeless motor lights it too - its flame burns all the same.
 // (scaled by how opaque each shape is - smoke scatters the light it stops: a thin, big puff catches little; reach_x: the
 // light's reach x this, the launch cloud's longer so its glow fades as the missile climbs away rather than cutting out)
-inline void motor_light(const LiveTrail& T, double now, const MotorSmokeCfg& mc, const DamageCfg& dc, Prims& P, double reach_x = 1.0)
+// a burning motor as a light, wherever its smoke is or is not (smokeless ones too): its nozzle, velocity, when last
+// seen burning (game time), and the missile's id
+struct MotorLight { double t = -1e30; V3 p, v; uint64_t id = 0; };
+inline bool motor_burning(const MotorLight& M, double now, const MotorSmokeCfg& mc) { return mc.light_glow > 0 && M.t > -1e8 && now - M.t <= 0.5; }
+inline bool motor_burning(const LiveTrail& T, double now, const MotorSmokeCfg& mc)
 {
-	if (mc.light_glow <= 0 || !T.missile || T.ended || T.head_t < -1e8 || now - T.head_t > 0.5 || T.op_now <= 0) return;
-	const V3 nz = T.head_p + T.head_v * std::clamp(now - T.head_t, 0.0, dc.head_lead_s);
+	return mc.light_glow > 0 && T.missile && T.motor_t > -1e8 && now - T.motor_t <= 0.5;   // (not T.ended: that is "no smoke laid now" - a smokeless motor still burns)
+}
+// the light of a motor at its nozzle nz on the shapes of P (reach_x: its reach x this)
+inline void motor_light_at(const V3& nz, const MotorSmokeCfg& mc, Prims& P, double reach_x = 1.0)
+{
 	const double R2 = mc.light_radius_m * mc.light_radius_m * reach_x * reach_x;
 	const V3 L = mc.light_col * mc.light_glow;
 	auto fall = [&](const V3& x) { const V3 dd = x - nz; return R2 / (dot(dd, dd) + R2); };
@@ -234,6 +254,16 @@ inline void motor_light(const LiveTrail& T, double now, const MotorSmokeCfg& mc,
 		const double r = std::cbrt(1.0 / std::sqrt(std::max(b.M[0][0] * b.M[1][1] * b.M[2][2], 1e-18)));
 		b.em += L * (f / std::max(r / 3.0, 0.5) * (1.0 - std::exp(-1.7725 * b.rho * r)));
 	}
+}
+inline void motor_light(const MotorLight& M, double now, const MotorSmokeCfg& mc, const DamageCfg& dc, Prims& P, double reach_x = 1.0)
+{
+	if (!motor_burning(M, now, mc)) return;
+	motor_light_at(M.p + M.v * (std::clamp(now - M.t, 0.0, dc.head_lead_s) - dc.head_gap_s), mc, P, reach_x);   // (where the missile is drawn: head_pos)
+}
+inline void motor_light(const LiveTrail& T, double now, const MotorSmokeCfg& mc, const DamageCfg& dc, Prims& P, double reach_x = 1.0)
+{
+	if (!motor_burning(T, now, mc)) return;
+	motor_light_at(T.motor_p + T.motor_v * (std::clamp(now - T.motor_t, 0.0, dc.head_lead_s) - dc.head_gap_s), mc, P, reach_x);
 }
 
 }  // namespace mfx

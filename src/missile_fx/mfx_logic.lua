@@ -22,7 +22,9 @@ local function L(msg) pcall(function() log.write("MISSILE_FX", log.INFO, msg) en
 local MFX = {
 	enabled = true,       -- false: send nothing (DCS's own explosions only). Live: edit + save
 	min_speed = 100,      -- m/s: slower weapons that vanish are sent only as POSSIBLE bursts (see vanished)
-	max_m = 25000,        -- bursts farther than this from the camera are not sent (the renderer culls off-screen ones itself)
+	-- (the project lead 2026-12-18: "increase our draw range so it's visible out to 100km, but at much lower detail":
+	-- 25 / 30 / 40 -> 100 km here; the renderer draws what is small on the screen with fewer, bigger puffs)
+	max_m = 100000,       -- bursts farther than this from the camera are not sent (the renderer culls off-screen ones itself)
 	anchor_lift_m = 0,    -- metres to lift every burst (to line up with DCS's own explosion sprite, if ever needed)
 	cam_port = 42071,     -- must match mfx_math.hpp CAM_PORT
 	a2a_level3 = {[7] = true, [100] = true},   -- Export type level3: air-to-air missile, air-to-air training round
@@ -51,14 +53,14 @@ local MFX = {
 	-- air_max, one "MFXA1 ..." packet each per simulation frame. air_max = 0: none (no wakes, no damage smoke)
 	-- (the project lead 2026-12-18: "increase the distance we draw fire and smoke": 12 -> 30 km; kills, wrecks and damage
 	-- smoke come only from aircraft on this list)
-	air_range_m = 30000, air_max = 32,
+	air_range_m = 100000, air_max = 32,
 	-- how often the damage of aircraft hit so far is read from the mission (seconds of model time)
 	damage_poll_s = 0.1,   -- a hit kills within a fraction of a second: read it before the aircraft is gone
 	kill_window_s = 1.5,
 	-- missile motor smoke drawn by the renderer from each missile's own motor data in the game (the project lead
 	-- 2026-12-17: "Replace the missile smoke based on their data stored in the game"): missiles within motor_range_m of the
 	-- camera (the nearest motor_max), a packet every motor_every frames
-	motor_smoke = true, motor_range_m = 40000,   -- (25 -> 40 km, the project lead 2026-12-18)
+	motor_smoke = true, motor_range_m = 100000,   -- (25 -> 40 -> 100 km, the project lead 2026-12-18)
 	motor_max = 24, motor_every = 1,
 	wreck_probe = false,   -- log every object near a kill for 15 s (how the wreck was found; diagnostic)   -- an aircraft gone from the export is a kill if the mission confirms it within this
 	-- one dcs.log line when an aircraft is hit, destroyed, or leaves the export: what DCS reported (life, events)
@@ -416,9 +418,23 @@ local function mission_clock()
 		if type(mm) == "table" and type(mm.date) == "table" and tonumber(mm.start_time) then
 			cb.mis = {y = tonumber(mm.date.Year), m = tonumber(mm.date.Month), d = tonumber(mm.date.Day), start = tonumber(mm.start_time),
 				theatre = tostring(mm.theatre or "")}
+
 			if not (cb.mis.y and cb.mis.m and cb.mis.d) then cb.mis = false end
 		end
 		if not cb.mis then L("no mission date / time (multiplayer client?): the renderer keeps its fixed sun") end
+	end
+	-- the cloud layer (the project lead 2026-12-18: "below cloud, we should cast our fireball onto the dcs clouds"): its
+	-- base and thickness, m above sea level; none without clouds (no preset and no density). Read once per mission -
+	-- also into a cache made before it was read (a live-reloaded hook keeps cb)
+	if cb.mis and not cb.mis.clouds_read then
+		cb.mis.clouds_read = true
+		local ok, m = pcall(DCS.getCurrentMission)
+		local w = ok and type(m) == "table" and type(m.mission) == "table" and m.mission.weather
+		local cl = type(w) == "table" and type(w.clouds) == "table" and w.clouds
+		if cl and tonumber(cl.base) and ((cl.preset and cl.preset ~= "") or (tonumber(cl.density) or 0) > 0) then
+			cb.mis.cloud_base, cb.mis.cloud_thick = tonumber(cl.base), math.max(tonumber(cl.thickness) or 0, 1)
+		end
+		L(string.format("cloud layer: %s", cb.mis.cloud_base and string.format("base %.0f m, %.0f m thick (preset %s)", cb.mis.cloud_base, cb.mis.cloud_thick, tostring(cl.preset or "-")) or "none"))
 	end
 	return cb.mis or nil
 end
@@ -430,7 +446,8 @@ local function send_geo(c, t)
 	local u = udp()
 	if not u then return end
 	local utc = MFX.utc_by_theatre[mc.theatre] or math.floor(g.longitude / 15 + 0.5)
-	pcall(u.sendto, u, string.format("MFXG1 %.5f %.5f %d %d %d %.1f %.2f", g.latitude, g.longitude, mc.y, mc.m, mc.d, mc.start + t, utc),
+	local clouds = mc.cloud_base and string.format(" %.0f %.0f", mc.cloud_base, mc.cloud_thick) or ""
+	pcall(u.sendto, u, string.format("MFXG1 %.5f %.5f %d %d %d %.1f %.2f", g.latitude, g.longitude, mc.y, mc.m, mc.d, mc.start + t, utc) .. clouds,
 		"127.0.0.1", MFX.cam_port)
 end
 local function send_burst(t, x, y, z, v, kg, a2a, name, wx, wz, flight, ground, candidate)

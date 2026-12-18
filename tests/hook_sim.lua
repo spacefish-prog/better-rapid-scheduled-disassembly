@@ -194,7 +194,7 @@ for f = 1, 900 do   -- 15 s
 	local by = bomb_p.y + bomb_v.y * T
 	if by > 2 then OBJ["202"] = {Name = "MK_82", Type = {level1 = 4, level2 = 5, level3 = 9, level4 = 1}, Position = {x = bomb_p.x + bomb_v.x * T, y = by, z = 0}} end
 	-- aircraft: a jet at 200 m/s 1 km above the camera (hit at 4 s, destroyed at 8 s, its wreck gone from the export at
-	-- 12 s), a hovering helicopter, and a jet 50 km away (too far to send)
+	-- 12 s), a hovering helicopter, and a jet 150 km away (too far to send: air_range_m, 100 km since 2026-12-18)
 	if T < 12.0 then
 		OBJ["401"] = {Name = "MiG-29S", UnitName = "Red-1", Type = {level1 = 1, level2 = 1, level3 = 1, level4 = 1}, Heading = 0.0, Pitch = 0.0,
 			Position = {x = -2000 + 200 * T, y = 3000, z = 500}}
@@ -216,7 +216,7 @@ for f = 1, 900 do   -- 15 s
 	OBJ["402"] = {Name = "Mi-8MT", UnitName = "Red-H", Type = {level1 = 1, level2 = 2, level3 = 1, level4 = 1}, Heading = 1.0, Pitch = 0.0,
 		Position = {x = 1000, y = 300, z = -800}}
 	OBJ["403"] = {Name = "F-15C", UnitName = "Blue-far", Type = {level1 = 1, level2 = 1, level3 = 1, level4 = 2}, Heading = 0, Pitch = 0,
-		Position = {x = 50000, y = 8000, z = 0}}
+		Position = {x = 150000, y = 8000, z = 0}}
 	if f == 450 then put(LOGIC_AT, LOGIC_SRC .. "\n-- edited mid-flight\n") end   -- live edit: picked up
 	if f == 560 then put(LOGIC_AT, "this is not lua (((") end                   -- broken save: refused
 	cb.onSimulationFrame()

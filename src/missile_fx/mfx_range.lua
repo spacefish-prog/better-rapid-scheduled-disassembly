@@ -33,8 +33,9 @@ local R = {
 	},
 	battery_max_s = 150,
 	-- one battery kind only, no time limit, a fresh one when it is empty (the project lead 2026-12-18: "pause the range on
-	-- the sa-10 so we can dial this in"; then "change the launcher to SA-6", "replace the sa-6 with sa-2", "replace the sa-2 with buk"); nil = they take turns
-	hold = "SA-11",
+	-- the sa-10 so we can dial this in"; then "change the launcher to SA-6", "replace the sa-6 with sa-2", "replace the sa-2 with buk";
+	-- then "do the sa-10 now so i can check the turns"); nil = they take turns
+	hold = "SA-10",
 	sam_side = coalition.side.RED,  -- the aircraft are the other side
 	sam_km = 5.0,                   -- from the field ...
 	sam_bearing_deg = 180,          -- ... this way (true): always the same spot (the project lead 2026-12-17)
@@ -54,12 +55,13 @@ local R = {
 	any_heading = true,             -- each from its own heading across the field (runway, same_track unused); false = the runway
 	cross_m = {-3000, 3000},        -- (any_heading) passing this far beside the field
 	ceiling_m = 2100,               -- ... and never above this (sea level): under the cloud deck (the project lead: 7500 ft)
-	-- every target at this height above sea level instead (alt_m / ceiling_m unused): above the cloud deck, so the
-	-- trails climb through it (the project lead 2026-12-18: "move their spawn altitude up to 17,000 feet"); nil = alt_m
-	msl_m = 17000 * 0.3048,
-	-- some below the cloud layer instead (the project lead 2026-12-18: "move some target aircraft to below the cloud layer
-	-- at 6000ft"): this share of them at low_msl_m
-	low_share = 0.5, low_msl_m = 6000 * 0.3048,
+	-- every target at this height above sea level instead (alt_m / ceiling_m unused): in the cloud deck, so the bursts
+	-- are in cloud (the project lead 2026-12-18: "put all targets in the clouds first off 10,300 feet or above"; before,
+	-- 17,000 ft above the deck); nil = alt_m
+	msl_m = 10300 * 0.3048,
+	-- a share below the cloud layer at low_msl_m (the project lead 2026-12-18, earlier: "some ... below the cloud layer at
+	-- 6000ft"); none for now: all in the clouds
+	low_share = 0, low_msl_m = 6000 * 0.3048,
 	planes = {
 		{"F-16C_50", 230}, {"F-15C", 240}, {"FA-18C_hornet", 230}, {"F-4E-45MC", 240}, {"F-5E-3", 220},
 		{"A-10C", 170}, {"AV8BNA", 200}, {"Tornado IDS", 240}, {"F-14B", 240}, {"B-1B", 250},

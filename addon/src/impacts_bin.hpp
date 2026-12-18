@@ -12,8 +12,8 @@ namespace mfx {
 
 struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; float n[4]; };   // p0, p1: joint widths at a, b; n: a smoke trail's bulges (Tube::no, nk; nk 0 = smooth)
 struct GBlob { float c[3]; float rho; float m0[4]; float m1[4]; float col[3]; float p0; float em[3]; float p1; };   // p0: seed; rolling billows: (m1[2], m1[3], p1) = their turn; else p1: churn
-struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; float lift[4]; float noise6[4]; float order[4]; };   // order: DepthBins' scale (lo, k), x on
-static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 256, "GPU struct layout");
+struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; float lift[4]; float noise6[4]; float order[4]; float camPos[4]; };   // order: DepthBins' scale (lo, k), x on; camPos: see impacts.hlsl
+static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 272, "GPU struct layout");
 
 struct CamView {          // this frame's camera: DCS's own rotation + projection, Lua world position
 	V3 pos, fwd, right, up;
@@ -127,8 +127,12 @@ inline bool shot_on_screen(const Shot& S, double age, const CamView& cv)
 	return screen_rect(cv, (lo + hi) * 0.5 - cv.pos, (hi - lo) * 0.5, r);
 }
 
+// cam_margin_m: how far the camera the shapes are drawn from may be from cv's (the shader moves them by DCS's own camera
+// of the frame, impacts.hlsl DcsContext): every shape is listed that much further out, so a moved one is never cut off at
+// a tile's edge (the project lead 2026-12-18: "weird square occlusions ... in the exhaust behind the rocket", a frame or
+// two on stutters)
 inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t max_per_tile = 4096, bool tight_tubes = true, const ParFor& par = {},
-                bool tight_blobs = false)
+                bool tight_blobs = false, double cam_margin_m = 0.0)
 {
 	out.tubes.clear(); out.blobs.clear(); out.list.clear();
 	out.culled = 0;
@@ -185,7 +189,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		// how far out the tube is listed: 3 sigma, or less for a faint one - only as far as it still adds a 2000th
 		// (optical depth or glow) to a pixel. Old trails are wide and faint: this is most of their footprint
 		const double vis_peak = std::max({t.rho, t.em.x, t.em.y, t.em.z}) * peak;
-		const double r3 = t.s * (tight_tubes ? std::clamp(std::sqrt(std::log(std::max(vis_peak / 5e-4, 1.0001))), 1.0, 3.0) : 3.0);
+		const double r3 = t.s * (tight_tubes ? std::clamp(std::sqrt(std::log(std::max(vis_peak / 5e-4, 1.0001))), 1.0, 3.0) : 3.0) + cam_margin_m;
 		V3 lo(std::min(ab[0].x, ab[1].x) - r3, std::min(ab[0].y, ab[1].y) - r3, std::min(ab[0].z, ab[1].z) - r3);
 		V3 hi(std::max(ab[0].x, ab[1].x) + r3, std::max(ab[0].y, ab[1].y) + r3, std::max(ab[0].z, ab[1].z) + r3);
 		int x0, y0, x1, y1;
@@ -266,6 +270,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 			const double vis_peak = std::max({b.rho, b.em.x, b.em.y, b.em.z}) * peak;
 			h = h * (std::clamp(std::sqrt(std::log(std::max(vis_peak / 5e-4, 1.0001))), 1.0, 3.0) / 3.0);
 		}
+		h = h + V3(cam_margin_m, cam_margin_m, cam_margin_m);
 		int x0, y0, x1, y1;
 		box(c, h, x0, y0, x1, y1);
 		if (x1 < x0) continue;

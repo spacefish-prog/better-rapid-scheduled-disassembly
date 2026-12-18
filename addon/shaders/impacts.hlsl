@@ -23,7 +23,19 @@ cbuffer Frame : register(b0)
 	float4 lift;      // x: the relief's lift rolls off towards max(x, the smoke's own colour); 0 = no limit; y: scene light strength (0 = off), z: its blur (mip)
 	float4 noise6;    // a burning wreck's billows (seed >= 4096, impacts_sim.hpp CRISP_SEED): x detail, y edge, z wisp, w sharp
 	float4 order;     // smoke in depth order (impacts_sim.hpp DepthBins): x log(distance) of the first bin, y bins per unit of it, z on
+	float4 camPos;    // xyz: the camera's world position the shapes were placed from (m); w: 1 = correct it by DCS's own (DcsContext)
 };
+// DCS's own per-pass constants (its context buffer, pixel-shader slot 7 in its passes): gOrigin (float4 97) + gCameraPos
+// (float4 98) = this pass's camera in the world, exactly, this frame. Bound for the targeting pod's picture (the project
+// lead 2026-12-18: "the smoke and effects jitter in place"): the pod's position known on the CPU is a frame or two old
+// and the pod is zoomed to a fraction of a degree, so every shape is moved by the difference here.
+cbuffer DcsContext : register(b5) { float4 dcsCtx[99]; };
+float3 cam_shift()
+{
+	if (camPos.w < 0.5) return 0;
+	const float3 s = (dcsCtx[97].xyz + dcsCtx[98].xyz) - camPos.xyz;
+	return all(isfinite(s)) && dot(s, s) < 200.0 * 200.0 ? s : 0;   // (anything far off is not this pass's camera: no change)
+}
 
 // DCS's tone curve, measured 2026-11-24 from paired HDR/final captures: final = sRGB(ACESfit(exposure * hdr)).
 // Our colours are designed as final-picture colours; going backwards gives the HDR value that DCS turns into them.
@@ -447,6 +459,7 @@ PSOut ps_main(VSOut i)
 	float4 db[DEPTH_BINS];
 	[unroll] for (int bi = 0; bi < DEPTH_BINS; bi++) db[bi] = 0;
 	[loop]
+	const float3 shift = cam_shift();   // (0 but in the targeting pod: DcsContext)
 	for (uint k = 0; k < range.y; k++)
 	{
 		uint e = TileList[range.x + k];
@@ -454,6 +467,7 @@ PSOut ps_main(VSOut i)
 		if (e & 0x80000000u)
 		{
 			Blob B = Blobs[e & 0x7fffffffu];
+			B.c -= shift;
 			float q, aa;
 			float I = blob_integral(d, B.c, B.m0, B.m1, zmax, tp, q, aa);
 			[branch] if (I > 0)   // nothing from this one (out of reach, or all of it behind the scene): no noise, no layering
@@ -477,6 +491,7 @@ PSOut ps_main(VSOut i)
 		else
 		{
 			Tube T = Tubes[e];
+			T.a -= shift; T.b -= shift;
 			float tq;
 			float I = tube_integral(d, T.a, T.b, T.s, zmax, T.ja, T.jb, tp, tq);
 			[branch] if (I > 0)
@@ -647,4 +662,80 @@ PSOut ps_up(VSOut i)
 	o.c = c;
 	o.d = LoAux.Load(int3(pick, 0));
 	return o;
+}
+
+// night cloud glow (the project lead 2026-12-18: an explosion in a cloud should light the water vapour round it, "kind of
+// like lightning in a cloud"; the first try, a smooth patch on the cloud, "looks like a diffuse orb"): the light the
+// cloud takes from a burst's direct view (trail_occlusion.hpp cloud_glow_spot) added back over the cloud round it. Two
+// things make it the cloud lighting up, not a ball of light:
+// - its spread is the cloud cell's (hundreds of metres), falling off as 1 / (1 + d^2 / S^2)^1.5 - a long tail, no edge;
+// - it is the cloud's own shape that lights: each pixel takes it in proportion to how bright the game's cloud already
+//   is there against its surroundings (the scene, before us, at a fine mip over a coarse one), so billow tops and
+//   edges catch it and folds stay darker - as the moon or the sky lights the same cloud.
+// Below the cloud (the project lead 2026-12-18: "below cloud, we should cast our fireball onto the dcs clouds"), a burst
+// lights the cloud's base above it as a lamp lights a ceiling: where the pixel's ray meets the base (the mission's
+// cloud base, a level plane), albedo / pi x its light x cos_i / r^2 (trail_occlusion.hpp cast_on_base), with the
+// cloud's own shape on it as above.
+// Only where DCS's clouds are on the screen (its cloud march: alpha = how much cloud is in front of the scene at each
+// pixel, a quarter of the scene's size, its slices averaged): the clear night sky round a cloud stays dark. Drawn into
+// the HDR scene before our smoke, so our nearer smoke covers it.
+cbuffer Glow : register(b4)
+{
+	float4 glowInfo;   // x: patches, y: the march's slices, z: power on the cloud's opacity
+	float4 glowScr;    // the scene's width, height, 1/width, 1/height
+	float4 glowExpo;   // x: exposure for self-lit glows, y: glow HDR gain, z: 1 = exposure-matched HDR, w: colour gain otherwise
+	float4 glowStr;    // the cloud's shape: x fine mip, y coarse mip, z most it lifts a pixel (x the patch), w power (0 = off)
+	float4 glowCamF;   // xyz: camera forward (world, the upscaler's shift in), w: tan(horizontal half-FOV)
+	float4 glowCamR;   // xyz: right, w: tan(vertical half-FOV)
+	float4 glowCamU;   // xyz: up, w: the cloud base's height over the camera (m; <= 0: no cast - not under it)
+	float4 spotP[8];   // w 0, in the cloud: x, y centre (scene px), z 1 / spread^2 (px); w 1, under the base: xyz the burst from the camera (m)
+	float4 spotC[8];   // rgb: in the cloud, glow at the centre (integrated along the ray, as ps_main's em); under the base, albedo / pi x its light
+};
+Texture2DArray<float4> CloudMarch : register(t13);
+SamplerState ClampSmp : register(s1);
+float glow_lum(float3 c) { return dot(max(c, 0.0), float3(0.2126, 0.7152, 0.0722)); }
+float4 ps_cloud_glow(VSOut i) : SV_Target0
+{
+	const float2 p = i.pos.xy;
+	float3 I = 0;
+	const int n = min(int(glowInfo.x), 8);
+	// the pixel's ray, and where it meets the cloud base (camera under it, looking up)
+	const float2 ndc = float2(p.x * glowScr.z * 2.0 - 1.0, 1.0 - p.y * glowScr.w * 2.0);
+	const float3 ray = glowCamF.xyz + glowCamR.xyz * (ndc.x * glowCamF.w) + glowCamU.xyz * (ndc.y * glowCamR.w);
+	const float hb = glowCamU.w;
+	const bool on_base = hb > 0 && ray.y > 1e-4;
+	const float3 X = on_base ? ray * (hb / max(ray.y, 1e-4)) : 0;
+	[loop] for (int k = 0; k < n; k++)
+	{
+		[branch] if (spotP[k].w < 0.5)
+		{
+			const float2 d = p - spotP[k].xy;
+			const float q = dot(d, d) * spotP[k].z;
+			if (q < 400.0) I += spotC[k].rgb * pow(1.0 + q, -1.5);
+		}
+		else if (on_base)
+		{
+			const float3 v = X - spotP[k].xyz;
+			const float r2 = dot(v, v), h = hb - spotP[k].y;
+			if (h > 0 && r2 > 1e-6) I += spotC[k].rgb * ((h * rsqrt(r2)) / max(r2, 1.0));
+		}
+	}
+	if (max(I.r, max(I.g, I.b)) < 1e-4) discard;
+	const float2 uv = saturate(p * glowScr.zw);
+	const int sl = clamp(int(glowInfo.y), 1, 4);
+	float op = 0;
+	[loop] for (int s = 0; s < sl; s++) op += CloudMarch.SampleLevel(ClampSmp, float3(uv, s), 0).a;
+	op = saturate(op / sl);   // (saturate turns a NaN into 0)
+	I *= pow(max(op, 1e-6), max(glowInfo.z, 0.05)) * step(1e-3, op);
+	[branch] if (glowStr.w > 0)
+	{
+		const float lf = glow_lum(SceneLight.SampleLevel(ClampSmp, uv, glowStr.x).rgb);
+		const float lc = glow_lum(SceneLight.SampleLevel(ClampSmp, uv, glowStr.y).rgb);
+		const float e = 1e-7 + lc * 1e-3;
+		const float r = (lf + e) / (lc + e);
+		I *= isfinite(r) ? min(pow(r, glowStr.w), glowStr.z) : 1.0;
+	}
+	const float3 col = glowExpo.z > 0.5 ? glow_to_hdr(I, glowExpo.x) * max(glowExpo.y, 1e-3) : (1.0 - exp(-I)) * glowExpo.w;
+	if (any((asuint(col) & 0x7f800000u) == 0x7f800000u)) discard;   // never a NaN / inf into the picture (black pixels)
+	return float4(min(col, 1000.0), 1.0);   // blend: destination = source + destination x 1 (added light)
 }

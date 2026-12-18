@@ -38,11 +38,16 @@ inline bool parse_cam_packet(const char* s, Cam& c, unsigned long long& seq)
 
 // "MFXG1 lat lon year month day seconds_of_day utc_offset_h" (mfx_logic.lua send_geo, ~every 2 s): where and when the
 // mission is, for the real sun (lead 2026-11-28: at night our smoke was lit like noon)
-struct Geo { double lat = 0, lon = 0, secs = 0, utc = 0; int year = 0, month = 0, day = 0; };
+// cloud_base_m / cloud_thick_m: the mission's cloud layer (m above sea level; base < 0 = none or not sent - an older hook)
+struct Geo { double lat = 0, lon = 0, secs = 0, utc = 0; int year = 0, month = 0, day = 0; double cloud_base_m = -1, cloud_thick_m = 0; };
 inline bool parse_geo_packet(const char* s, Geo& g)
 {
-	if (std::sscanf(s, "MFXG1 %lf %lf %d %d %d %lf %lf", &g.lat, &g.lon, &g.year, &g.month, &g.day, &g.secs, &g.utc) != 7) return false;
+	double cb = -1, ct = 0;
+	const int n = std::sscanf(s, "MFXG1 %lf %lf %d %d %d %lf %lf %lf %lf", &g.lat, &g.lon, &g.year, &g.month, &g.day, &g.secs, &g.utc, &cb, &ct);
+	if (n != 7 && n != 9) return false;
 	if (!(std::isfinite(g.lat) && std::isfinite(g.lon) && std::isfinite(g.secs) && std::isfinite(g.utc))) return false;
+	g.cloud_base_m = n == 9 && std::isfinite(cb) && std::isfinite(ct) && cb >= 0 && ct > 0 ? cb : -1;
+	g.cloud_thick_m = g.cloud_base_m >= 0 ? ct : 0;
 	return std::fabs(g.lat) <= 90 && std::fabs(g.lon) <= 180 && g.year > 1900 && g.year < 2200 && g.month >= 1 && g.month <= 12 &&
 	       g.day >= 1 && g.day <= 31 && g.secs >= 0 && std::fabs(g.utc) <= 14;
 }
