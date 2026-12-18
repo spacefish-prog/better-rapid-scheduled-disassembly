@@ -255,11 +255,11 @@ check(not any(l.startswith("diag ") for l in logs), "diagnostics off by default:
 if fails:
     print(f"{len(fails)} FAILED")
     sys.exit(1)
-# the test range in a stub mission: an SA-11 battery put down, replaced in the same place once out of missiles; aircraft (blue) sent over; all
+# the test range in a stub mission: a battery put down, replaced by the next kind (each in its own place) once out of missiles; aircraft (blue) sent over; all
 # removed on stop
 rr = subprocess.run(["luajit", os.path.join(ROOT, "tests", "range_sim.lua"), os.path.join(ROOT, "src", "missile_fx", "mfx_range.lua")], capture_output=True, text=True)
 m = re.search(r"RANGE sams (\d+) aircraft (\d+) emptied (\d+) errors (\d+) bad (\d+) left (\d+)", rr.stdout)
-check(m and int(m[1]) == 2 and int(m[2]) >= 5 and int(m[3]) == 1 and m[4] == "0" and m[5] == "0" and m[6] == "0", f"the test range: {rr.stdout.strip()} {rr.stderr.strip()[-300:]}")
+check(m and int(m[1]) >= 2 and int(m[2]) >= 5 and int(m[3]) == 1 and m[4] == "0" and m[5] == "0" and m[6] == "0", f"the test range: {rr.stdout.strip()} {rr.stderr.strip()[-300:]}")
 mr = re.search(r"RELOAD at (\d+)", rr.stdout)
 check(mr and 105 <= int(mr[1]) <= 110, f"the test range asks for a reload 25 s after its fifth launch (T 80): {rr.stdout.strip()[-80:]}")
 # missile motors (MFXM1): each type's motor read from the game's data (resource_by_unique_name), sent only for missiles
@@ -287,6 +287,12 @@ unseen = {d.split()[3] for d in msl} & {"303", "808", "909", "101"}
 check(not unseen, f"missiles already flying when the hook started (launch unseen) get no motor smoke: {sorted(unseen)}")
 fl = sorted(float(d.split()[11]) for d in msl if d.split()[3] == "818")
 check(fl and fl[0] < 0.2 and fl[-1] > 12, f"SA5B55's time since launch runs from its launch: {fl[:1]} .. {fl[-1:]}")
+# a position the game repeats over frames goes out with the time it was taken, so position and time always agree (the
+# renderer carries the newest smoke forward along the velocity from it): on a 1000 m/s missile moved every third frame
+p717 = [(float(d.split()[2]), float(d.split()[6])) for d in msl if d.split()[3] == "717"]
+bad717 = [(t, y) for t, y in p717 if abs(y - (1000 + 1000 * (t - 1.0))) > 0.5]
+check(len(p717) > 100 and len({t for t, y in p717}) < 0.5 * len(p717) and not bad717,
+      f"a repeated position keeps its own time ({len(p717)} packets, {len({t for t, y in p717})} times, first mismatches {bad717[:3]})")
 open(os.path.join(ROOT, "addon", "tests", "data", "lua_missile.txt"), "w").write("\n".join(d for i, d in enumerate(msl) if d.split()[3] in ("313", "818", "919", "505", "121") and i % 2 == 0) + "\n")
 # the mission-side recorder itself (its real chunks, stub DCS): fuel read at the hit, kept after death
 rc = subprocess.run(["luajit", os.path.join(HERE, "recorder_sim.lua"), os.path.join(ROOT, "src", "missile_fx", "mfx_logic.lua")], capture_output=True, text=True)

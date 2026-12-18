@@ -24,6 +24,7 @@
 #include "wreck.hpp"
 #include "missile_smoke.hpp"
 #include "launch_cloud.hpp"
+#include "trail_occlusion.hpp"
 #include <memory>
 
 #include <windows.h>
@@ -40,6 +41,7 @@
 #include <set>
 #include <mutex>
 #include <atomic>
+#include <functional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -104,6 +106,7 @@ void fx_load_classes();
 enum { FX_KILL = 0, FX_LAUNCH = 1 };
 void kill_packet(const mfx::KillIn& k);   // a killed aircraft: its fireball and falling wreck (below)
 void missile_packet(const mfx::MissileIn& m);   // a flying missile: its motor smoke (below)
+mfx::WindProfile g_wprof;   // the wind by height round the camera (MFXP1): each bit of smoke takes the wind at its height
 void launch_view_packet(const mfx::MissileIn& m, mfx::LiveTrail* T, bool smoking = false);   // (the launch view, below)
 void wreck_packet(const mfx::WreckTrack& w);   // where DCS's own wreck is (below)
 void udp_drain()
@@ -159,6 +162,19 @@ void udp_drain()
 			mfx::KillIn k;
 			unsigned long long kseq = 0;
 			if (mfx::parse_kill_packet(buf, k, kseq)) kill_packet(k);
+			continue;
+		}
+		if (std::strncmp(buf, "MFXP1 ", 6) == 0) {   // the wind by height round the camera (P: profile; W is the wreck)
+			mfx::WindProfile wp;
+			if (mfx::parse_wind_packet(buf, wp)) {
+				static double logged = -1e9;
+				if (std::fabs(wp.t - logged) > 60.0) {
+					logged = wp.t;
+					const mfx::V3 s0 = wp.at(wp.gy + 10.0), s1 = wp.at(wp.gy + 1000.0), s2 = wp.at(wp.gy + 5000.0);
+					logf("wind by height: %zu levels; 10 m above the ground %.1f m/s, 1 km %.1f, 5 km %.1f", wp.y.size(), mfx::len(s0), mfx::len(s1), mfx::len(s2));
+				}
+				g_wprof = std::move(wp);
+			}
 			continue;
 		}
 		if (std::strncmp(buf, "MFXM1 ", 6) == 0) {   // a flying missile, with its motor
@@ -845,6 +861,70 @@ struct LightWorker {
 	void submit(std::vector<LightItem>&& j) { { std::lock_guard<std::mutex> lk(mx); in = std::move(j); has_in = true; busy = true; } cv.notify_one(); }
 };
 LightWorker g_lw;
+// a few long-lived threads for the per-frame shape building and tile sorting (the project lead 2026-12-18: "do 1 and 2":
+// with smoke over most of the screen the frame's CPU was ~5 ms on one thread, shapes 3 + tiles 1.7). parallel_for
+// runs f(i, worker) for every i in 0..n, the frame thread working too, and returns when all are done. A worker joins a
+// batch only while it is open (a late wake-up never runs a finished batch's job). Same life as the lighting worker:
+// stop() joins on a core reload, the destructor lets go at process exit (see ~LightWorker)
+struct WorkPool {
+	std::vector<std::thread> th;
+	std::mutex mx;
+	std::condition_variable cv, done_cv;
+	const std::function<void(size_t, int)>* fn = nullptr;
+	size_t n = 0;
+	std::atomic<size_t> next{0};
+	int active = 0;
+	uint64_t gen = 0;
+	bool open = false, quit = false;
+	int size() const { return int(th.size()); }
+	void run(const std::function<void(size_t, int)>* f, size_t cnt, int wid)
+	{
+		for (;;) { const size_t i = next.fetch_add(1); if (i >= cnt) break; (*f)(i, wid); }
+	}
+	void start(int k)
+	{
+		k = std::clamp(k, 0, 15);
+		if (int(th.size()) == k) return;
+		stop();
+		quit = false;
+		for (int w = 0; w < k; w++)
+			th.emplace_back([this, w] {
+				uint64_t seen = 0;
+				std::unique_lock<std::mutex> lk(mx);
+				for (;;) {
+					cv.wait(lk, [&] { return quit || (open && gen != seen); });
+					if (quit) return;
+					seen = gen; ++active;
+					const auto* f = fn; const size_t cnt = n;
+					lk.unlock();
+					run(f, cnt, w + 1);
+					lk.lock();
+					if (--active == 0) done_cv.notify_all();
+				}
+			});
+	}
+	void stop()
+	{
+		if (th.empty()) return;
+		{ std::lock_guard<std::mutex> lk(mx); quit = true; }
+		cv.notify_all();
+		for (auto& t : th) if (t.joinable()) t.join();
+		th.clear();
+		quit = false; open = false; active = 0;
+	}
+	void parallel_for(size_t cnt, const std::function<void(size_t, int)>& f)
+	{
+		if (th.empty() || cnt < 2) { for (size_t i = 0; i < cnt; i++) f(i, 0); return; }
+		{ std::lock_guard<std::mutex> lk(mx); fn = &f; n = cnt; next = 0; gen++; open = true; }
+		cv.notify_all();
+		run(&f, cnt, 0);
+		std::unique_lock<std::mutex> lk(mx);
+		open = false;
+		done_cv.wait(lk, [&] { return active == 0; });
+	}
+	~WorkPool() { for (auto& t : th) if (t.joinable()) t.detach(); }
+};
+WorkPool g_pool;
 size_t g_light_async_puffs = 0;   // puffs in the job last submitted (for the heavy-frame log)
 double g_light_take_ms = 0, g_light_submit_ms = 0;
 size_t g_light_rr = 0;   // round-robin start for the per-frame relighting budget
@@ -886,10 +966,12 @@ uint64_t g_air_packets = 0, g_trails_started = 0;
 // when each aircraft was first reported damaged (model time): a kill long after that is not drawn (wreck.lethal_within_s)
 std::unordered_map<uint64_t, double> g_first_hurt;
 double g_wake_ms = 0;   // this frame's wake displacement (for the perf line)
-void air_packet(const mfx::AirIn& a)
+void air_packet(const mfx::AirIn& a_in)
 {
 	if (!g_icfg_ok) return;
 	g_air_packets++;
+	mfx::AirIn a = a_in;
+	if (g_wprof.ok(a.t)) a.wind = g_wprof.at(a.p.y);   // (the wind at its own height)
 	const mfx::WakeCfg wc(g_icfg);
 	if (wc.on) { g_pairmap.start(); g_wake.update(a, wc); }
 	// prune here too: with no smoke alive the frame's drawing (which also prunes) never runs, and wakes would pile up
@@ -923,9 +1005,11 @@ void air_packet(const mfx::AirIn& a)
 // a flying missile (MFXM1): its motor's smoke, laid only while the motor burns, as strong and in the colour the game
 // gives that motor (missile_smoke.hpp); after burnout what it laid drifts and fades
 uint64_t g_missile_packets = 0;
-void missile_packet(const mfx::MissileIn& m)
+void missile_packet(const mfx::MissileIn& m_in)
 {
 	if (!g_icfg_ok) return;
+	mfx::MissileIn m = m_in;
+	if (g_wprof.ok(m.t)) m.wind = g_wprof.at(m.p.y);   // (the wind at its own height, not the hook's once-a-second sample)
 	g_missile_packets++;
 	{   // a launch from the ground: its cloud (once per missile, from its first packet with the terrain round its launcher)
 		static std::unordered_map<uint64_t, double> launched;   // missile id -> its launch time
@@ -933,19 +1017,34 @@ void missile_packet(const mfx::MissileIn& m)
 		const double t_launch = m.t - m.flight;
 		auto it = launched.find(m.id);
 		const bool fresh = it == launched.end() || std::fabs(it->second - t_launch) > 1.0;   // (ids come back after a restart)
-		if (lc.on && fresh && m.flight >= 0 && m.flight < 2.0 && m.ground.known()) {
+		// (only once it moves: a packet from before the missile has any speed has no direction - such launches were drawn
+		// straight up, 90 deg, a ring round the launcher instead of a cloud thrown back along a low launch; the next packet
+		// comes a frame or two later)
+		// (from its motor's ignition, the project lead 2026-12-18: "make it so that our smoke effect only starts when the
+		// motor ignites. the s-300 family kicks the missile out of the tube pneumatically so it's fully out of the tube when
+		// the motor ignites": the game's data gives the first burn's start - an ejected missile's cloud starts there, from
+		// where its nozzle was then, a fifth of a second after it so its acceleration can be measured)
+		const double ign = !m.mo.known ? 0.0 : (m.mo.b1 > m.mo.b0 ? m.mo.b0 : (m.mo.s1 > m.mo.s0 ? m.mo.s0 : 0.0));
+		static std::unordered_map<uint64_t, double> pre_sp;   // missile id -> its speed before ignition (the ejection)
+		if (ign > 0 && m.flight >= 0 && m.flight < ign) { pre_sp[m.id] = mfx::len(m.v); if (pre_sp.size() > 4096) pre_sp.clear(); }
+		const double f_need = ign > 0 ? ign + 0.2 : 0.0;
+		if (lc.on && fresh && m.flight >= f_need && m.flight < ign + 2.0 && m.ground.known() && mfx::len(m.v) >= 5.0) {
 			launched[m.id] = t_launch;
 			if (launched.size() > 4096) launched.clear();
 			const double sp = mfx::len(m.v);
-			const mfx::V3 u = sp > 1.0 ? m.v / sp : mfx::V3(0, 1, 0);
+			auto ps = pre_sp.find(m.id);
+			const double v_i = ign > 0 && ps != pre_sp.end() ? std::min(ps->second, sp) : 0.0;   // its speed at ignition
+			const double dt = m.flight - ign;   // since ignition (since launch with no delay)
+			const mfx::V3 u = mfx::len(m.fwd) > 0.5 ? m.fwd : (sp > 1.0 ? m.v / sp : mfx::V3(0, 1, 0));   // (its body's axis when sent: the launcher's)
 			mfx::LaunchCloud C;
 			C.id = m.id; C.seed = m.id * 0x9E3779B97F4A7C15ull ^ uint64_t(std::llround(t_launch * 1000.0));
-			C.t0 = t_launch;
-			C.acc = std::clamp(sp / std::max(m.flight, 0.05), 20.0, 400.0);
-			// the nozzle at launch: back down the launch line from where it is now
+			C.t0 = t_launch + ign;
+			C.acc = std::clamp((sp - v_i) / std::max(dt, 0.05), 20.0, 400.0);
+			// the nozzle at ignition: back down the line from where it is now
 			const double xb = m.mo.known ? m.mo.xback : 1.5;
-			C.p0 = m.p - u * (0.5 * C.acc * m.flight * m.flight + xb);
+			C.p0 = m.p - u * (v_i * dt + 0.5 * C.acc * dt * dt + xb);
 			C.u = u; C.wind = m.wind; C.ground = m.ground;
+			if (g_wprof.ok(m.t)) C.wind = g_wprof.at(C.gy(C.p0.x, C.p0.z) + 10.0);   // (the surface wind at the site)
 			C.k = lc.size_k(m.mo.known ? m.mo.dia : 0.0);
 			const double agl = C.p0.y - C.gy(C.p0.x, C.p0.z);
 			if (agl < lc.near_m) {
@@ -955,8 +1054,8 @@ void missile_packet(const mfx::MissileIn& m)
 				sh.id = ++g_shot_ids;
 				sh.sim.life_max = C.end_t(lc.scaled(C.k)) - C.t0;
 				g_shots.push_back(std::move(sh));
-				logf("launch cloud: %s (id %llu) from %.1f m above the ground, launched %.0f deg up, %.0f m/s^2, size x%.2f (%.3f m across)", m.name.c_str(), (unsigned long long)m.id, agl,
-				     std::asin(std::clamp(u.y, -1.0, 1.0)) * 57.2958, C.acc, C.k, m.mo.known ? m.mo.dia : 0.0);
+				logf("launch cloud: %s (id %llu) from %.1f m above the ground, launched %.0f deg up, %.0f m/s^2, size x%.2f (%.3f m across); motor lit %.2f s after launch at %.0f m/s",
+				     m.name.c_str(), (unsigned long long)m.id, agl, std::asin(std::clamp(u.y, -1.0, 1.0)) * 57.2958, C.acc, C.k, m.mo.known ? m.mo.dia : 0.0, ign, v_i);
 			}
 		}
 	}
@@ -980,8 +1079,8 @@ void missile_packet(const mfx::MissileIn& m)
 		sh.id = ++g_shot_ids;
 		g_shots.push_back(std::move(sh));
 		tr = &g_shots.back();
-		logf("motor smoke: %s (id %llu) %.1f s after launch: %s, opacity %.2f%s", m.name.c_str(), (unsigned long long)m.id, m.flight, ms.why, ms.op,
-		     m.mo.known ? "" : " (not in the game's data)");
+		logf("motor smoke: %s (id %llu) %.1f s after launch: %s, opacity %.2f%s; %s", m.name.c_str(), (unsigned long long)m.id, m.flight, ms.why, ms.op,
+		     m.mo.known ? "" : " (not in the game's data)", mfx::len(m.fwd) > 0.5 ? "along its body" : "along its flight path (no body axis sent)");
 		fx_want(m.t - m.flight, FX_LAUNCH, m.name.c_str(), m.id);   // the game's own smoke for it is left out
 	}
 	if (ms.op > 0) fx_extend(m.id, m.t + 0.3);   // (and every piece of it the game starts while we lay ours)
@@ -990,6 +1089,28 @@ void missile_packet(const mfx::MissileIn& m)
 	launch_view_packet(m, &T, ms.op > 0);
 	mfx::missile_feed(T, m, mc, dc);
 	tr->sim.life_max = T.done_t(dc) - tr->t0;
+}
+
+// one launch site's clouds (launch_cloud.site; launch_cloud.hpp LaunchCfg): each cloud's share of its puffs this frame,
+// from the newer clouds launched near it - worked out from their launch times alone (the same at any frame rate)
+void launch_site_keep()
+{
+	const mfx::LaunchCfg lc(g_icfg);
+	std::vector<mfx::LaunchCloud*> L;
+	for (auto& s : g_shots) if (s.launch) L.push_back(s.launch.get());
+	std::vector<double> newer;
+	for (auto* A : L) {
+		A->keep = 1.0;
+		if (!lc.site_on || L.size() <= size_t(lc.site_full)) continue;
+		newer.clear();
+		for (auto* B : L) if (B != A && B->t0 > A->t0 && mfx::len(mfx::V3(B->p0.x - A->p0.x, 0, B->p0.z - A->p0.z)) <= lc.site_m) newer.push_back(B->t0);
+		if (newer.size() < size_t(lc.site_full)) continue;
+		std::sort(newer.begin(), newer.end());
+		double f = 1.0;
+		for (size_t j = size_t(lc.site_full) - 1; j < newer.size(); j++)
+			f *= 1.0 - (1.0 - lc.site_keep) * mfx::smooth01(newer[j], newer[j] + lc.site_fade_s, g_cam.t);
+		A->keep = f;
+	}
 }
 
 uint64_t g_kills = 0;
@@ -2172,10 +2293,17 @@ bool g_cur_indexed = false;
 int g_draw_stage_used = 0;
 uint64_t g_hdr_ok_frame = 0;   // last frame drawn into DCS's HDR scene
 // cloud occlusion probes (defined with the dispatch hook, below)
-struct ProbeRec { uint64_t id; int x, y; float raw; };
+// a probe's reading is kept per (burst id, seg): seg 0 = a burst's own probe, else a point along a trail (trail_occlusion.hpp)
+using ProbeKey = std::pair<uint64_t, uint64_t>;
+struct ProbeKeyHash { size_t operator()(const ProbeKey& k) const { return size_t(k.first * 0x9E3779B97F4A7C15ull ^ (k.second + 0x632BE59BD9B4E019ull) * 0xBF58476D1CE4E5B9ull); } };
+struct ProbeRec { ProbeKey key; int x, y; float raw; };
 extern std::vector<ProbeRec> g_probe_next;
-extern std::unordered_map<uint64_t, float> g_shot_T;
-extern std::unordered_map<uint64_t, double> g_shot_T_at;
+extern std::unordered_map<ProbeKey, float, ProbeKeyHash> g_shot_T;
+extern std::unordered_map<ProbeKey, double, ProbeKeyHash> g_shot_T_at;
+std::unordered_map<ProbeKey, float, ProbeKeyHash> g_probe_dist, g_probe_alt;   // each probe's distance from the camera and altitude when last placed (m; status)
+double g_probe_cam_alt = 0;
+std::string g_trail_occl_dbg;   // per trail this frame: its points, the readings applied, the lowest (status)
+extern const int PROBE_MAX;
 bool cloud_occlusion_wanted();
 
 // cloud shadow on the smoke (the project lead 2026-12-02: "the smoke isn't shadowed by clouds ... 3 bursts in different
@@ -2184,19 +2312,41 @@ bool cloud_occlusion_wanted();
 // without waiting.
 struct ShadeFrac { float x, y, z; };
 struct ShadeRead { ID3D11Buffer* cb6 = nullptr; UINT cb6_size = 0; ID3D11Buffer* cb = nullptr; UINT cb_size = 0; ID3D11Texture3D* tx = nullptr; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
-                   uint64_t frame = 0; bool pending = false, has_tex = false; std::vector<uint64_t> ids; std::vector<ShadeFrac> frac; };
+                   uint64_t frame = 0; bool pending = false, has_tex = false; std::vector<ProbeKey> ids; std::vector<ShadeFrac> frac; };
 ShadeRead g_sh[4];
 int g_sh_i = 0;
 // the game's atmosphere for this frame: haze coefficients, fog layer, whether its cloud shadow is on
 struct AtmNow { bool ok = false; double bR[3] = {}, HR = 0, bMs[3] = {}, HM = 0, bMe[3] = {}, g = 0, fog_dens = 0, fog_sig = 0, fog_vis_km = 0, fog_layer = 0, vol_shadow = 0; uint64_t frame = 0; } g_atm;
 const UINT ATM_SLOT = 6, ATM_SIZE_MIN = 304;
 struct ShadeVol { bool ok = false; double origin[3] = {}, scale[3] = {}, off[3] = {}; uint64_t frame = 0; } g_shvol;
-std::unordered_map<uint64_t, float> g_shot_sun;      // burst id -> share of the sun that reaches it (1 = no cloud in the way)
-std::unordered_map<uint64_t, double> g_shot_sun_at;  // when its last reading came in (s)
+// (burst id, seg) -> share of the sun that reaches it (1 = no cloud in the way); seg as the cloud occlusion probes'
+// (0 = a burst's centre, else a point along a trail: the same points)
+std::unordered_map<ProbeKey, float, ProbeKeyHash> g_shot_sun;
+std::unordered_map<ProbeKey, double, ProbeKeyHash> g_shot_sun_at;  // when its last reading came in (s)
 uint64_t g_shade_reads = 0;
-const int SHADE_MAX = 16;
+const int SHADE_MAX = 64;
 const UINT SHADE_VIEW_SLOT = 7, SHADE_TEX_SLOT = 91, SHADE_OFF_ORIGIN = 1552, SHADE_OFF_CAM = 1568, SHADE_OFF_SCALE = 1712, SHADE_OFF_OFFSET = 1728;
-void shade_set(uint64_t id, double v, double now_s, double tau)
+// the clouds' shadow volume, kept from the game's own scene draws this frame: our draw point after its transparent
+// effects (hdr_after_effects) comes after the draws that have it bound, so reading it there found nothing and every
+// burst and trail was lit as in full sun (the project lead 2026-12-18, a capture: trails bright white under a cloud)
+ID3D11ShaderResourceView* g_shade_srv = nullptr;
+uint64_t g_shade_srv_frame = ~0ull;
+void shade_srv_keep(ID3D11DeviceContext* ctx)
+{
+	if (g_shade_srv_frame == g_frame) return;
+	ID3D11ShaderResourceView* v = nullptr;
+	ctx->PSGetShaderResources(SHADE_TEX_SLOT, 1, &v);
+	if (!v) return;
+	ID3D11Resource* r = nullptr;
+	v->GetResource(&r);
+	D3D11_RESOURCE_DIMENSION dm = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+	if (r) { r->GetType(&dm); r->Release(); }
+	if (dm != D3D11_RESOURCE_DIMENSION_TEXTURE3D) { v->Release(); return; }
+	if (g_shade_srv) g_shade_srv->Release();
+	g_shade_srv = v;   // (our reference, held until the next one)
+	g_shade_srv_frame = g_frame;
+}
+void shade_set(const ProbeKey& id, double v, double now_s, double tau)
 {
 	auto it = g_shot_sun.find(id);
 	auto at = g_shot_sun_at.find(id);
@@ -2204,7 +2354,7 @@ void shade_set(uint64_t id, double v, double now_s, double tau)
 	else it->second = float(std::clamp(mfx::ease_over_time(it->second, v, now_s - at->second, tau), 0.0, 1.0));
 	g_shot_sun_at[id] = now_s;
 }
-void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<uint64_t, mfx::V3>>& centres)
+void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<ProbeKey, mfx::V3>>& centres)
 {
 	LARGE_INTEGER qn; QueryPerformanceCounter(&qn);
 	const double now_s = g_qpf.QuadPart ? double(qn.QuadPart) / double(g_qpf.QuadPart) : 0.0;
@@ -2290,7 +2440,10 @@ void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<uint
 	b7->Release();
 	rb.ids.clear(); rb.frac.clear(); rb.has_tex = false;
 	ID3D11ShaderResourceView* v = nullptr;
-	if (g_shvol.ok && !centres.empty() && g_atm.ok && g_atm.vol_shadow > 0.5) ctx->PSGetShaderResources(SHADE_TEX_SLOT, 1, &v);
+	if (g_shvol.ok && !centres.empty() && g_atm.ok && g_atm.vol_shadow > 0.5) {
+		ctx->PSGetShaderResources(SHADE_TEX_SLOT, 1, &v);
+		if (!v && g_shade_srv && g_shade_srv_frame == g_frame) { v = g_shade_srv; v->AddRef(); }   // (not bound here: the scene's)
+	}
 	if (v) {
 		ID3D11Resource* r = nullptr;
 		v->GetResource(&r);
@@ -2331,6 +2484,74 @@ void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<uint
 	}
 	rb.frame = g_frame; rb.pending = true;
 	g_sh_i = (g_sh_i + 1) % 4;
+}
+// the shape budget for pile-ups (the project lead 2026-12-18: "do 1 and 2"; several B-1B wrecks at once: 3-4k tubes and
+// 8k puffs, 2.8 million tile entries, every tile at the 4096 cap - 8-14 fps, and shapes silently dropped). When last
+// frame's puff entries (each puff times the tiles it covers) are over shape_budget.max_puff_entries, a share of the
+// smoke puffs is left out: each by a fixed draw from its own stable key (the same puffs every frame), faded over a band
+// so none pops, and the ones kept carry the left-outs' density (average thickness kept). The share eases down fast
+// and back up slowly, as the launch site's clouds do. Glowing puffs (fire) are never thinned; tubes (trails) not yet.
+size_t g_whole_tubes = 0, g_whole_blobs = 0;   // shapes over the whole screen last frame (status)
+bool g_half = false;            // our smoke drawn at half size (half_res, impacts_frame)
+double g_order_lo = 0, g_order_hi = 0, g_order_t = -1.0;   // smoke in depth order: the bins' log-distance scale (eased)
+bool g_order_on = false;
+size_t g_imp_tiles_total = 0;   // tiles in last frame's grid
+double g_keep = 1.0, g_keep_target = 1.0;          // the share of smoke puffs kept (eased) and what last frame wanted
+size_t g_budget_blob_entries = 0, g_budget_tube_entries = 0, g_budget_thinned_last = 0;
+std::atomic<size_t> g_budget_thinned{0};   // (counted on the workers)
+double g_budget_t = -1.0;
+struct ShapeBudgetCfg {
+	bool on = true; double max_puff_entries = 600000, min_keep = 0.35, band = 0.15, down_s = 0.3, up_s = 2.0;
+	explicit ShapeBudgetCfg(const mfx::Json& j)
+	{
+		const mfx::Json& b = j["shape_budget"];
+		if (b.type != mfx::Json::Obj) return;
+		on = b["enabled"].type == mfx::Json::Null || b["enabled"].b;
+		max_puff_entries = std::max(1000.0, b["max_puff_entries"].d(max_puff_entries));
+		min_keep = std::clamp(b["min_keep"].d(min_keep), 0.05, 1.0);
+		band = std::clamp(b["band"].d(band), 0.01, 0.5);
+		down_s = std::max(b["down_s"].d(down_s), 0.01); up_s = std::max(b["up_s"].d(up_s), 0.01);
+	}
+};
+// after binning: what the next frame should keep (the entries were counted with this frame's share)
+void shape_budget_measured(size_t blob_entries, size_t tube_entries, const mfx::CamView&)
+{
+	const ShapeBudgetCfg c(g_icfg);
+	g_budget_blob_entries = blob_entries; g_budget_tube_entries = tube_entries;
+	g_budget_thinned_last = g_budget_thinned.exchange(0);
+	if (!c.on) { g_keep = g_keep_target = 1.0; return; }
+	const double full = double(blob_entries) / std::max(g_keep, 1e-3);   // what all the puffs would have cost
+	g_keep_target = full > c.max_puff_entries ? std::clamp(c.max_puff_entries / full, c.min_keep, 1.0) : 1.0;
+	const double t = g_cam.t, dt = g_budget_t < 0 ? 0.0 : std::clamp(t - g_budget_t, 0.0, 0.5);
+	g_budget_t = t;
+	const double tau = g_keep_target < g_keep ? c.down_s : c.up_s;
+	g_keep += (g_keep_target - g_keep) * (1.0 - std::exp(-dt / tau));
+	if (g_keep > 0.999) g_keep = 1.0;
+}
+// a shot's smoke puffs thinned to this frame's share (before they join the frame)
+void shape_budget_thin(mfx::Prims& P, uint64_t shot_id)
+{
+	if (g_keep >= 1.0 || P.blobs.empty()) return;
+	const ShapeBudgetCfg c(g_icfg);
+	if (!c.on) return;
+	const double k = g_keep, h = 0.5 * c.band;
+	size_t w = 0;
+	for (size_t i = 0; i < P.blobs.size(); i++) {
+		mfx::Blob& b = P.blobs[i];
+		const bool glows = std::max({b.em.x, b.em.y, b.em.z}) > 1e-4;
+		if (!glows) {
+			uint64_t x = (shot_id * 0x9E3779B97F4A7C15ull) ^ (uint64_t(b.key) * 0xBF58476D1CE4E5B9ull) ^ uint64_t(b.slot);   // (splitmix64)
+			x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 27; x *= 0x94D049BB133111EBull; x ^= x >> 31;
+			const double u = double(x >> 11) * (1.0 / 9007199254740992.0);
+			// kept below k - h, gone above k + h, faded between (the kept share of the band averages one half)
+			const double f = u <= k - h ? 1.0 : (u >= k + h ? 0.0 : 1.0 - mfx::smooth01(k - h, k + h, u));
+			if (f <= 0.0) { g_budget_thinned++; continue; }
+			b.rho *= f / k;   // (the kept carry the density of the left-out)
+		}
+		if (w != i) P.blobs[w] = b;
+		w++;
+	}
+	P.blobs.resize(w);
 }
 bool impacts_frame(int stage)
 {
@@ -2395,10 +2616,28 @@ bool impacts_frame(int stage)
 	if (wake_on) g_wake.prune(g_cam.t, wc);
 	const mfx::PairMap* pm = wake_on ? g_pairmap.get() : nullptr;
 	const double wake_grow = wc.max_disp_m;   // the furthest any smoke is moved
-	static std::vector<const mfx::WakeEl*> wake_scratch;
 	g_wake_ms = 0;
-	for (size_t si = 0; si < nshots; si++) {
+	launch_site_keep();
+	// each trail's points along it (trail_occlusion.hpp), once per frame: its cloud occlusion probes and where the clouds'
+	// shadow on it is read; sun_at: the shadow readings at them that are in (a trail's pieces lit by their own stretch's)
+	std::vector<std::vector<mfx::TrailAnchor>> anch(nshots);
+	std::vector<std::vector<mfx::AnchorT>> sun_at(nshots);
+	const bool occl_want = cloud_occlusion_wanted();
+	const bool trail_shadow = g_icfg["cloud_shadow_trail"].type == mfx::Json::Null || g_icfg["cloud_shadow_trail"].b;
+	const double trail_spacing = g_icfg["cloud_probe_trail_px"].d(40);
+	const int trail_max = std::clamp(int(g_icfg["cloud_probe_trail_max"].d(10)), 1, 32);
+	LARGE_INTEGER qa; QueryPerformanceCounter(&qa);
+	const double anch_now_s = g_qpf.QuadPart ? double(qa.QuadPart) / double(g_qpf.QuadPart) : 0.0;
+	// each shot's shapes on the workers (shots are independent: what they read is not written during this, and each
+	// writes only its own per / vis / anch / sun_at entry, its own trail's probe stride and its own cloud shade)
+	g_pool.start(std::clamp(int(g_icfg["shape_threads"].d(3)), 0, 15));
+	static std::vector<std::vector<const mfx::WakeEl*>> wake_scr;
+	std::vector<double> wake_ms_w(size_t(g_pool.size()) + 1, 0.0);
+	wake_scr.resize(size_t(g_pool.size()) + 1);
+	std::atomic<size_t> offscreen_n{0};
+	const std::function<void(size_t, int)> shot_shapes = [&](size_t si, int wid) {
 		auto& s = g_shots[si];
+		auto& wake_scratch = wake_scr[size_t(wid)];
 		const mfx::Json& cfg = s.classic ? g_icfg_classic : g_icfg;
 		// off-screen shots cost nothing: no primitives, lighting or binning (their colours are kept). A wake can carry
 		// smoke out of its box: where one reaches it, the box grows by that much first
@@ -2414,12 +2653,30 @@ bool impacts_frame(int stage)
 				if (!wake_scratch.empty()) { const mfx::V3 m(wake_grow, wake_grow, wake_grow); lo = lo - m; hi = hi + m; }
 			}
 			double r[4];
-			if (!mfx::screen_rect(cv, (lo + hi) * 0.5 - cv.pos, (hi - lo) * 0.5, r)) { offscreen++; continue; }
+			if (!mfx::screen_rect(cv, (lo + hi) * 0.5 - cv.pos, (hi - lo) * 0.5, r)) { offscreen_n++; return; }
 		}
-		{   // the clouds' shadow on this burst
+		if (s.trail && !s.trail->s.empty() && (occl_want || shade_on))
+		{
+			const mfx::DamageCfg tdc(s.trail->missile ? g_mcfg : g_icfg);
+			anch[si] = mfx::trail_probe_anchors(*s.trail, g_cam.t, tdc, cv, trail_spacing, trail_max);
+			if (occl_want) {   // finer where the cloud's edge is
+				const uint64_t sid = s.id;
+				mfx::trail_refine(*s.trail, g_cam.t, tdc, anch[si], [&](uint64_t seg) { auto it = g_shot_T.find({sid, seg}); return it == g_shot_T.end() ? -1.0 : double(it->second); },
+				                  g_icfg["cloud_probe_edge_jump"].d(0.25), 4, int(g_icfg["cloud_probe_edge_max"].d(12)));
+			}
+		}
+		{   // the clouds' shadow on this burst (a trail: on each stretch of it, at its points; a wreck's fire and pieces
+			// ride the wreck, so a wreck stays lit as one)
 			double sh = 1.0;
-			if (shade_on && g_atm.ok && g_atm.vol_shadow > 0.5) { auto it = g_shot_sun.find(s.id); if (it != g_shot_sun.end()) sh = it->second; }
-			s.sim.sun_shade = 1.0 - shade_k * (1.0 - sh); s.sim.sky_shade = 1.0 - shade_sky * (1.0 - sh);
+			const bool vol = shade_on && g_atm.ok && g_atm.vol_shadow > 0.5;
+			if (vol && trail_shadow && s.trail && !s.wreck)
+				for (auto& a : anch[si]) {
+					auto it = g_shot_sun.find({s.id, a.seg});
+					auto at = g_shot_sun_at.find({s.id, a.seg});
+					if (it != g_shot_sun.end() && at != g_shot_sun_at.end()) sun_at[si].push_back({a.p, double(it->second)});   // (any age, as the probes')
+				}
+			if (vol && sun_at[si].empty()) { auto it = g_shot_sun.find({s.id, 0}); if (it != g_shot_sun.end()) sh = it->second; }
+			s.sim.sun_shade = 1.0 - shade_k * (1.0 - sh); s.sim.sky_shade = 1.0 - shade_sky * (1.0 - sh);   // (1 when each piece has its own)
 		}
 		if (s.launch) {   // a ground launch's cloud
 			per[si] = mfx::Prims{};
@@ -2436,7 +2693,9 @@ bool impacts_frame(int stage)
 					break;
 				}   // dirt, turf, embers thrown by the blast
 		} else
-		per[si] = s.trail ? mfx::trail_primitives(*s.trail, g_cam.t, s.trail->missile ? g_mcfg : g_icfg, s.sim.sun_shade, s.sim.sky_shade) : mfx::primitives(s.sim, g_cam.t - s.t0, cfg, 0);
+		per[si] = s.trail ? mfx::trail_primitives(*s.trail, g_cam.t, s.trail->missile ? g_mcfg : g_icfg, s.sim.sun_shade, s.sim.sky_shade,
+		                                          mfx::TrailShade{sun_at[si].empty() ? nullptr : &sun_at[si], shade_k, shade_sky})
+		                  : mfx::primitives(s.sim, g_cam.t - s.t0, cfg, 0);
 		if (s.trail && s.trail->missile) mfx::motor_light(*s.trail, g_cam.t, mfx::MotorSmokeCfg(g_icfg), mfx::DamageCfg(g_mcfg), per[si]);   // the burning motor lighting its smoke
 
 		// aircraft wakes move a wreck's trail of smoke and fire (wing-tip vortices, rotor downwash) - other aircraft's,
@@ -2446,7 +2705,7 @@ bool impacts_frame(int stage)
 			QueryPerformanceCounter(&w0);
 			g_wake.displace(per[si], g_cam.t, wc, *pm, wake_scratch, s.wreck ? uint64_t(s.wreck->id) : 0);
 			QueryPerformanceCounter(&w1);
-			g_wake_ms += 1000.0 * double(w1.QuadPart - w0.QuadPart) / double(g_qpf.QuadPart);
+			wake_ms_w[size_t(wid)] += 1000.0 * double(w1.QuadPart - w0.QuadPart) / double(g_qpf.QuadPart);
 		}
 		if (s.wreck && s.body == 0) {   // the fuel fireball riding the wreck
 			mfx::Light fl(g_icfg);
@@ -2466,7 +2725,10 @@ bool impacts_frame(int stage)
 			mfx::fire_light(per[si], kcf.fire_light_k);   // the fire lighting the smoke round it
 		}
 		vis[si] = 1;
-	}
+	};
+	g_pool.parallel_for(nshots, shot_shapes);
+	offscreen += offscreen_n.load();
+	for (double w : wake_ms_w) g_wake_ms += w;
 	if ((shade_on || haze_on) && (stage == 3 || stage == 4) && g_last_queue) {
 		std::vector<std::pair<uint64_t, mfx::V3>> centres;
 		for (size_t si = 0; si < nshots; si++) {
@@ -2504,7 +2766,19 @@ bool impacts_frame(int stage)
 				break;
 			}
 		}
-		cloud_shade_tick(reinterpret_cast<ID3D11DeviceContext*>(g_last_queue->get_immediate_command_list()->get_native()), centres);
+		std::vector<std::pair<ProbeKey, mfx::V3>> shade_pts, shade_trail;
+		for (auto& [id, c] : centres) {
+			bool along = false;
+			for (size_t si = 0; si < nshots; si++)
+				if (g_shots[si].id == id) { along = trail_shadow && g_shots[si].trail && !g_shots[si].wreck && !anch[si].empty(); if (along) for (auto& a : anch[si]) shade_trail.push_back({{id, a.seg}, a.p}); break; }
+			if (!along) shade_pts.push_back({{id, 0}, c});
+		}
+		if (!shade_trail.empty() && shade_pts.size() < size_t(SHADE_MAX)) {   // (thinned evenly when they do not all fit)
+			const size_t room = size_t(SHADE_MAX) - shade_pts.size(), step = (shade_trail.size() + room - 1) / room;
+			const size_t off = size_t(g_frame / uint64_t(std::max(1, int(g_icfg["cloud_shadow_every"].d(6))))) % step;   // (in turn, as the probes)
+			for (size_t i = off; i < shade_trail.size() && shade_pts.size() < size_t(SHADE_MAX); i += step) shade_pts.push_back(shade_trail[i]);
+		}
+		cloud_shade_tick(reinterpret_cast<ID3D11DeviceContext*>(g_last_queue->get_immediate_command_list()->get_native()), shade_pts);
 	}
 	if (g_shot_haze.size() > 64) {   // drop bursts that are gone
 		for (auto it = g_shot_haze.begin(); it != g_shot_haze.end();) {
@@ -2514,11 +2788,13 @@ bool impacts_frame(int stage)
 		}
 	}
 	if (!shade_on) { g_shot_sun.clear(); g_shot_sun_at.clear(); }
-	else if (g_shot_sun.size() > 64) {   // drop bursts that are gone
+	else if (g_shot_sun.size() > 96) {   // drop the readings of bursts that are gone, and of trail points not read for a while
 		for (auto it = g_shot_sun.begin(); it != g_shot_sun.end();) {
 			bool live = false;
-			for (auto& sh : g_shots) live |= sh.id == it->first;
-			if (!live) g_shot_sun_at.erase(it->first);
+			for (auto& sh : g_shots) live |= sh.id == it->first.first;
+			auto at = g_shot_sun_at.find(it->first);
+			if (live && it->first.second != 0 && (at == g_shot_sun_at.end() || anch_now_s - at->second > 10.0)) live = false;
+			if (!live && at != g_shot_sun_at.end()) g_shot_sun_at.erase(at);
 			it = live ? std::next(it) : g_shot_sun.erase(it);
 		}
 	}
@@ -2543,6 +2819,10 @@ bool impacts_frame(int stage)
 	g_light_take_ms = 1000.0 * double(q1.QuadPart - q0.QuadPart) / double(g_qpf.QuadPart);
 	std::vector<LightItem> job;
 	size_t queued = 0;
+	// in turn: which shots go to the lighting worker (the round-robin and its budget); then each shot's own lighting here
+	// - a new burst all of it, else its puffs without a colour yet - and its colours, on the shape workers
+	std::vector<mfx::Light> light_of(nshots, light_new);
+	std::vector<char> light_new_shot(nshots, 0);
 	for (size_t k = 0; k < nshots; k++) {
 		const size_t si = (g_light_rr + k) % nshots;
 		if (!vis[si]) continue;
@@ -2550,19 +2830,11 @@ bool impacts_frame(int stage)
 		auto& P = per[si];
 		mfx::Light light = s.classic ? light_classic : (s.trail && s.trail->missile ? light_missile : light_new);   // (a missile's motor smoke: its own)
 		light.shade(s.sim.sun_shade, s.sim.sky_shade);   // under a cloud
-		if (s.lit_frame == 0) {   // a new burst: lit now, so it never shows unlit
-			mfx::light_blobs(P.blobs, light, 1, 0, &P.occ);
-			for (auto& b : P.blobs) store(s, b.slot, b.col);
+		light_of[si] = light;
+		if (s.lit_frame == 0) {   // a new burst: lit now (below), so it never shows unlit
+			light_new_shot[si] = 1;
 			s.lit_frame = g_frame;
-			spent += P.blobs.size();
 		} else {
-			std::vector<mfx::Blob> fresh;   // puffs without a colour yet (normally none: slots are stable)
-			for (auto& b : P.blobs) if (b.slot >= s.slot_ok.size() || !s.slot_ok[b.slot]) fresh.push_back(b);
-			if (!fresh.empty()) {
-				mfx::light_blobs(fresh, light, 1, 0, &P.occ);
-				for (auto& b : fresh) store(s, b.slot, b.col);
-				spent += fresh.size();
-			}
 			const double age = g_cam.t - s.t0;
 			const uint64_t every = age < 2.0 ? 4 : (age < 10.0 ? 8 : 16);
 			if (worker_free && g_frame - s.lit_frame >= every && (queued == 0 || queued + P.blobs.size() <= budget)) {
@@ -2571,8 +2843,32 @@ bool impacts_frame(int stage)
 				s.lit_frame = g_frame;
 			}
 		}
-		for (auto& b : P.blobs) if (b.slot < s.slot_ok.size() && s.slot_ok[b.slot]) b.col = s.slot_col[b.slot];
 	}
+	std::atomic<size_t> spent_n{0};
+	const std::function<void(size_t, int)> shot_light = [&](size_t si, int) {
+		if (!vis[si]) return;
+		auto& s = g_shots[si];
+		auto& P = per[si];
+		if (light_new_shot[si]) {
+			mfx::light_blobs(P.blobs, light_of[si], 1, 0, &P.occ);
+			for (auto& b : P.blobs) store(s, b.slot, b.col);
+			spent_n += P.blobs.size();
+		} else {
+			// puffs without a colour yet (normally none: slots are stable). Not those with no slot at all: their colour
+			// here could never be kept (store and the copy below go by slot), so they keep the one they were made with -
+			// yet ~250 of them were lit every frame for nothing, each shadowing the others (1.4 ms, measured 2026-12-18)
+			std::vector<mfx::Blob> fresh;
+			for (auto& b : P.blobs) if (b.slot != 0xffffffffu && (b.slot >= s.slot_ok.size() || !s.slot_ok[b.slot])) fresh.push_back(b);
+			if (!fresh.empty()) {
+				mfx::light_blobs(fresh, light_of[si], 1, 0, &P.occ);
+				for (auto& b : fresh) store(s, b.slot, b.col);
+				spent_n += fresh.size();
+			}
+		}
+		for (auto& b : P.blobs) if (b.slot < s.slot_ok.size() && s.slot_ok[b.slot]) b.col = s.slot_col[b.slot];
+	};
+	g_pool.parallel_for(nshots, shot_light);
+	spent += spent_n.load();
 	if (!job.empty()) {
 		g_light_async_puffs = queued;
 		QueryPerformanceCounter(&q0);
@@ -2585,32 +2881,61 @@ bool impacts_frame(int stage)
 	if (nshots) g_light_rr = (g_light_rr + 1) % nshots;
 	LARGE_INTEGER tl; QueryPerformanceCounter(&tl);
 	// cloud occlusion: each burst's probe for the next frame (at its smoke's density-weighted centre), and its smoke dimmed
-	// by the cloud in front of it (opacity scaled by about T: density by -ln(1 - T (1 - e^-k)) / k, glow by T)
+	// by the cloud in front of it (opacity scaled by about T: density by -ln(1 - T (1 - e^-k)) / k, glow by T). A trail
+	// gets probes at points along it instead, and each piece of it is dimmed by its own stretch's (trail_occlusion.hpp)
 	const bool occl_on = cloud_occlusion_wanted();
-	std::vector<ProbeRec> probes_next;
+	std::vector<ProbeRec> probes_next, probes_trail;
+	LARGE_INTEGER qo; QueryPerformanceCounter(&qo);
+	const double occl_now_s = g_qpf.QuadPart ? double(qo.QuadPart) / double(g_qpf.QuadPart) : 0.0;
+	const int probe_sz = int(g_icfg["cloud_probe_px"].d(8));
+	auto probe_at = [&](const mfx::V3& p, const ProbeKey& key, std::vector<ProbeRec>& to) {
+		double sx, sy, z;
+		if (!mfx::screen_of(cv, p, sx, sy, z)) return;
+		const int al = 4;   // on a 4 px grid
+		const int px = int(std::floor((sx - probe_sz * 0.5) / al)) * al, py = int(std::floor((sy - probe_sz * 0.5) / al)) * al;
+		if (px >= 0 && py >= 0 && px + probe_sz <= cv.W && py + probe_sz <= cv.H) { to.push_back({key, px, py, float(cv.near_m / z)}); g_probe_dist[key] = float(mfx::len(p - cv.pos)); g_probe_alt[key] = float(p.y); g_probe_cam_alt = cv.pos.y; }
+	};
+	const bool trail_occl = g_icfg["cloud_probe_trail"].type == mfx::Json::Null || g_icfg["cloud_probe_trail"].b;
+	std::string trail_dbg;
+	for (size_t si = 0; si < nshots; si++)
+		if (g_shots[si].trail && !vis[si]) { char t[64]; std::snprintf(t, sizeof t, " #%llu:offscreen", (unsigned long long)g_shots[si].id); trail_dbg += t; }
+	// in three passes: here, in turn, what touches the shared lists (probes, readings, the status text); then each shot's
+	// own shapes dimmed by the cloud, hazed and thinned, on the workers; then all joined in order
+	std::vector<std::vector<mfx::AnchorT>> occl_A(nshots);
+	std::vector<char> occl_trail(nshots, 0);
+	std::vector<double> occl_T(nshots, -1.0);
+	std::vector<mfx::Haze> haze_of(nshots);
 	for (size_t si = 0; si < nshots; si++) {
 		if (!vis[si]) continue;
 		if (occl_on) {
-			mfx::V3 c(0, 0, 0);
-			double w = 0;
-			for (auto& b : per[si].blobs) { c = c + b.c * b.rho; w += b.rho; }
-			if (w > 0) {
-				const mfx::V3 d = c * (1.0 / w) - cv.pos;
-				const double z = mfx::dot(d, cv.fwd);
-				if (z > 1.0) {
-					const double sx = cv.W * 0.5 + mfx::dot(d, cv.right) / z * (cv.W * 0.5 / cv.tan_h);
-					const double sy = cv.H * 0.5 - mfx::dot(d, cv.up) / z * (cv.H * 0.5 / cv.tan_v);
-					const int sz = int(g_icfg["cloud_probe_px"].d(8)), al = 4;   // on a 4 px grid
-					const int px = int(std::floor((sx - sz * 0.5) / al)) * al, py = int(std::floor((sy - sz * 0.5) / al)) * al;
-					if (px >= 0 && py >= 0 && px + sz <= cv.W && py + sz <= cv.H) probes_next.push_back({g_shots[si].id, px, py, float(cv.near_m / z)});
+			const uint64_t id = g_shots[si].id;
+			if (trail_occl && g_shots[si].trail && !g_shots[si].trail->s.empty()) {
+				const auto& anchors = anch[si];
+				std::vector<mfx::AnchorT> A;
+				for (auto& a : anchors) {
+					probe_at(a.p, {id, a.seg}, probes_trail);
+					auto it = g_shot_T.find({id, a.seg});
+					auto at = g_shot_T_at.find({id, a.seg});
+					// (any reading, however old: a point not read for a while keeps its last; dropping old ones left a trail
+					// with none, drawn as if no cloud were there - the project lead 2026-12-18: "disappear into the cloud,
+					// then POP back into existence momentarily later")
+					if (it != g_shot_T.end() && at != g_shot_T_at.end()) A.push_back({a.p, double(it->second)});
 				}
-			}
-			auto it = g_shot_T.find(g_shots[si].id);
-			if (it != g_shot_T.end() && it->second < 0.999f) {
-				const double T = std::clamp(double(it->second), 0.0, 1.0), k = 2.0;
-				const double rs = T <= 0 ? 0.0 : -std::log(1.0 - T * (1.0 - std::exp(-k))) / k;
-				for (auto& t : per[si].tubes) { t.rho *= rs; t.em = t.em * T; }
-				for (auto& b : per[si].blobs) { b.rho *= rs; b.em = b.em * T; }
+				occl_trail[si] = 1;
+				{
+					double lo = 1.0; for (auto& a : A) lo = std::min(lo, a.T);
+					char t[96]; std::snprintf(t, sizeof t, " #%llu:%zu pts,%zu read,min %.2f,%s,%zu tubes", (unsigned long long)id, anchors.size(), A.size(), lo,
+					                          g_shots[si].trail->ended ? "ended" : "live", per[si].tubes.size());
+					trail_dbg += t;
+				}
+				occl_A[si] = std::move(A);
+			} else {
+				mfx::V3 c(0, 0, 0);
+				double w = 0;
+				for (auto& b : per[si].blobs) { c = c + b.c * b.rho; w += b.rho; }
+				if (w > 0) probe_at(c * (1.0 / w), {id, 0}, probes_next);
+				auto it = g_shot_T.find({id, 0});
+				if (it != g_shot_T.end() && it->second < 0.999f) occl_T[si] = std::clamp(double(it->second), 0.0, 1.0);
 			}
 		}
 		{   // haze between the camera and each piece of smoke
@@ -2618,30 +2943,106 @@ bool impacts_frame(int stage)
 			if (hz.on) {
 				auto hit = g_shot_haze.find(g_shots[si].id);
 				if (hit != g_shot_haze.end()) { hz.measured = true; hz.I_hdr = hit->second; }
-				for (auto& t : per[si].tubes) hz.apply((t.a + t.b) * 0.5, t.col, t.em);
-				for (auto& b : per[si].blobs) hz.apply(b.c, b.col, b.em);
 				if (!per[si].blobs.empty()) {
 					const mfx::V3 Tc = hz.trans(per[si].blobs[0].c), d = per[si].blobs[0].c - hz.cam;
 					char t[160]; std::snprintf(t, sizeof t, " #%llu: %.0f m away, alt %.0f (cam %.0f), T %.2f/%.2f/%.2f, exposure %.2f;", (unsigned long long)g_shots[si].id, mfx::len(d), per[si].blobs[0].c.y, hz.cam.y, Tc.x, Tc.y, Tc.z, hz.exposure);
 					g_haze_dbg += t;
 				}
 			}
+			haze_of[si] = hz;
 		}
-		mfx::merge(all, per[si]);   // the shapes and the frame's billow noise / layering settings
 	}
+	const std::function<void(size_t, int)> shot_dim = [&](size_t si, int) {
+		if (!vis[si]) return;
+		if (occl_trail[si]) mfx::trail_dim(per[si], occl_A[si]);
+		else if (occl_T[si] >= 0) {
+			const double T = occl_T[si], rs = mfx::cloud_rho_scale(T);
+			for (auto& t : per[si].tubes) { t.rho *= rs; t.em = t.em * T; }
+			for (auto& b : per[si].blobs) { b.rho *= rs; b.em = b.em * T; }
+		}
+		const mfx::Haze& hz = haze_of[si];   // haze between the camera and each piece of smoke
+		if (hz.on) {
+			for (auto& t : per[si].tubes) hz.apply((t.a + t.b) * 0.5, t.col, t.em);
+			for (auto& b : per[si].blobs) hz.apply(b.c, b.col, b.em);
+		}
+		shape_budget_thin(per[si], g_shots[si].id);   // (after the probes and haze: they read the whole cloud)
+	};
+	g_pool.parallel_for(nshots, shot_dim);
+	for (size_t si = 0; si < nshots; si++) if (vis[si]) mfx::merge(all, per[si]);   // the shapes and the frame's billow noise / layering settings
+	// the probe budget: bursts first, then the trails' points (when they do not all fit, every other one is left out, as
+	// evenly along each trail as a plain thinning gets)
+	if (int(probes_next.size()) < PROBE_MAX && !probes_trail.empty()) {
+		// the points read longest ago first (none yet: first of all), so every point is read in turn - points went 20 .. 55 s
+		// without a new reading when they shared the budget by a fixed pattern
+		auto age = [&](const ProbeRec& r) { auto at = g_shot_T_at.find(r.key); return at == g_shot_T_at.end() ? 1e30 : occl_now_s - at->second; };
+		std::stable_sort(probes_trail.begin(), probes_trail.end(), [&](const ProbeRec& a, const ProbeRec& b) { return age(a) > age(b); });
+		for (size_t i = 0; i < probes_trail.size() && probes_next.size() < size_t(PROBE_MAX); i++) probes_next.push_back(probes_trail[i]);
+	}
+	if (int(probes_next.size()) > PROBE_MAX) probes_next.resize(PROBE_MAX);
 	g_probe_next.swap(probes_next);
-	if (!occl_on) { g_shot_T.clear(); g_shot_T_at.clear(); }
-	else if (g_shot_T.size() > 64) {   // drop bursts that are gone
+	if (occl_on) g_trail_occl_dbg = trail_dbg; else g_trail_occl_dbg = " (occlusion off this frame)";
+	// (never all cleared when occlusion is off for a moment - a frame where the game's clouds were not seen: the readings
+	// were all gone, a trail's many points came back only slowly, and the trail showed through the cloud meanwhile - the
+	// project lead 2026-12-18: "initially the cloud occludes our missile trail at the correct altitude, but then the
+	// trails pop back into the frame")
+	if (g_shot_T.size() > 96) {   // drop the readings of bursts that are gone, and of trail points not read for a while
 		for (auto it = g_shot_T.begin(); it != g_shot_T.end();) {
 			bool live = false;
-			for (auto& sh : g_shots) live |= sh.id == it->first;
-			if (!live) g_shot_T_at.erase(it->first);
+			for (auto& sh : g_shots) live |= sh.id == it->first.first;
+			auto at = g_shot_T_at.find(it->first);
+			if (live && it->first.second != 0 && (at == g_shot_T_at.end() || occl_now_s - at->second > 60.0)) live = false;   // (a trail out of view a while keeps its readings)
+			if (!live && at != g_shot_T_at.end()) g_shot_T_at.erase(at);
 			it = live ? std::next(it) : g_shot_T.erase(it);
 		}
 	}
+	LARGE_INTEGER tf; QueryPerformanceCounter(&tf);
 	mfx::footprint(all, cv.pos, 2.0 * cv.tan_v / cv.H, g_icfg["min_pixel_footprint"].d(0.8));
+	LARGE_INTEGER tbn; QueryPerformanceCounter(&tbn);
 	static mfx::Binned B;
-	mfx::bin(all, cv, IMPACT_TILE, B, 4096, g_icfg["tight_tiles"].d(1.0) > 0.5);   // tight_tiles false: every tube in all of its box's tiles (for measuring)
+	// half size when our smoke covers most of the screen (the project lead 2026-12-18: flying through our smoke slowed
+	// the game - 8-15 ms of GPU with ~150-200 shapes at every pixel): binned and drawn on a half-size view, put into the
+	// scene by ps_up (impacts.hlsl). half_res.mode auto / on / off (live); auto goes to half size when last frame's
+	// tile entries (at full size) pass enter_entries with at least enter_busy of the tiles busy, and back below
+	// leave_entries. Only into DCS's HDR scene (stages 3 / 4: the scene's own size and depth).
+	const bool half_ok = (stage == 3 || stage == 4) && g_ir.half_ready() && cv.W >= 64 && cv.H >= 64;
+	{
+		const mfx::Json& hj = g_icfg["half_res"];
+		const std::string mode = hj["mode"].type == mfx::Json::Str ? hj["mode"].str : "auto";
+		if (!half_ok || mode == "off") g_half = false;
+		else if (mode == "on") g_half = true;
+		else {
+			const double enter = hj["enter_entries"].d(150000), leave = hj["leave_entries"].d(60000), busy_min = hj["enter_busy"].d(0.7);
+			const double eq = double(g_imp_entries) * (g_half ? 4.0 : 1.0);   // last frame's entries as at full size
+			const double busy = g_imp_tiles_total ? double(g_imp_busy) / double(g_imp_tiles_total) : 0.0;
+			if (!g_half && eq > enter && busy >= busy_min) g_half = true;
+			else if (g_half && eq < leave) g_half = false;
+		}
+	}
+	mfx::CamView cvh = cv;
+	if (g_half) { cvh.W = (cv.W + 1) / 2; cvh.H = (cv.H + 1) / 2; }
+	const mfx::ParFor bin_par = [](size_t n, const std::function<void(size_t)>& f) { g_pool.parallel_for(n, [&f](size_t i, int) { f(i); }); };
+	mfx::bin(all, cvh, IMPACT_TILE, B, 4096, g_icfg["tight_tiles"].d(1.0) > 0.5, bin_par, g_icfg["tight_blobs"].type == mfx::Json::Null || g_icfg["tight_blobs"].b);   // tight_tiles false: every tube in all of its box's tiles (for measuring)
+	shape_budget_measured(size_t(double(B.blob_entries) * (g_half ? 4.0 : 1.0)), size_t(double(B.tube_entries) * (g_half ? 4.0 : 1.0)), cv);   // (as at full size)
+	g_imp_tiles_total = size_t(B.tiles_x) * size_t(B.tiles_y);
+	g_whole_tubes = B.whole_tubes; g_whole_blobs = B.whole_blobs;
+	{   // smoke in depth order (impacts_sim.hpp DepthBins; the project lead 2026-12-18: our smoke showed through our smoke
+		// as ghosts): the bins' log-distance scale spans where this frame's smoke is - its weighted mean log distance +-2
+		// spreads, at least a 6x range - eased over order_ease_s so the bins never jump. smoke_order "layers" = KBuf
+		const mfx::Json& oj = g_icfg["smoke_order"];
+		const bool on = !(oj["mode"].type == mfx::Json::Str && oj["mode"].str == "layers");
+		if (on && B.dist_w > 0) {
+			const double half = std::max(2.0 * B.dist_sd, 0.5 * std::log(std::max(oj["min_span"].d(6.0), 1.5)));
+			const double lo_t = B.dist_mean - half, hi_t = B.dist_mean + half;
+			const double t = g_cam.t, dt = g_order_t < 0 ? 1e9 : std::clamp(t - g_order_t, 0.0, 1.0);
+			const double k = 1.0 - std::exp(-dt / std::max(oj["ease_s"].d(0.5), 0.01));
+			if (g_order_t < 0 || !g_order_on) { g_order_lo = lo_t; g_order_hi = hi_t; }
+			else { g_order_lo += (lo_t - g_order_lo) * k; g_order_hi += (hi_t - g_order_hi) * k; }
+			g_order_t = t;
+		}
+		g_order_on = on && g_order_t >= 0;
+		B.order_lo = g_order_on ? g_order_lo : 0.0;
+		B.order_k = g_order_on ? double(mfx::DEPTH_BINS - 1) / std::max(g_order_hi - g_order_lo, 1e-3) : 0.0;
+	}
 	auto log = [](const char* m) { logf("%s", m); };
 	LARGE_INTEGER tb; QueryPerformanceCounter(&tb);
 	const bool shader_ok = g_ir.ensure(g_dev, g_base + L"impacts.hlsl", log);
@@ -2677,7 +3078,8 @@ bool impacts_frame(int stage)
 			const double night_k = 1.0 - mfx::smooth01(-0.1, 0.1, sun_y);   // the sun 6 deg under the horizon .. 6 deg up
 			const float sl = hdr && g_icfg["scene_light"]["enabled"].b ? float(g_icfg["scene_light"]["strength"].d(0.4) * night_k) : 0.0f;
 			const float slm = float(g_icfg["scene_light"]["mip"].d(5.0));
-			g_ir.draw(ctx, target, reinterpret_cast<ID3D11Resource*>(g_depth_res), cv, B, IMPACT_TILE, (g_imp_debug ? 1u : 0u) | (uint32_t(std::clamp(int(g_icfg["debug_tint"].d(0)), 0, 15)) << 1), log, gain, ecur, eref, ggain, dwa, sl, slm);
+			g_ir.draw(ctx, target, reinterpret_cast<ID3D11Resource*>(g_depth_res), cvh, B, IMPACT_TILE, (g_imp_debug ? 1u : 0u) | (uint32_t(std::clamp(int(g_icfg["debug_tint"].d(0)), 0, 15)) << 1), log, gain, ecur, eref, ggain, dwa, sl, slm,
+			          g_half ? &cv : nullptr);
 			{ static std::string last; static uint64_t t_last = 0;
 			  if (g_ir.light_note != last || GetTickCount64() - t_last > 30000) { last = g_ir.light_note; t_last = GetTickCount64();
 			      logf("scene light: strength %.2f, stage %d, %s", sl, stage, g_ir.light_note.empty() ? "not tried (off or not the HDR scene)" : g_ir.light_note.c_str()); } }
@@ -2698,8 +3100,8 @@ bool impacts_frame(int stage)
 		auto ms = [](const LARGE_INTEGER& a, const LARGE_INTEGER& b) { return 1000.0 * double(b.QuadPart - a.QuadPart) / double(g_qpf.QuadPart); };
 		double youngest = 1e9;
 		for (auto& sh : g_shots) youngest = std::min(youngest, g_cam.t - sh.t0);
-		logf("heavy frame: %.2f ms = shapes %.2f + lighting %.2f (%u puffs lit here, %u on the worker; take %.2f, submit %.2f) + tiles %.2f + shader check %.2f + draw %.2f; %u shots, youngest %.2f s, stage %d",
-		     g_imp_ms, ms(t0, tp), ms(tp, tl), unsigned(spent), unsigned(g_light_async_puffs), g_light_take_ms, g_light_submit_ms, ms(tl, tb), ms(tb, te), ms(te, t1), unsigned(nshots), youngest, stage);
+		logf("heavy frame: %.2f ms = shapes %.2f + lighting %.2f (%u puffs lit here, %u on the worker; take %.2f, submit %.2f) + tiles %.2f (occlusion/haze/joining %.2f, footprint %.2f, binning %.2f) + shader check %.2f + draw %.2f; %u shots, youngest %.2f s, stage %d",
+		     g_imp_ms, ms(t0, tp), ms(tp, tl), unsigned(spent), unsigned(g_light_async_puffs), g_light_take_ms, g_light_submit_ms, ms(tl, tb), ms(tl, tf), ms(tf, tbn), ms(tbn, tb), ms(tb, te), ms(te, t1), unsigned(nshots), youngest, stage);
 	}
 	g_imp_tubes = B.tubes.size(); g_imp_blobs = B.blobs.size(); g_imp_entries = B.list.size();
 	g_imp_max_tile = B.max_per_tile; g_imp_busy = B.busy_tiles; g_imp_culled = B.culled; { static uint64_t t_neg = 0; if ((B.neg_tubes || B.neg_blobs) && GetTickCount64() - t_neg > 1000) { t_neg = GetTickCount64(); logf("impacts: negative density or colour going up: %zu tubes, %zu blobs", B.neg_tubes, B.neg_blobs); } } g_imp_offscreen = offscreen;
@@ -2791,12 +3193,13 @@ void restore_depth(ID3D11DeviceContext* ctx)
 // cloud DCS finds in front of it is read back a few frames later and the whole burst is dimmed by it.
 std::vector<ProbeRec> g_probe_next, g_probe_drawn;   // computed by impacts_frame (for the next frame) / written this frame
 uint64_t g_probe_frame = ~0ull;
-std::unordered_map<uint64_t, float> g_shot_T;          // burst id -> transmittance of the cloud in front (1 = clear)
-std::unordered_map<uint64_t, double> g_shot_T_at;      // burst id -> when its last reading came in (s, performance counter)
-struct ProbeReadback { ID3D11Texture2D* tex = nullptr; D3D11_TEXTURE2D_DESC desc{}; uint64_t frame = 0; std::vector<uint64_t> ids; bool pending = false; };
+uint64_t g_probe_copied_frame = ~0ull;   // (probe_copy: once a frame - right after the march, or at the composite)
+std::unordered_map<ProbeKey, float, ProbeKeyHash> g_shot_T;          // probe -> transmittance of the cloud in front (1 = clear)
+std::unordered_map<ProbeKey, double, ProbeKeyHash> g_shot_T_at;      // probe -> when its last reading came in (s, performance counter)
+struct ProbeReadback { ID3D11Texture2D* tex = nullptr; D3D11_TEXTURE2D_DESC desc{}; uint64_t frame = 0; std::vector<ProbeKey> ids; bool pending = false; };
 ProbeReadback g_rb[4];
 int g_rb_i = 0;
-const int PROBE_MAX = 16;
+extern const int PROBE_MAX = 48;   // (bursts' probes and the trails' points, see impacts_frame)
 float half_to_float(uint16_t h)
 {
 	const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
@@ -2809,7 +3212,7 @@ float half_to_float(uint16_t h)
 // copy DCS's cloud amount at each probe, for reading a few frames later
 void probe_copy(ID3D11DeviceContext* ctx)
 {
-	if (g_probe_frame != g_frame || g_cloud_near_frame != g_frame || !g_cloud_near || g_probe_drawn.empty()) return;
+	if (g_probe_frame != g_frame || g_cloud_near_frame != g_frame || !g_cloud_near || g_probe_drawn.empty() || g_probe_copied_frame == g_frame) return;
 	ID3D11Texture2D* src = nullptr;
 	if (FAILED(reinterpret_cast<ID3D11Resource*>(g_cloud_near)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&src)))) return;
 	D3D11_TEXTURE2D_DESC sd;
@@ -2831,11 +3234,107 @@ void probe_copy(ID3D11DeviceContext* ctx)
 			D3D11_BOX box{qx, qy, 0, qx + 2, qy + 2, 1};
 			ctx->CopySubresourceRegion(rb.tex, 0, UINT(i * 2), sl * 2, 0, src, D3D11CalcSubresource(0, sl, sd.MipLevels), &box);
 		}
-		rb.ids.push_back(p.id);
+		rb.ids.push_back(p.key);
 	}
 	src->Release();
 	rb.frame = g_frame; rb.pending = true;
+	g_probe_copied_frame = g_frame;
 	g_rb_i = (g_rb_i + 1) % 4;
+}
+// cloud occlusion without a hole (the project lead 2026-12-18: probe squares still seen over clouds, fire and debris
+// after every refill fix): the probe's depth reaches the picture only through DCS's quarter-res cloud textures - the
+// depth reduction (near/far) and the march (its outputs). Their texels at each probe are saved just before each of
+// those passes writes them (they still hold the frame before's), the probe's reading is taken right after the march,
+// and the saved texels are written back before anything else reads them. The upsample, the temporal blend and the
+// composite then never see a probe: no hole in the picture or in DCS's history, and no refill. cloud_probe_restore
+// (live, default on); off = the refill as before. The refill also runs on any probe frame where this did not happen.
+struct MarchSave { ID3D11Texture2D* res = nullptr; ID3D11Texture2D* bak = nullptr; D3D11_TEXTURE2D_DESC bd{}; UINT bw = 0, slices = 0, mips = 1; std::vector<D3D11_BOX> boxes; };
+std::vector<MarchSave> g_msave;          // this probe frame's saved texels (each resource once)
+ID3D11Texture2D* g_msave_pool[8] = {};   // backup textures, reused frame to frame
+D3D11_TEXTURE2D_DESC g_msave_pool_d[8] = {};
+bool g_march_pending = false;            // saved, the march has run or is running: restore at the next other pass
+uint64_t g_march_seen_frame = ~0ull, g_march_fixed_frame = ~0ull;
+int g_msave_fail_logged = 0;
+double g_msave_ms = 0, g_mrest_ms = 0, g_heal_ms = 0;   // last probe frame's save (both passes) / restore, last refill (CPU, ms)
+unsigned g_msave_copies = 0, g_heal_wins = 0;
+double qpc_ms(const LARGE_INTEGER& a) { LARGE_INTEGER b; QueryPerformanceCounter(&b); return g_qpf.QuadPart ? 1000.0 * double(b.QuadPart - a.QuadPart) / double(g_qpf.QuadPart) : 0.0; }
+bool cloud_restore_wanted() { return g_icfg["cloud_probe_restore"].type == mfx::Json::Null || g_icfg["cloud_probe_restore"].b; }
+// save the probe boxes of every texture bound as a compute UAV now (before the dispatch writes them)
+void march_save_uavs_(ID3D11DeviceContext* ctx);
+void march_save_uavs(ID3D11DeviceContext* ctx)
+{
+	LARGE_INTEGER q; QueryPerformanceCounter(&q);
+	if (!g_march_pending) { g_msave_ms = 0; g_msave_copies = 0; }   // (the frame's first save)
+	march_save_uavs_(ctx);
+	g_msave_ms += qpc_ms(q);
+}
+void march_save_uavs_(ID3D11DeviceContext* ctx)
+{
+	ID3D11UnorderedAccessView* u[4] = {};
+	ctx->CSGetUnorderedAccessViews(0, 4, u);
+	const int psz = int(g_icfg["cloud_probe_px"].d(8)), mg = std::clamp(int(g_icfg["cloud_probe_restore_margin"].d(0)), 0, 4);
+	for (int k = 0; k < 4; k++) {
+		if (!u[k]) continue;
+		ID3D11Resource* r = nullptr;
+		u[k]->GetResource(&r);
+		u[k]->Release();
+		ID3D11Texture2D* t = nullptr;
+		if (r) { r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t)); r->Release(); }
+		if (!t) continue;
+		bool have = false;
+		for (auto& ms : g_msave) have |= ms.res == t;
+		D3D11_TEXTURE2D_DESC d;
+		t->GetDesc(&d);
+		const UINT slices = std::min<UINT>(d.ArraySize, 8);
+		if (have || g_msave.size() >= 8 || d.SampleDesc.Count != 1 || d.Width == 0 || d.Height == 0 || (d.BindFlags & D3D11_BIND_DEPTH_STENCIL)) { t->Release(); continue; }
+		const UINT fx = std::max<UINT>(1, g_depth_w / d.Width), fy = std::max<UINT>(1, g_depth_h / d.Height);
+		const UINT bw = UINT((psz + int(fx) - 1) / int(fx)) + 1 + 2 * UINT(mg), bh = UINT((psz + int(fy) - 1) / int(fy)) + 1 + 2 * UINT(mg);
+		MarchSave ms;
+		ms.res = t; ms.bw = bw; ms.slices = slices; ms.mips = d.MipLevels;
+		for (size_t i = 0; i < g_probe_drawn.size() && int(i) < PROBE_MAX; i++) {
+			const ProbeRec& p = g_probe_drawn[i];
+			const int x0 = std::max(0, p.x / int(fx) - mg), y0 = std::max(0, p.y / int(fy) - mg);
+			const int x1 = std::min(int(d.Width), (p.x + psz + int(fx) - 1) / int(fx) + mg), y1 = std::min(int(d.Height), (p.y + psz + int(fy) - 1) / int(fy) + mg);
+			if (x1 <= x0 || y1 <= y0) continue;
+			ms.boxes.push_back({UINT(x0), UINT(y0), 0, UINT(std::min(x1, x0 + int(bw))), UINT(std::min(y1, y0 + int(bh))), 1});
+		}
+		D3D11_TEXTURE2D_DESC b{UINT(PROBE_MAX) * bw, bh, 1, slices, d.Format, {1, 0}, D3D11_USAGE_DEFAULT, 0, 0, 0};
+		const size_t pi = g_msave.size();
+		if (!g_msave_pool[pi] || std::memcmp(&b, &g_msave_pool_d[pi], sizeof b) != 0) {
+			if (g_msave_pool[pi]) { g_msave_pool[pi]->Release(); g_msave_pool[pi] = nullptr; }
+			if (FAILED(g_dev->CreateTexture2D(&b, nullptr, &g_msave_pool[pi]))) {
+				g_msave_pool[pi] = nullptr;
+				if (g_msave_fail_logged++ < 3) logf("cloud occlusion: could not make a %ux%ux%u backup (fmt %u) - refill instead", b.Width, b.Height, b.ArraySize, unsigned(d.Format));
+				t->Release(); continue;
+			}
+			g_msave_pool_d[pi] = b;
+		}
+		ms.bak = g_msave_pool[pi]; ms.bd = b;
+		for (size_t i = 0; i < ms.boxes.size(); i++)
+			for (UINT sl = 0; sl < slices; sl++)
+				ctx->CopySubresourceRegion(ms.bak, D3D11CalcSubresource(0, sl, 1), UINT(i) * bw, 0, 0, t, D3D11CalcSubresource(0, sl, d.MipLevels), &ms.boxes[i]); 
+		g_msave_copies += unsigned(ms.boxes.size() * slices);
+		g_msave.push_back(std::move(ms));
+	}
+}
+void probe_copy(ID3D11DeviceContext* ctx);
+void march_drop() { for (auto& ms : g_msave) if (ms.res) ms.res->Release(); g_msave.clear(); g_march_pending = false; }
+// after the march: the reading first, then every saved texel back
+void march_restore(ID3D11DeviceContext* ctx)
+{
+	if (!g_march_pending) return;
+	probe_copy(ctx);
+	LARGE_INTEGER q; QueryPerformanceCounter(&q);
+	for (auto& ms : g_msave)
+		for (size_t i = 0; i < ms.boxes.size(); i++) {
+			const D3D11_BOX& bx = ms.boxes[i];
+			const D3D11_BOX src{UINT(i) * ms.bw, 0, 0, UINT(i) * ms.bw + (bx.right - bx.left), bx.bottom - bx.top, 1};
+			for (UINT sl = 0; sl < ms.slices; sl++)
+				ctx->CopySubresourceRegion(ms.res, D3D11CalcSubresource(0, sl, ms.mips), bx.left, bx.top, 0, ms.bak, D3D11CalcSubresource(0, sl, 1), &src);
+		}
+	if (!g_msave.empty()) g_march_fixed_frame = g_frame;
+	march_drop();
+	g_mrest_ms = qpc_ms(q);
 }
 // a few frames later, without waiting: each burst's cloud transmittance, eased in over time (lead 2026-12-02: eased
 // per reading it was nearly raw at high frame rates, and the reading's frame-to-frame noise flickered the whole burst)
@@ -2879,19 +3378,37 @@ void probe_read(ID3D11DeviceContext* ctx)
 bool cloud_occlusion_wanted();
 bool impacts_frame(int stage);
 // refill the probe patches, which DCS's clouds leave without the cloud behind them (before our smoke goes over)
+uint64_t g_heal_frame = ~0ull;   // frame whose probe patches have been refilled (once a frame, at the earliest call)
 void heal_probe_patches(ID3D11DeviceContext* ctx)
 {
-	if (g_probe_frame == g_frame && !g_probe_drawn.empty() && (g_icfg["cloud_probe_heal"].type == mfx::Json::Null || g_icfg["cloud_probe_heal"].b)) {
+	if (g_heal_frame == g_frame) return;
+	g_heal_frame = g_frame;
+	if (g_probe_frame != ~0ull && g_march_fixed_frame == g_probe_frame) return;   // no hole was left (march_restore)
+	// (and on the frames after it: DCS carries its clouds over from frame to frame, so a probe's hole stays in them for a
+	// few frames - refilled on the probe frame only, it showed on the frames between as squares flashing where a missile's
+	// smoke went into a cloud, the project lead 2026-12-18. cloud_probe_heal_hold: frames after a probe frame still
+	// refilled at the probe frame's places; default up to the next probe frame; 0 = the probe frame only. Live)
+	const uint64_t hold = uint64_t(std::clamp(g_icfg["cloud_probe_heal_hold"].d(std::max(1.0, g_icfg["cloud_probe_every"].d(4)) - 1.0), 0.0, 16.0));
+	if (g_probe_frame != ~0ull && g_frame >= g_probe_frame && g_frame - g_probe_frame <= hold && !g_probe_drawn.empty() &&
+	    (g_icfg["cloud_probe_heal"].type == mfx::Json::Null || g_icfg["cloud_probe_heal"].b)) {
 		const int psz = int(g_icfg["cloud_probe_px"].d(8)), m = std::clamp(int(g_icfg["cloud_probe_heal_margin"].d(2)), 0, 16), S = psz + 2 * m + 2;
 		std::vector<mfx::ImpactsRenderer::HealWin> Wn;
+		// (not where the cloud in front of the probe is solid - its last reading below cloud_probe_heal_min_T: the hole is
+		// behind that cloud and cannot be seen, but the refill smeared a flat square over the cloud's texture, with our
+		// smoke hidden in the cloud and nothing over it - squares over smoke inside a cloud deck, moving as the probes
+		// took turns, the project lead 2026-12-18. 0 = refill every patch. Live)
+		const float heal_min_T = float(std::max(0.0, g_icfg["cloud_probe_heal_min_T"].d(0.02)));
 		for (auto& p : g_probe_drawn) {
+			if (heal_min_T > 0) { auto it = g_shot_T.find(p.key); if (it != g_shot_T.end() && it->second < heal_min_T) continue; }
 			const int x = p.x - m - 1, y = p.y - m - 1;
 			if (x >= 0 && y >= 0 && x + S <= int(g_depth_w) && y + S <= int(g_depth_h) && int(Wn.size()) < PROBE_MAX) Wn.push_back({x, y});
 		}
 		ID3D11Texture2D* hdr = nullptr;
 		reinterpret_cast<ID3D11Resource*>(g_hdr_res)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&hdr));
 		if (hdr) {
+			LARGE_INTEGER q; QueryPerformanceCounter(&q);
 			g_ir.heal_probes(ctx, hdr, S, Wn, [](const char* m2) { logf("%s", m2); });
+			g_heal_ms = qpc_ms(q); g_heal_wins = unsigned(Wn.size());
 			hdr->Release();
 		}
 	}
@@ -2905,10 +3422,24 @@ bool cloud_occlusion_wanted()
 // cloud occlusion: the probes go in, and the scene depth is restored, at the right moments of DCS's frame
 bool ov_dispatch(command_list* cmd, uint32_t, uint32_t, uint32_t)
 {
-	const bool occl = cloud_occlusion_wanted() || g_restore_pending;
+	const bool occl = cloud_occlusion_wanted() || g_restore_pending || g_march_pending;
 	if (!occl || !g_last_queue || cmd != g_last_queue->get_immediate_command_list()) return false;
 	std::lock_guard<std::mutex> lk(g_mx);
 	auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
+	bool march_now = false;   // this dispatch reads the depth reduction's output (DCS's cloud march)
+	if (g_march_pending) {
+		ID3D11ShaderResourceView* v[8] = {};
+		ctx->CSGetShaderResources(0, 8, v);
+		for (int i = 0; i < 8; i++) {
+			if (!v[i]) continue;
+			ID3D11Resource* r = nullptr;
+			v[i]->GetResource(&r);
+			if (r && is_cloud_in(reinterpret_cast<uint64_t>(r))) march_now = true;
+			if (r) r->Release();
+			v[i]->Release();
+		}
+		if (!march_now && g_march_seen_frame == g_frame) march_restore(ctx);   // the march is done: the next pass is something else
+	}
 	if (occl) {
 		if (g_restore_pending) restore_depth(ctx);   // the probes have done their work: DCS's depth back as it was
 		else if (g_early_frame != g_frame && cloud_occlusion_wanted()) {
@@ -2950,9 +3481,13 @@ bool ov_dispatch(command_list* cmd, uint32_t, uint32_t, uint32_t)
 				if (!P.empty() && g_frame % uint64_t(every) == 0) {
 					if (backup_depth(ctx)) {
 						g_restore_pending = true;
+						if (g_march_pending) march_drop();   // (a frame whose march was never seen)
+						const std::vector<ProbeRec> prev_drawn = g_probe_drawn;
+						g_probe_drawn = g_probe_next;   // (the boxes to save are this frame's)
+						if (cloud_restore_wanted()) { march_save_uavs(ctx); g_march_pending = !g_msave.empty(); }   // near/far, before this pass writes it
 						if (g_ir.probes(ctx, reinterpret_cast<ID3D11Resource*>(g_depth_res), int(g_depth_w), int(g_depth_h), P)) {
-							g_probe_drawn = g_probe_next; g_probe_frame = g_frame;
-						} else restore_depth(ctx);   // nothing written: nothing to undo
+							g_probe_frame = g_frame;
+						} else { g_probe_drawn = prev_drawn; march_drop(); restore_depth(ctx); }   // nothing written: nothing to undo
 					} else if (g_occl_fail_logged++ < 3) logf("cloud occlusion: could not back up DCS's scene depth - no probes");
 				}
 			}
@@ -2980,6 +3515,8 @@ bool ov_dispatch(command_list* cmd, uint32_t, uint32_t, uint32_t)
 					if (r) r->Release();
 					out->Release();
 				}
+				// the march's outputs, before it writes them (each once: a march in several dispatches is saved at its first)
+				if (g_march_pending && g_probe_frame == g_frame) { march_save_uavs(ctx); g_march_seen_frame = g_frame; }
 			}
 		}
 	}
@@ -3008,10 +3545,14 @@ void ov_before_draw(command_list* cmd)
 {
 	if (!g_last_queue || cmd != g_last_queue->get_immediate_command_list()) return;
 	std::lock_guard<std::mutex> lk(g_mx);
+	if (g_march_pending && g_march_seen_frame == g_frame) march_restore(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));   // (the march done, a draw next)
 	if (g_ov_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && g_ov_ds) {   // (MSAA or not)
 		g_hdr_draws[g_ov_ds]++;
 		if (g_ov_ds == g_depth_res) g_hdr_ok_frame = g_frame;   // the proper draw point exists this frame (shots or not)
 	}
+	// a scene draw: the clouds' shadow volume it lights with, for our smoke later in the frame
+	if (!g_shots.empty() && g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds && g_ov_ds == g_depth_res && g_shade_srv_frame != g_frame)
+		shade_srv_keep(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));
 
 	// the draw that puts DCS's clouds into the picture (recognised with MSAA on and off)
 	const bool comp_now = g_hdr_res && g_ov_rt == g_hdr_res && g_hdr_scene_seen && g_ov_ds != g_depth_res &&
@@ -3091,10 +3632,17 @@ void ov_before_draw(command_list* cmd)
 		// first draw after the clouds that is not into the scene with its depth (the game has moved on); the scene is
 		// bound by us (stage 4).
 		const bool in_scene = g_hdr_res && g_ov_rt == g_hdr_res && g_ov_ds == g_depth_res && g_ov_ds != 0;
+		// the probe patches are refilled straight after the clouds, at the first draw after them (where hdr_after_clouds
+		// does it), BEFORE the game's own smoke, fire and contrails: refilled at our draw point, each patch's square was
+		// painted over whatever the game had drawn there since, and every 4th frame (the probe frames) up to 48 squares
+		// flashed wherever the effects were busy (the project lead 2026-12-18; gone with cloud_occlusion off). The
+		// scene depth is already restored here (at the first cloud draw), so nothing after this sees the probes.
+		if (g_hdr_res && g_comp_draws > 0 && g_comp_draws >= g_comp_draws_prev && !g_comp_now)
+			heal_probe_patches(reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native()));
 		if (g_hdr_res && g_comp_draws > 0 && g_comp_draws >= g_comp_draws_prev && !g_comp_now && !in_scene) {
 			auto* ctx = reinterpret_cast<ID3D11DeviceContext*>(cmd->get_native());
 			restore_depth(ctx);
-			heal_probe_patches(ctx);
+			heal_probe_patches(ctx);   // (done already, straight after the clouds; here only if that moment was missed)
 			g_drawn_this_frame = impacts_frame(4);
 			if (g_drawn_this_frame && g_sd_list.size() < 1500) g_sd_list += " *";
 			return;
@@ -3275,6 +3823,7 @@ void on_reshade_present(effect_runtime*)
 #endif
 	if (g_cap.active && g_cap.frames_left > 0 && g_dev && g_last_queue && g_last_sc) capture_frame(g_last_queue, g_last_sc, true);
 	if (g_restore_pending && g_last_queue) restore_depth(reinterpret_cast<ID3D11DeviceContext*>(g_last_queue->get_immediate_command_list()->get_native()));
+	if (g_march_pending) march_drop();   // (saved, but no march seen this frame: nothing to put back)
 	if (g_last_queue) probe_read(reinterpret_cast<ID3D11DeviceContext*>(g_last_queue->get_immediate_command_list()->get_native()));
 	g_drawn_this_frame = false;   // next frame starts fresh
 	g_hdr_nodepth_draws = 0;
@@ -3709,6 +4258,14 @@ void write_status()
 	              g_ir.depth_path.empty() ? "-" : g_ir.depth_path.c_str(), g_imp_off ? ", OFF (impacts_off)" : "",
 	              g_imp_debug ? ", DEBUG tiles" : "", g_imp_last.c_str());
 	s += b;
+	std::snprintf(b, sizeof b, "shape budget: smoke puffs kept %.2f (wanted %.2f), %zu left out last frame; tile entries: puffs %zu, tubes %zu; shape threads %d; over the whole screen: %zu tubes, %zu puffs\n",
+	              g_keep, g_keep_target, g_budget_thinned_last, g_budget_blob_entries, g_budget_tube_entries, g_pool.size(), g_whole_tubes, g_whole_blobs);
+	s += b;
+	std::snprintf(b, sizeof b, "smoke in depth order: %s, bins %.0f .. %.0f m\n", g_order_on ? "on" : "off (layers)", std::exp(g_order_lo), std::exp(g_order_hi));
+	s += b;
+	std::snprintf(b, sizeof b, "half size: %s (mode %s)\n", g_half ? "ON - our smoke drawn at half size" : "off",
+	              g_icfg["half_res"]["mode"].type == mfx::Json::Str ? g_icfg["half_res"]["mode"].str.c_str() : "auto");
+	s += b;
 	std::snprintf(b, sizeof b, "DCS exposure (measured): %.3f from %d samples%s\n", g_exposure, g_expo_samples, g_expo_failed ? " (FAILED)" : "");
 	s += b;
 	if (g_sun.ok) std::snprintf(b, sizeof b, "sun (from the mission): elevation %.1f, azimuth %.1f%s\n", g_sun.el, g_sun.az, GetTickCount64() - g_sun.tick > 10000 ? " (stale: fixed sun in use)" : "");
@@ -3725,15 +4282,47 @@ void write_status()
 	s += b;
 	{   // cloud occlusion: active?, probes written in the last frame that had any, each burst's cloud in front
 		std::string tl;
-		for (auto& [id, T] : g_shot_T) { char t[32]; std::snprintf(t, sizeof t, " #%llu=%.2f", (unsigned long long)id, T); tl += t; }
-		std::snprintf(b, sizeof b, "cloud occlusion: %s, %u probes in frame %llu; transmittance of the cloud in front of each burst (1 = clear):",
+		for (auto& [k, T] : g_shot_T) {
+			char t[96];
+			auto dz = g_probe_dist.find(k);
+			auto az = g_probe_alt.find(k);
+			auto ag = g_shot_T_at.find(k);
+			LARGE_INTEGER qs; QueryPerformanceCounter(&qs);
+			const double now_s = g_qpf.QuadPart ? double(qs.QuadPart) / double(g_qpf.QuadPart) : 0.0;
+			const double km = dz == g_probe_dist.end() ? -1.0 : dz->second / 1000.0, alt = az == g_probe_alt.end() ? -1.0 : az->second;
+			const double age = ag == g_shot_T_at.end() ? -1.0 : now_s - ag->second;
+			char sg[24];
+			if (k.second == 0) sg[0] = 0;
+			else if (k.second == mfx::TRAIL_HEAD_SEG) std::snprintf(sg, sizeof sg, "/head");
+			else std::snprintf(sg, sizeof sg, "/%llu", (unsigned long long)(k.second - 1));
+			std::snprintf(t, sizeof t, " #%llu%s=%.2f@%.1fkm,%.0fm,%.1fs", (unsigned long long)k.first, sg, T, km, alt, age);
+			tl += t;
+		}
+		if (g_probe_dist.size() > 512) { g_probe_dist.clear(); g_probe_alt.clear(); }
+		{ char cb[48]; std::snprintf(cb, sizeof cb, " [camera %.0fm]", g_probe_cam_alt); tl = cb + tl; }
+		std::snprintf(b, sizeof b, "cloud occlusion: %s, %u probes in frame %llu; transmittance of the cloud in front of each burst / trail point (1 = clear):",
 		              cloud_occlusion_wanted() ? "active" : "inactive (off, no bursts, or no DCS volumetric clouds)", unsigned(g_probe_drawn.size()),
 		              (unsigned long long)(g_probe_frame == ~0ull ? 0 : g_probe_frame));
 		s += b; s += tl.empty() ? " -" : tl; s += "\n";
+		{   // (cloud_probe_restore: whether the last probe frame's texels went back, or the refill ran instead)
+			char rb2[400];
+			std::snprintf(rb2, sizeof rb2, "cloud probe texels: %s, last restored in frame %llu (last probe frame %llu)%s; CPU per probe frame: save %.3f ms + restore %.3f ms (%u box copies each way); last refill %.3f ms (%u windows)\n",
+			              cloud_restore_wanted() ? "restored after the march" : "off (refill)", (unsigned long long)(g_march_fixed_frame == ~0ull ? 0 : g_march_fixed_frame),
+			              (unsigned long long)(g_probe_frame == ~0ull ? 0 : g_probe_frame), g_march_fixed_frame == g_probe_frame ? "" : " - REFILL used for it",
+			              g_msave_ms, g_mrest_ms, g_msave_copies, g_heal_ms, g_heal_wins);
+			s += rb2;
+		}
+		s += "cloud occlusion per trail (points, readings applied, lowest, tubes):"; s += g_trail_occl_dbg.empty() ? " -" : g_trail_occl_dbg; s += "\n";
 	}
 	{   // cloud shadow: found, and each burst's share of the sun
 		std::string tl;
-		for (auto& [id, T] : g_shot_sun) { char t[32]; std::snprintf(t, sizeof t, " #%llu=%.2f", (unsigned long long)id, T); tl += t; }
+		for (auto& [k, T] : g_shot_sun) {
+			char t[48];
+			if (k.second == 0) std::snprintf(t, sizeof t, " #%llu=%.2f", (unsigned long long)k.first, T);
+			else if (k.second == mfx::TRAIL_HEAD_SEG) std::snprintf(t, sizeof t, " #%llu/head=%.2f", (unsigned long long)k.first, T);
+			else std::snprintf(t, sizeof t, " #%llu/%llu=%.2f", (unsigned long long)k.first, (unsigned long long)(k.second - 1), T);
+			tl += t;
+		}
 		std::snprintf(b, sizeof b, "atmosphere: %s; Rayleigh %.5f %.5f %.5f H %.3f; Mie sca %.5f ext %.5f H %.3f g %.2f; fog density %.3f sigma %.3f vis %.2f km layer %.0f; cloud shadow in the game %s\n",
 		              g_atm.ok ? "read" : "not read (yet)", g_atm.bR[0], g_atm.bR[1], g_atm.bR[2], g_atm.HR, g_atm.bMs[0], g_atm.bMe[0], g_atm.HM, g_atm.g,
 		              g_atm.fog_dens, g_atm.fog_sig, g_atm.fog_vis_km, g_atm.fog_layer, g_atm.vol_shadow > 0.5 ? "on" : "off");
@@ -3807,6 +4396,7 @@ void c_shutdown()
 {
 	g_pending.clear();   // waits for any burst still being simulated: no worker may outlive this DLL
 	g_lw.stop();   // joins the lighting worker
+	g_pool.stop();   // and the shape / tile workers
 	g_pairmap.stop();   // and the wake tracer map's builder
 #ifdef MFX_DEV_TOOLS
 	dev_tools_shutdown();
@@ -3821,6 +4411,7 @@ void c_shutdown()
 	g_cs_tried = false;
 	g_ir.release();
 	g_ir_ready = false;
+	if (g_shade_srv) { g_shade_srv->Release(); g_shade_srv = nullptr; }
 	impacts_heartbeat_stop();
 	udp_close();
 	expo_release();

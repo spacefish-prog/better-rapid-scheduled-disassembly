@@ -22,6 +22,7 @@ cbuffer Frame : register(b0)
 	float4 noise5;    // x sharp, y wisp, z wisp_freq, w roll
 	float4 lift;      // x: the relief's lift rolls off towards max(x, the smoke's own colour); 0 = no limit; y: scene light strength (0 = off), z: its blur (mip)
 	float4 noise6;    // a burning wreck's billows (seed >= 4096, impacts_sim.hpp CRISP_SEED): x detail, y edge, z wisp, w sharp
+	float4 order;     // smoke in depth order (impacts_sim.hpp DepthBins): x log(distance) of the first bin, y bins per unit of it, z on
 };
 
 // DCS's tone curve, measured 2026-11-24 from paired HDR/final captures: final = sRGB(ACESfit(exposure * hdr)).
@@ -102,6 +103,10 @@ float erf_as(float x)
 // given tube and skip the branch: no exponential, none of the four error functions
 float tube_integral(float3 d, float3 a, float3 b, float s, float zmax, float ja, float jb, out float t_close, out float q)
 {
+	// a free end (no joint: where the smoke starts or stops - a motor cutting out, the burst) fades over the tube's own
+	// radius, as the smoke thins at its edge: seen from the side the ends' softness (wa) is ~0, and they were cut off
+	// square (the project lead 2026-12-18: "our smoke ends with a hard square edge"). impacts_sim.hpp tube_end_w
+	ja = ja > 0.0 ? ja : s; jb = jb > 0.0 ? jb : s;
 	float3 ax = b - a;
 	float L = max(length(ax), 1e-6);
 	float3 u = ax / L;
@@ -125,6 +130,46 @@ float tube_integral(float3 d, float3 a, float3 b, float s, float zmax, float ja,
 		full = min(full * saturate(win), L + 2.0 * s + ja + jb);
 		float wz = s / sn + 1e-6;
 		I = full * 0.5 * (1.0 + erf_as((zmax - t_r) / wz)) * 0.5 * (1.0 + erf_as(t_r / wz));
+	}
+	// a ray nearly along the tube (the project lead 2026-12-18: "psychadelic double concentric ring fields", a ring dipole
+	// where a trail or column points): the nearest point to the axis is a 0/0 there, and the ends' softness (wa) grew as
+	// 1/sin, so every segment's smoke leaked along its whole infinite axis and each end drew a ring through the point the
+	// axis aims at. Below sin 0.3 the smoke is summed along the ray instead - the exact density at 9 points over the
+	// stretch level with the segment (ends and joints as linear cross-fades at least one sample apart, so adjacent
+	// segments still add up to one), in front of the scene and within 3 spreads of its peak - which also gives where it
+	// lies (its depth and distance from the axis, for the noise and the depth order); blended in below sin 0.3.
+	// impacts_sim.hpp tube_integral, line for line
+	[branch] if (sn < 0.3)
+	{
+		const float hb = smoothstep(0.1, 0.3, sn);
+		const float sig = s / (sn * 1.4142136);
+		const float adu = max(abs(du), 1e-3);
+		float e0 = ja, e1 = jb;
+		float ta = (wu - e0) / du, tb = (L + e1 + wu) / du;   // where the ray is level with the ends (s(t) = t du - wu)
+		float A = max(max(min(ta, tb), t_r - 3.0 * sig), 0.0), B = min(min(max(ta, tb), t_r + 3.0 * sig), zmax);
+		const float hs = max(B - A, 0.0) / 8.0 * adu;   // the samples' spacing along the axis
+		e0 = max(ja, hs); e1 = max(jb, hs);
+		ta = (wu - e0) / du; tb = (L + e1 + wu) / du;
+		A = max(max(min(ta, tb), t_r - 3.0 * sig), 0.0); B = min(min(max(ta, tb), t_r + 3.0 * sig), zmax);
+		float In = 0.0, tn = t_r, qn = q;
+		if (B > A)
+		{
+			const float h = (B - A) / 8.0;
+			float sw = 0, swt = 0, swq = 0;
+			[unroll] for (int k = 0; k < 9; k++)
+			{
+				const float tk = A + h * k;
+				const float3 pk = d * tk - a;
+				const float sk = dot(pk, u);
+				const float dist2 = max(dot(pk, pk) - sk * sk, 0.0);
+				const float ramp = saturate((sk + e0) / (2.0 * e0)) * saturate((L + e1 - sk) / (2.0 * e1));
+				const float wk = exp(-dist2 / (s * s)) * ramp * ((k == 0 || k == 8) ? 0.5 : 1.0);
+				sw += wk; swt += wk * tk; swq += wk * dist2;
+			}
+			In = sw * h;
+			if (sw > 1e-30) { tn = swt / sw; qn = swq / sw / (s * s); }
+		}
+		I = lerp(In, I, hb); t_close = lerp(tn, t_r, hb); q = lerp(qn, q, hb);
 	}
 	return I;
 }
@@ -322,6 +367,28 @@ float3 kb_colour(KB kb, float lsharp)
 	return clamp(avg - cov * k, max(kb.cmin, 0.0), max(kb.cmax, 0.0));   // (impacts_sim.hpp KBuf: never outside the colours there)
 }
 
+// smoke in depth order: impacts_sim.hpp DepthBins, line for line (each contribution into the two nearest of DEPTH_BINS
+// bins on the frame's log-distance scale; the bins put together front to back)
+#define DEPTH_BINS 12
+void db_add(inout float4 db[DEPTH_BINS], float tau_i, float t_i, float3 c_i)
+{
+	// (each bin's share max(0, 1 - |u - b|): the same two bins and shares as impacts_sim.hpp's, written as a weighted add
+	// to every bin - fixed indices keep the bins in registers; picking two bins by a computed index made the GPU keep
+	// them in slower indexable memory, ~35% more GPU time measured in DCS 2026-12-18)
+	const float u = clamp((log(max(t_i, 0.1)) - order.x) * order.y, 0.0, float(DEPTH_BINS - 1));
+	const float4 v = float4(c_i, 1.0) * tau_i;
+	[unroll] for (int b = 0; b < DEPTH_BINS; b++) db[b] += v * saturate(1.0 - abs(u - float(b)));
+}
+float3 db_premult(float4 db[DEPTH_BINS])
+{
+	float T = 1.0;
+	float3 o = 0;
+	[unroll] for (int b = 0; b < DEPTH_BINS; b++) {
+		if (db[b].w > 1e-9) { o += db[b].rgb * (T * (1.0 - exp(-db[b].w)) / db[b].w); T *= exp(-db[b].w); }
+	}
+	return o;
+}
+
 // our smoke hides our fire behind it (the project lead 2026-12-17: "our fire effect is not occluded by our smoke"):
 // the shapes come unsorted, so where the smoke and the glow sit along the ray is kept as two depth distributions
 // (the smoke's: mean and spread, its shapes' own depth included; the glow's: its mean), and the glow is dimmed by the
@@ -376,6 +443,9 @@ PSOut ps_main(VSOut i)
 	OC oc = (OC)0;   // where along the ray the smoke and the glow sit (impacts_sim.hpp Occl)
 	const float lsharp = noise3.w;
 	KB kb = (KB)0;
+	const bool ordered = order.z > 0.5;
+	float4 db[DEPTH_BINS];
+	[unroll] for (int bi = 0; bi < DEPTH_BINS; bi++) db[bi] = 0;
 	[loop]
 	for (uint k = 0; k < range.y; k++)
 	{
@@ -397,7 +467,7 @@ PSOut ps_main(VSOut i)
 					[branch] if (q <= 6.0) I *= blob_erosion(d * tp - B.c, q, B.m0, B.m1, B.seed, B.churn, rl, tp, d, aa);   // camera at the origin
 					else I = 0.0;
 				}
-				tau += I * B.rho; kb_add(kb, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), relief_lift(B.col, rl)); em += B.em * I; wsum += I;
+				tau += I * B.rho; if (ordered) db_add(db, I * B.rho, tp, relief_lift(B.col, rl)); else kb_add(kb, I * B.rho, tp, rsqrt(2.0 * max(aa, 1e-12)), relief_lift(B.col, rl)); em += B.em * I; wsum += I;
 				dbg_rl += I * B.rho * rl; dbg_blob += I * B.rho;
 				{ float3 cc = relief_lift(B.col, rl); if (max(cc.r, max(cc.g, cc.b)) < 0.05) dbg_dark_b += I * B.rho; }
 				oc_add(oc, I * B.rho, I * max(B.em.x, max(B.em.y, B.em.z)), tp, rsqrt(2.0 * max(aa, 1e-12)));
@@ -414,7 +484,7 @@ PSOut ps_main(VSOut i)
 				float rl = 1.0;
 				[branch] if (noise.w >= 0.5 && T.nz.w > 0 && (I * T.rho >= 1e-3 || I * max(T.em.x, max(T.em.y, T.em.z)) >= 1e-3))
 					I *= tube_erosion(d * tp - T.a, tq, T.nz, rl, tp, T.b - T.a, T.s);
-				tau += I * T.rho; kb_add(kb, I * T.rho, tp, T.s, relief_lift(T.col, rl)); em += T.em * I; wsum += I;
+				tau += I * T.rho; if (ordered) db_add(db, I * T.rho, tp, relief_lift(T.col, rl)); else kb_add(kb, I * T.rho, tp, T.s, relief_lift(T.col, rl)); em += T.em * I; wsum += I;
 				dbg_rl += I * T.rho * rl;
 				{ float3 cc = relief_lift(T.col, rl); if (max(cc.r, max(cc.g, cc.b)) < 0.05) dbg_dark_t += I * T.rho; }
 				oc_add(oc, I * T.rho, I * max(T.em.x, max(T.em.y, T.em.z)), tp, T.s);
@@ -423,7 +493,7 @@ PSOut ps_main(VSOut i)
 		}
 	}
 	float a = 1.0 - exp(-tau);
-	float3 smoke = tau > 1e-9 ? kb_colour(kb, lsharp) * a : 0;
+	float3 smoke = tau > 1e-9 ? (ordered ? db_premult(db) : kb_colour(kb, lsharp) * a) : 0;
 	em *= oc_through(oc);   // the fire behind our smoke is hidden by it
 	float3 glow = 1.0 - exp(-em);
 	float gm = max(glow.r, max(glow.g, glow.b));
@@ -529,4 +599,52 @@ float4 ps_heal_put(VSOut i) : SV_Target0
 {
 	int2 l = int2(i.pos.xy) - int2(heal.xy);
 	return HealFill.Load(int3(int(heal.z) + l.x, l.y, 0));
+}
+
+// half resolution (the project lead 2026-12-18: flying through our smoke slowed the game; with the camera inside it about
+// 150-200 shapes were evaluated at every pixel): when our smoke covers most of the screen, ps_main runs at half the
+// scene's size into two small targets (Lo: colour premultiplied + transmittance, cleared to "no smoke"; LoAux: our
+// smoke's depth and opacity), and this pass puts them into the scene at full size. Each pixel takes the four nearest
+// half-size samples, weighted by distance (bilinear) and by how alike the scene depth they were made with is to its own:
+// smoke never bleeds across an edge between near and far (the cockpit frame, an aircraft). When none is alike (a thin
+// object narrower than a half-size pixel) it takes the one whose depth is closest. The depth-write pass then reads the
+// full-size aux this writes, as at full size.
+cbuffer Up : register(b3) { float4 up; };   // x, y: the half-size targets' size; z, w: the full size drawn into
+Texture2D<float4> Lo    : register(t7);
+Texture2D<float2> LoAux : register(t8);
+float up_view_z(float raw) { return raw > 1e-7 ? camU.w / raw : 1e7; }   // (reversed infinite; nothing there: far)
+PSOut ps_up(VSOut i)
+{
+	const float2 hp = i.pos.xy / up.zw * up.xy - 0.5;   // this pixel in half-size pixel units
+	const int2 n0 = int2(floor(hp));
+	const float2 f = hp - float2(n0);
+	float z0 = 1e7;
+	if (depthInfo.x > 0.5) z0 = up_view_z(LOAD_DEPTH(int2(i.pos.xy / up.zw * depthInfo.zw)));
+	float4 acc = 0;
+	float wsum = 0, best_w = -1, best_rel = 1e30;
+	int2 best = clamp(n0, int2(0, 0), int2(up.xy) - 1), nearest = best;
+	[unroll] for (int k = 0; k < 4; k++) {
+		const int2 o = int2(k & 1, k >> 1);
+		const int2 n = clamp(n0 + o, int2(0, 0), int2(up.xy) - 1);
+		const float wb = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
+		float rel = 0;
+		if (depthInfo.x > 0.5) {   // the scene depth this half-size pixel was made with (ps_main's own lookup)
+			const float zn = up_view_z(LOAD_DEPTH(int2((float2(n) + 0.5) / up.xy * depthInfo.zw)));
+			rel = abs(zn - z0) / max(min(zn, z0), 1e-3);
+		}
+		const float w = wb * exp(-rel * 40.0);   // (2.5% apart in depth: weight e^-1)
+		acc += Lo.Load(int3(n, 0)) * w; wsum += w;
+		if (w > best_w) { best_w = w; best = n; }
+		if (rel < best_rel) { best_rel = rel; nearest = n; }
+	}
+	float4 c;
+	int2 pick;
+	if (wsum > 1e-4) { c = acc / wsum; pick = best; }
+	else { c = Lo.Load(int3(nearest, 0)); pick = nearest; }   // an edge none of them shares: the closest in depth
+	if (any((asuint(c) & 0x7f800000u) == 0x7f800000u)) discard;
+	if (c.a > 0.999 && max(c.r, max(c.g, c.b)) < 1e-5 && (tiles.w & 1u) == 0) discard;   // no smoke here
+	PSOut o;
+	o.c = c;
+	o.d = LoAux.Load(int3(pick, 0));
+	return o;
 }

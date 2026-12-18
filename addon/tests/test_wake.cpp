@@ -311,6 +311,61 @@ int main(int argc, char** argv)
 			std::printf("launch core: smoke left 30 s on, laid low at the launcher %.3g, laid in the air %.3g\n", lo, hi);
 			CHECK(mcfg["damage_smoke"]["launch_core"].type == Json::Obj && hi > 0 && lo < 0.1 * hi, "launch core: low %.3g vs in the air %.3g (should be < 10%%)", lo, hi);
 		}
+		{   // its body's axis, not its flight path (the project lead 2026-12-18: an SA-10 pitching over after its vertical
+			// launch - "our smoke is not drawn from the exhaust of the rocket, but from the center"): flying level while
+			// pointing straight up, its smoke is laid under it (behind its body) and blown down, out of the nozzle
+			MissileIn m = by["SA5B55"].front();
+			m.v = V3(200, 0, 0); m.fwd = V3(0, 1, 0); m.flight = 1.0;
+			LiveTrail Tb;
+			missile_feed(Tb, m, mc, mdc);
+			const V3 laid = Tb.s.empty() ? V3() : Tb.s.back().p;
+			const V3 later = Tb.s.empty() ? V3() : trail_pos(Tb.s.back(), m.t + 0.2, mdc);
+			std::printf("body axis: smoke laid %.2f m below the missile's centre, %.2f m ahead; 0.2 s on %.1f m lower than laid\n", m.p.y - laid.y, laid.x - m.p.x, laid.y - later.y);
+			CHECK(!Tb.s.empty() && std::fabs((m.p.y - laid.y) - m.mo.xback) < 1e-6 && std::fabs(laid.x - m.p.x) < 1e-6 && later.y < laid.y - 1.0,
+			      "body axis: smoke laid %.2f m below (should be the nozzle, %.2f m), %.2f m ahead (0), %.2f m lower 0.2 s on", m.p.y - laid.y, m.mo.xback, laid.x - m.p.x, laid.y - later.y);
+			MissileIn mp; unsigned long long sq = 0;
+			CHECK(parse_missile_packet("MFXM1 1 10.0 7 X 0 0 0 100 0 0 1.0 0 0 - O 0.0000 1.0000 0.0000", mp, sq) && std::fabs(mp.fwd.y - 1.0) < 1e-9, "body axis: ' O fx fy fz' not read");
+		}
+		{   // the head: no full-width wall at the missile - thin and narrow at the nozzle, as before well behind it
+			LiveTrail Th; for (size_t k = 0; k < 120 && k < by["SA5B55"].size(); k++) missile_feed(Th, by["SA5B55"][k], mc, mdc);
+			const double tn = by["SA5B55"][std::min<size_t>(119, by["SA5B55"].size() - 1)].t + 0.01;
+			const Prims Q = trail_primitives(Th, tn, mcfg);
+			const V3 N = Th.head_p + Th.head_v * 0.01;
+			const double L = mcfg["damage_smoke"]["head_taper"]["length_radii"].d(10) * sample_r0(Th, false, mdc);
+			double near_os = 0, far_os = 0, near_s = 1e9, far_s = 0;
+			for (auto& t : Q.tubes) {
+				const double d = len((t.a + t.b) * 0.5 - N);
+				if (d < 0.1 * L) { near_os = std::max(near_os, t.rho * t.s); near_s = std::min(near_s, t.s); }
+				if (d > 1.5 * L && d < 3.0 * L) { far_os = std::max(far_os, t.rho * t.s); far_s = std::max(far_s, t.s); }
+			}
+			std::printf("head taper: at the nozzle density x width %.3g, radius %.2f m; past the taper %.3g, %.2f m (taper %.1f m)\n", near_os, near_s, far_os, far_s, L);
+			CHECK(far_os > 0 && near_os < 0.15 * far_os && near_s < 0.6 * far_s, "head taper: nozzle %.3g / %.2f m vs behind %.3g / %.2f m", near_os, near_s, far_os, far_s);
+		}
+		{   // wind (the project lead 2026-12-18): by height from MFXP1, the layers shearing a climbing trail, fading it faster
+			WindProfile wp;
+			CHECK(parse_wind_packet("MFXP1 100.0 0 0 150 3 152 4.00 0.00 1150 -10.00 0.00 3000 -20.00 5.00", wp) && wp.ok(101.0) && !wp.ok(130.0),
+			      "wind profile: MFXW1 not read");
+			{ WindProfile wx; CHECK(!parse_wind_packet("MFXW1 100.0 0 0 150 3 152 4 0 1150 -10 0 3000 -20 5", wx), "wind profile: read a wreck packet's tag (MFXW1 is the wreck's)"); }
+			const V3 w650 = wp.at(650.0);
+			CHECK(std::fabs(w650.x - (4.0 - 14.0 * (650.0 - 152.0) / 998.0)) < 1e-9 && std::fabs(wp.at(0).x - 4.0) < 1e-9 && std::fabs(wp.at(5000).z - 5.0) < 1e-9, "wind profile: at 650 m %.2f (should be -2.99)", w650.x);
+			// a missile climbing straight up through it: its smoke low drifts east, high west, 20 s on
+			LiveTrail Tw; MissileIn m = by["SA5B55"].front();
+			m.fwd = V3(0, 1, 0); m.v = V3(0, 300, 0);
+			const double t0 = m.t;
+			for (int k = 0; k <= 60; k++) { m.t = t0 + 0.05 * k; m.flight = 1.0 + 0.05 * k; m.p = V3(0, 150 + 15.0 * k, 0); m.wind = wp.at(m.p.y); missile_feed(Tw, m, mc, mdc); }
+			double lo_x = 0, hi_x = 0;
+			for (auto& q : Tw.s) { const V3 p2 = trail_pos(q, t0 + 20.0, mdc); if (q.p.y < 300) lo_x = std::max(lo_x, p2.x); if (q.p.y > 900) hi_x = std::min(hi_x, p2.x); }
+			std::printf("wind shear: 20 s on, the trail's low end %.0f m east, its high end %.0f m west\n", lo_x, -hi_x);
+			CHECK(lo_x > 30 && hi_x < -100, "wind shear: low end %.0f m, high end %.0f m (should go opposite ways)", lo_x, hi_x);
+			// stronger wind, less smoke left
+			auto amount = [](const Prims& Q) { double a = 0; for (auto& t : Q.tubes) a += t.rho * t.s * t.s * len(t.b - t.a); for (auto& b : Q.blobs) a += std::max(b.rho, 0.0); return a; };
+			LiveTrail Tc = T, Ts = T;
+			for (auto& q : Tc.s) q.wind = V3();
+			for (auto& q : Ts.s) q.wind = V3(20, 0, 0);
+			const double calm = amount(trail_primitives(Tc, tend + 15.0, mcfg)), windy = amount(trail_primitives(Ts, tend + 15.0, mcfg));
+			std::printf("wind fade: trail smoke 15 s on, calm %.3g, in 20 m/s %.3g\n", calm, windy);
+			CHECK(mdc.wfade_ref > 0 && windy < 0.7 * calm && windy > 0, "wind fade: calm %.3g, windy %.3g", calm, windy);
+		}
 		{   // missile smoke's own light: sun_white turns the day sun neutral at the same brightness
 			Json lc; JsonParser::parse(R"({"light": {"sun": [1.6, 1.41, 1.15], "sun_white": 1.0}})", lc);
 			const Light Lw(lc);
@@ -422,6 +477,40 @@ int main(int argc, char** argv)
 			for (int i = 0; i < c.n_exh + c.n_dust; i++) { LaunchPuff q; if (!launch_puff(C, i, C.t0 + 3.0, c, q)) continue; n++; R = std::max(R, len(V3(q.c.x - C.p0.x, 0, q.c.z - C.p0.z)) + q.sig.x); }
 			return R;
 		};
+		{   // one site's older clouds thinned (launch_cloud.site): whole at keep 1, about keep of the puffs at full density
+			// at keep 0.3, and the smoke falling smoothly in between - no puff popping out
+			const LaunchCfg c = l0;
+			auto total = [&](double keep, int& n, double& rmax) {
+				LaunchCloud D = C; D.keep = keep;
+				double a = 0; n = 0; rmax = 0;
+				for (int i = 0; i < c.n_exh + c.n_dust; i++) { LaunchPuff q; if (!launch_puff(D, i, D.t0 + 6.0, c, q)) continue; n++; a += q.rho * q.sig.x; }
+				return a;
+			};
+			int n1 = 0, n3 = 0, nn = 0; double r = 0;
+			const double a1 = total(1.0, n1, r), a3 = total(c.site_keep, n3, r);
+			double worst = 0, prev = a1;
+			for (int k = 1; k <= 200; k++) { const double a = total(1.0 - (1.0 - c.site_keep) * k / 200.0, nn, r); worst = std::max(worst, std::fabs(prev - a) / a1); prev = a; }
+			std::printf("launch site: a cloud whole %d puffs, thinned to keep %.2f: %d puffs, %.0f%% of its smoke; biggest step %.2f%% of it\n", n1, c.site_keep, n3, 100.0 * a3 / a1, 100.0 * worst);
+			CHECK(c.site_on && n3 < 0.5 * n1 && a3 > 0.15 * a1 && a3 < 0.5 * a1 && worst < 0.03, "launch site: %d -> %d puffs, %.2f of the smoke, step %.3f", n1, n3, a3 / a1, worst);
+		}
+		{   // the launch cloud in a surface wind: the exhaust fades faster; the heavy dust lingers, smeared along the wind's
+			// path, and its puffs drift off the wind's line
+			LaunchCloud Wc = C, Cc = C; Wc.wind = V3(15, 0, 0); Cc.wind = V3();
+			double ew = 0, ec = 0, dw = 0, dc2 = 0, xmin = 1e9, xmax = -1e9, cxmin = 1e9, cxmax = -1e9, zmin = 1e9, zmax = -1e9;
+			for (int i = 0; i < l0.n_exh + l0.n_dust; i++) {
+				const bool du = i >= l0.n_exh;
+				LaunchPuff q, q0;
+				const bool hw = launch_puff(Wc, i, Wc.t0 + 10.0, l0, q), hc = launch_puff(Cc, i, Cc.t0 + 10.0, l0, q0);
+				if (hc) (du ? dc2 : ec) += q0.rho * q0.sig.x * q0.sig.z;
+				if (hw) { (du ? dw : ew) += q.rho * q.sig.x * q.sig.z; if (du) { xmin = std::min(xmin, q.c.x); xmax = std::max(xmax, q.c.x); } }
+				if (hw && hc) { zmin = std::min(zmin, q.c.z - q0.c.z); zmax = std::max(zmax, q.c.z - q0.c.z); }
+				if (hw && hc && du) { cxmin = std::min(cxmin, q.c.x - q0.c.x); cxmax = std::max(cxmax, q.c.x - q0.c.x); }   // (how far each dust puff is carried)
+			}
+			std::printf("launch cloud in 15 m/s at 10 s: exhaust %.0f%% of calm, dust %.0f%%; dust carried %.0f m along the wind at its least .. most apart (smear), extent %.0f m; puffs %.0f m across it\n",
+			            100.0 * ew / ec, 100.0 * dw / dc2, cxmax - cxmin, xmax - xmin, zmax - zmin);
+			CHECK(l0.wfade_ref > 0 && ew < 0.7 * ec && dw > 0.7 * dc2 && (cxmax - cxmin) > 40.0 && zmax - zmin > 20.0,
+			      "launch cloud in wind: exhaust %.2f, dust %.2f of calm, smear %.0f m, %.0f m across", ew / ec, dw / dc2, cxmax - cxmin, zmax - zmin);
+		}
 		const double km = l0.size_k(0.072);
 		int nb = 0, nm = 0;
 		const double Rb = extent(1.0, nb), Rm = extent(km, nm);

@@ -4,6 +4,8 @@
 #include "../src/mfx_math.hpp"
 
 #include <cstdio>
+#include <cstring>
+#include <thread>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -498,7 +500,7 @@ int main(int argc, char** argv)
 		cv.up = cross(cv.right, cv.fwd); cv.tan_v = std::tan(0.5); cv.tan_h = cv.tan_v * 16.0 / 9.0; cv.near_m = 0.02; cv.W = 320; cv.H = 180;
 		const int tile = 16;
 		Rng rb(21);
-		int missed = 0, checked = 0, full_wrong = 0, behind_drawn = 0;
+		int missed = 0, missed_t = 0, checked = 0, full_wrong = 0, behind_drawn = 0;
 		for (int trial = 0; trial < 120; trial++) {
 			Prims P;
 			int kind = trial % 5;  // 0 ahead, 1 beside/straddling, 2 behind, 3 around the camera, 4 tube passing by
@@ -519,13 +521,16 @@ int main(int argc, char** argv)
 				if (kind == 0) off = cv.fwd * rb.uni(60, 200) + rb.normal3() * 10.0;
 				if (kind == 2) off = cv.fwd * -rb.uni(60, 200) + rb.normal3() * 5.0;
 				make_M(axes, V3(rb.uni(1, 6), rb.uni(1, 6), long_s), B.M);
-				B.rho = 0.5; B.alb = B.col = V3(0.2, 0.2, 0.2);
+				B.rho = rb.uni(0.0, 1.0) < 0.5 ? 0.5 : std::exp(rb.uni(std::log(0.002), std::log(0.5)));   // (faint ones too: tight_blobs)
+				B.alb = B.col = V3(0.2, 0.2, 0.2);
 				P.blobs.push_back(B);
 			}
-			Binned Bn;
+			Binned Bn, Bt;
 			bin(P, cv, tile, Bn);
-			std::vector<char> hit(size_t(Bn.tiles_x * Bn.tiles_y), 0);
-			for (int i = 0; i < Bn.tiles_x * Bn.tiles_y; i++) hit[size_t(i)] = Bn.range[size_t(i) * 2 + 1] > 0;
+			bin(P, cv, tile, Bt, 4096, true, {}, true);   // tight_blobs: must still cover every visibly touched pixel
+			std::vector<char> hit(size_t(Bn.tiles_x * Bn.tiles_y), 0), hit_t(hit.size(), 0);
+			for (int i = 0; i < Bn.tiles_x * Bn.tiles_y; i++) { hit[size_t(i)] = Bn.range[size_t(i) * 2 + 1] > 0; hit_t[size_t(i)] = Bt.range[size_t(i) * 2 + 1] > 0; }
+			const double rho_v = P.tubes.empty() ? P.blobs[0].rho : 0.5;
 			int vis = 0;
 			for (int y = 0; y < cv.H; y += 2)
 				for (int x = 0; x < cv.W; x += 2) {
@@ -533,17 +538,140 @@ int main(int argc, char** argv)
 					V3 d = norm(cv.fwd + cv.right * (nx * cv.tan_h) + cv.up * (ny * cv.tan_v));
 					double I = P.tubes.empty() ? blob_integral(V3(), d, P.blobs[0].c - cv.pos, P.blobs[0].M, 1e7)
 					                           : tube_integral(V3(), d, P.tubes[0].a - cv.pos, P.tubes[0].b - cv.pos, P.tubes[0].s, 1e7);
-					if (I * 0.5 < 1e-3) continue;   // not visibly touched
+					if (I * rho_v < 1e-3) continue;   // not visibly touched
 					vis++; checked++;
 					if (!hit[size_t((y / tile) * Bn.tiles_x + x / tile)]) missed++;
+					if (!hit_t[size_t((y / tile) * Bn.tiles_x + x / tile)]) missed_t++;
 				}
 			if (kind == 2 && Bn.busy_tiles > 0 && vis == 0) behind_drawn++;
 			if (kind == 0 && Bn.busy_tiles == size_t(Bn.tiles_x * Bn.tiles_y) && vis < cv.W * cv.H / 8) full_wrong++;
 		}
 		CHECK(checked > 1000 && missed == 0, "binning dropped %d of %d visibly touched pixels", missed, checked);
+		CHECK(missed_t == 0, "tight_blobs binning dropped %d of %d visibly touched pixels", missed_t, checked);
 		CHECK(behind_drawn == 0, "%d shapes entirely behind the camera were still binned", behind_drawn);
 		CHECK(full_wrong == 0, "%d small shapes ahead were binned as whole-screen", full_wrong);
 		std::printf("binning: %d visible pixels checked, %d missed\n", checked, missed);
+	}
+
+	// a tube seen along its own axis from inside it (the project lead 2026-12-18: rings round where a trail points): the
+	// depth its smoke is sampled at stays on the tube and moves smoothly as the ray turns through the axis
+	{
+		const V3 a(0.3, 0.2, 5), b(0.3, 0.2, 65);
+		double worst = 0, prev = -1, lo = 1e30, hi = -1e30;
+		for (double e = -0.08; e <= 0.08; e += 0.0005) {
+			double tc = 0;
+			tube_integral(V3(), norm(V3(e, 0.3 * e, 1)), a, b, 3.0, 1e7, &tc);
+			lo = std::min(lo, tc); hi = std::max(hi, tc);
+			if (prev >= 0) worst = std::max(worst, std::fabs(tc - prev));
+			prev = tc;
+		}
+		CHECK(lo > 4 && hi < 66 && worst < 0.5, "along a tube: its smoke's depth leaves the tube or jumps (%.1f .. %.1f m, worst step %.2f m)", lo, hi, worst);
+		std::printf("along a tube: smoke depth %.1f .. %.1f m, worst step %.3f m\n", lo, hi, worst);
+	}
+
+	// the camera on a segment's extended axis, 100 m before it (the ring dipole where a trail points): rays near the axis
+	// get what is really along them - against a brute-force sum along each ray - and nothing changes suddenly
+	{
+		const V3 a(0.4, 0.1, 100), b(0.4, 0.1, 130);
+		const double s = 2.0;
+		double worst = 0;
+		auto sweep = [&](double step, bool check) {
+			double wj = 0, prev = -1;
+			for (double e = -0.06; e <= 0.06; e += step) {
+				const V3 d = norm(V3(e, 0.7 * e, 1));
+				const double I = tube_integral(V3(), d, a, b, s, 1e7);
+				if (check) {
+					double ref = 0;
+					for (double t = 0; t < 200; t += 0.01) {
+						const V3 p = d * t - a;
+						if (p.z < 0 || p.z > 30) continue;   // (the axis is z)
+						ref += std::exp(-(p.x * p.x + p.y * p.y) / (s * s)) * 0.01;
+					}
+					worst = std::max(worst, std::fabs(I - ref));
+				}
+				if (prev >= 0) wj = std::max(wj, std::fabs(I - prev));
+				prev = I;
+			}
+			return wj;
+		};
+		const double j4 = sweep(0.0004, true), j1 = sweep(0.0001, false);   // a jump stays as large at the finer step
+		CHECK(worst < 3.0 && j1 < 0.4 * j4, "along a segment from far: off by up to %.2f (of up to 30); worst change %.3f / %.3f at steps of 4 / 1", worst, j4, j1);
+		std::printf("along a segment from 100 m: off by up to %.2f of 30 against a brute-force sum; worst change %.3f / %.3f at steps of 4 / 1\n", worst, j4, j1);
+	}
+
+	// a free end seen square on (the project lead 2026-12-18: where a motor cuts out or the burst starts "our smoke ends
+	// with a hard square edge"): it fades over the tube's radius - no steeper than across a joint
+	{
+		const V3 a(0, 0, 60), b(12, 0, 60);
+		double prev = -1, top = 1e-9, st = 0;
+		for (double x = 9.0; x <= 15.0; x += 0.05) {
+			const double I = tube_integral(V3(), norm(V3(x, 0, 60)), a, b, 1.0, 1e7);
+			if (prev >= 0) st = std::max(st, std::fabs(I - prev));
+			prev = I; top = std::max(top, I);
+		}
+		CHECK(st / top < 0.06, "a free end is cut off square: steepest 5 cm change %.3f of the tube's smoke", st / top);
+		std::printf("free end square on: steepest 5 cm change %.3f of the tube's smoke\n", st / top);
+	}
+
+	// smoke in depth order (DepthBins, the project lead 2026-12-18: "our smoke should not be visible behind our smoke"):
+	// a dense puff in front hides a dense one behind it, whichever colour; and nothing jumps as the one behind moves
+	// through the bins
+	{
+		auto puff = [](double z, double sig, double rho, double grey) {
+			Blob b; b.c = V3(0, 0, z);
+			for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) b.M[i][j] = i == j ? 1.0 / (sig * sig) : 0.0;
+			b.rho = rho; b.alb = b.col = V3(grey, grey, grey); b.em = V3();
+			return b;
+		};
+		auto colour_of = [](const Prims& P) { Shaded sh = shade(V3(), V3(0, 0, 1), 1e7, P); const double a = 1 - sh.trans; return a > 1e-9 ? sh.col.x / a : 0.0; };
+		Prims P;
+		P.order_lo = std::log(20.0); P.order_k = (DEPTH_BINS - 1) / (std::log(2000.0) - std::log(20.0));
+		P.blobs = {puff(60, 6, 0.6, 0.9), puff(300, 20, 0.2, 0.05)};   // both about optical depth 6 through the middle
+		const double white_front = colour_of(P);
+		P.blobs = {puff(60, 6, 0.6, 0.05), puff(300, 20, 0.2, 0.9)};
+		const double dark_front = colour_of(P);
+		Prims Q = P; Q.order_k = 0; Q.layers = 6; Q.layer_sharp = 1.0;
+		Q.blobs = {puff(60, 6, 0.6, 0.9), puff(300, 20, 0.2, 0.05)};
+		const double old_white_front = colour_of(Q);
+		CHECK(white_front > 0.85 && dark_front < 0.1, "depth order: the front puff must hide the one behind (white in front %.3f, dark in front %.3f)", white_front, dark_front);
+		// a cloud of many puffs over 40-90 m in front of a dense dark trail at 400 m (the ghosts in DCS): the old layering
+		// reads one linear trend off the whole ray, and the trail behind shows through
+		auto cloud = [&](double grey_front, double grey_back) {
+			std::vector<Blob> v;
+			for (int i = 0; i < 10; i++) v.push_back(puff(40 + 5.5 * i, 5, 0.6 / 10 * 10 / std::sqrt(3.14159) / 5 * 6, grey_front));
+			v.push_back(puff(400, 15, 0.25, grey_back));
+			return v;
+		};
+		P.blobs = cloud(0.9, 0.05); Q.blobs = P.blobs;
+		const double bins_cloud = colour_of(P), old_cloud = colour_of(Q);
+		CHECK(bins_cloud > 0.85, "depth order: a deep white cloud must hide the dark trail behind it (%.3f; old layering %.3f)", bins_cloud, old_cloud);
+		// a thinner white veil (optical depth ~2, 86% opaque) in front of a dense dark mass (~6) at 400 m: the ghost case -
+		// the right colour is the veil's over the 14% of the mass that shows through it (exact front to back)
+		{
+			const double s1 = 8, s2 = 15, t1 = 2.0, t2 = 6.0;   // optical depth through each puff's middle = rho sqrt(pi) sigma
+			P.blobs = {puff(60, s1, t1 / (1.7724538509 * s1), 0.9), puff(400, s2, t2 / (1.7724538509 * s2), 0.05)};
+			Q.blobs = P.blobs;
+			const double ref = (0.9 * (1 - std::exp(-t1)) + 0.05 * std::exp(-t1) * (1 - std::exp(-t2))) / (1 - std::exp(-t1 - t2));
+			const double vb = colour_of(P), vo = colour_of(Q);
+			CHECK(std::fabs(vb - ref) < 0.03, "depth order: veil before a dark mass %.3f, should be %.3f (old layering %.3f)", vb, ref, vo);
+			std::printf("depth order: a white veil (86%%) before a dark mass: %.3f, exact %.3f, old layering %.3f\n", vb, ref, vo);
+		}
+		// continuity: the one behind swept from in front of the white puff to far behind it, through every bin edge, in
+		// steps of 1% and of 0.1%: a jump stays as large at the finer step, a smooth change shrinks with it
+		auto worst_step = [&](double r) {
+			double worst = 0, prev = -1;
+			for (double z = 25; z < 1500; z *= r) {
+				P.blobs = {puff(60, 6, 0.6, 0.9), puff(z, 6, 0.6, 0.05)};
+				const double c = colour_of(P);
+				if (prev >= 0) worst = std::max(worst, std::fabs(c - prev));
+				prev = c;
+			}
+			return worst;
+		};
+		const double w1 = worst_step(1.01), w01 = worst_step(1.001);
+		CHECK(w01 < w1 * 0.25, "depth order: the colour jumps (worst change %.4f at 1%% steps, %.4f at 0.1%%)", w1, w01);
+		std::printf("depth order: white in front %.3f, dark in front %.3f (old layering %.3f); deep white cloud before a dark trail %.3f (old layering %.3f); worst change %.4f / %.4f at 1%% / 0.1%% steps\n",
+		            white_front, dark_front, old_white_front, bins_cloud, old_cloud, w1, w01);
 	}
 
 	// off-screen skip is safe: whenever shot_on_screen says no, the shot's real primitives bin to no tiles
@@ -895,6 +1023,26 @@ int main(int argc, char** argv)
 		Binned B;
 		bin(all, cv, 32, B);
 		CHECK(B.nz.on > 0.5 && B.layers == one.layers, "binning lost the billow noise / layering settings");
+		{   // binning on several threads gives exactly what one pass gives (chunks put together in order): many chunks,
+			// run backwards and on threads
+			Prims many;
+			for (int r = 0; r < 7; r++) merge(many, one);
+			Binned A1, A2;
+			bin(many, cv, 32, A1);
+			const ParFor par = [](size_t n, const std::function<void(size_t)>& f) {
+				std::vector<std::thread> ts;
+				for (size_t i = n; i-- > 0;) ts.emplace_back([&f, i] { f(i); });
+				for (auto& t : ts) t.join();
+			};
+			bin(many, cv, 32, A2, 4096, true, par);
+			const bool same = A1.tubes.size() == A2.tubes.size() && A1.blobs.size() == A2.blobs.size() && A1.list == A2.list && A1.range == A2.range &&
+			                  A1.culled == A2.culled && A1.max_per_tile == A2.max_per_tile && A1.busy_tiles == A2.busy_tiles &&
+			                  std::memcmp(A1.tubes.data(), A2.tubes.data(), A1.tubes.size() * sizeof(GTube)) == 0 &&
+			                  std::memcmp(A1.blobs.data(), A2.blobs.data(), A1.blobs.size() * sizeof(GBlob)) == 0;
+			CHECK(same && many.blobs.size() + many.tubes.size() > 3 * 256, "threaded binning differs from one pass (%zu shapes, list %zu vs %zu)",
+			      many.blobs.size() + many.tubes.size(), A1.list.size(), A2.list.size());
+			CHECK(A1.blob_entries + A1.tube_entries >= A1.list.size() && A1.blob_entries > 0, "entry counts by kind wrong");
+		}
 		double worst = 0;
 		int turned = 0;
 		for (auto& g : B.blobs) {
@@ -980,11 +1128,13 @@ int main(int argc, char** argv)
 			const Tube& A = P.tubes[i]; const Tube& B = P.tubes[i + 1];
 			bulged += A.nk > 0;
 			if (!(A.nk > 0 && B.nk == A.nk && A.jb > 0 && B.ja == A.jb && len(A.b - B.a) < 1e-6)) continue;
-			// at the joint both segments look the noise up at about the same place (the texture repeats every 64 texels);
-			// they differ by how the smoke has been pulled about since it was shed, and the joint's cross-fade covers that
-			V3 d = ((A.b - A.a) * A.nk + A.no) - B.no;
-			for (double* c : {&d.x, &d.y, &d.z}) *c = std::fabs(*c - 64.0 * std::round(*c / 64.0));
-			miss.push_back(std::max({d.x, d.y, d.z}));
+			// at the joint both segments look the noise up at the same place: tube_erosion's along coordinate, A's at its
+			// end b (no.y) = B's at its end a (no.x) (each kept under 8192 by a multiple of it), and the same roll (no.z).
+			// (Before 2026-12-18 these tubes carried a 3-D offset from an older lookup, which tube_erosion read as along /
+			// roll: up to ~60 texels in one short segment, "tiger striping" on the burst's streamers)
+			double da = std::fabs(A.no.y - B.no.x);
+			da = std::fabs(da - 8192.0 * std::round(da / 8192.0));
+			miss.push_back(std::max(da, std::fabs(A.no.z - B.no.z)));
 			joined++;
 		}
 		std::sort(miss.begin(), miss.end());
@@ -1031,6 +1181,8 @@ int main(int argc, char** argv)
 				const V3 eye = A.b + side * 300.0;
 				Prims two;
 				two.tubes = {A, Bt};
+				// (trail_blend 0: a 1 mm joint - a hard cut; a width of 0 would be a free end, which fades over the radius)
+				if (c["trail_blend"].d(0.5) <= 0) { two.tubes[0].jb = 1e-3; two.tubes[1].ja = 1e-3; }
 				double prev_t = -1, top_t = 1e-9, st = 0;
 				for (double x = -1.5; x <= 1.5; x += 0.05) {
 					Shaded sh = shade(eye, norm(A.b + u * x - eye), 1e7, two);

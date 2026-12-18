@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace mfx {
 
@@ -27,6 +28,7 @@ struct MissileIn {
 	double t = 0, flight = -1;   // flight: s since launch (< 0 unknown)
 	std::string name;
 	V3 p, v, wind;
+	V3 fwd;   // its body's axis (" O fx fy fz"; zero: not sent - along its velocity)
 	MotorIn mo;
 	ShotIn::Ground ground;   // " G cx cz g ...": the terrain round where it was first seen (its launcher; first seconds only)
 };
@@ -59,6 +61,14 @@ inline bool parse_missile_packet(const char* s, MissileIn& m, unsigned long long
 		}
 	}
 	(void)d;
+	// " O fx fy fz": its body's axis (the nozzle behind it, the exhaust out along it)
+	if (const char* op = std::strstr(s + 6 + n, " O ")) {
+		double fx, fy, fz;
+		if (std::sscanf(op + 3, "%lf %lf %lf", &fx, &fy, &fz) == 3 && std::isfinite(fx) && std::isfinite(fy) && std::isfinite(fz)) {
+			const V3 f(fx, fy, fz);
+			if (len(f) > 0.5) m.fwd = norm(f);
+		}
+	}
 	// " G cx cz g ..." at the end: the terrain round its launcher, the burst lines' ground block (first seconds only)
 	if (const char* gp = std::strstr(s + 6 + n, " G ")) {
 		double cx = 0, cz = 0; int k = 0;
@@ -67,6 +77,44 @@ inline bool parse_missile_packet(const char* s, MissileIn& m, unsigned long long
 			if (parse_ground(gp + 3 + k, g)) { g.cx = cx; g.cz = cz; m.ground = std::move(g); }
 		}
 	}
+	return true;
+}
+
+// the wind by height round the camera (MFXP1 t cx cz gy n  y wx wz ...; mfx_logic.lua send_wind): each bit of smoke
+// takes the wind at its own height (the project lead 2026-12-18: "the layers of wind shear should be visible in the
+// contrails"), the launch clouds the wind at the surface
+struct WindProfile {
+	double t = -1e9, gy = 0;
+	std::vector<double> y;
+	std::vector<V3> w;
+	bool ok(double now) const { return y.size() >= 2 && std::fabs(now - t) < 15.0; }
+	V3 at(double h) const
+	{
+		if (y.empty()) return V3();
+		if (h <= y.front()) return w.front();
+		if (h >= y.back()) return w.back();
+		size_t i = 1;
+		while (i < y.size() && y[i] < h) i++;
+		const double u = (h - y[i - 1]) / std::max(y[i] - y[i - 1], 1e-6);
+		return w[i - 1] * (1.0 - u) + w[i] * u;
+	}
+};
+inline bool parse_wind_packet(const char* s, WindProfile& P)
+{
+	if (std::strncmp(s, "MFXP1 ", 6) != 0) return false;
+	double t, cx, cz, gy; int n = 0, k = 0;
+	if (std::sscanf(s + 6, "%lf %lf %lf %lf %d%n", &t, &cx, &cz, &gy, &n, &k) != 5 || n < 2 || n > 64 || !std::isfinite(t) || !std::isfinite(gy)) return false;
+	WindProfile R; R.t = t; R.gy = gy;
+	const char* p = s + 6 + k;
+	for (int i = 0; i < n; i++) {
+		double y, wx, wz; int m = 0;
+		if (std::sscanf(p, "%lf %lf %lf%n", &y, &wx, &wz, &m) != 3 || !std::isfinite(y) || !std::isfinite(wx) || !std::isfinite(wz) || std::fabs(wx) > 500 || std::fabs(wz) > 500) return false;
+		p += m;
+		if (!R.y.empty() && y <= R.y.back()) continue;   // (heights rising)
+		R.y.push_back(y); R.w.push_back(V3(wx, 0, wz));
+	}
+	if (R.y.size() < 2) return false;
+	P = std::move(R);
 	return true;
 }
 
@@ -143,7 +191,7 @@ inline MotorSmoke missile_feed(LiveTrail& T, const MissileIn& m, const MotorSmok
 	AirIn a;
 	a.id = m.id; a.kind = 1; a.t = m.t; a.p = m.p; a.v = m.v; a.wind = m.wind; a.type = m.name;
 	const double sp = len(m.v);
-	a.f = sp > 1 ? m.v / sp : V3(1, 0, 0);
+	a.f = len(m.fwd) > 0.5 ? m.fwd : (sp > 1 ? m.v / sp : V3(1, 0, 0));   // (its body's axis: the nozzle behind it, the exhaust along it)
 	a.length = m.mo.xback / std::max(dc.plane_aft, 0.05);   // the emitter: at its nozzle
 	a.damage = ms.op > 0 ? 0.5 : 0.0;   // (below min_damage: nothing laid, the trail's head stops)
 	T.missile = true;

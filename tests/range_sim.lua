@@ -24,16 +24,22 @@ timer = {getTime = function() return T end, scheduleFunction = function(f, a, t)
 local ammo, bad = 6, 0
 coalition.addGroup = function(cid, cat, g)
 	if not (g.name and g.units[1].type and g.units[1].x and g.units[1].y) then bad = bad + 1 end
-	if cat == 2 then   -- an SA-11 battery (DCS's names), always in the same place
-		local types = {}
-		for _, u in ipairs(g.units) do types[u.type] = (types[u.type] or 0) + 1 end
-		if types["SA-11 Buk SR 9S18M1"] ~= 1 or types["SA-11 Buk CC 9S470M1"] ~= 1 or types["SA-11 Buk LN 9A310M1"] ~= 2 then bad = bad + 1 end
+	if cat == 2 then   -- a battery from the range's list (its units as listed), each kind always in its own place
+		local kind = g.name:match("^MFX range (%S+) %d+$")
+		local b
+		for _, x in ipairs(mfx_range.batteries) do if x.kind == kind then b = x end end
+		if not b or #g.units ~= #b.units then bad = bad + 1
+		else for i, u in ipairs(g.units) do if u.type ~= b.units[i][1] then bad = bad + 1 end end end
 		local here = string.format("%.1f %.1f", g.units[1].x, g.units[1].y)
-		SAM_AT = SAM_AT or here
-		if here ~= SAM_AT then bad = bad + 1 end
+		SAM_AT = SAM_AT or {}
+		SAM_AT[kind or "?"] = SAM_AT[kind or "?"] or here
+		if here ~= SAM_AT[kind or "?"] then bad = bad + 1 end
+		KINDS = KINDS or {}
+		KINDS[#KINDS + 1] = kind
 	end
 	if cat ~= 2 and not (#g.route.points == 3 and g.units[1].alt and g.units[1].speed) then bad = bad + 1 end
-	if cat ~= 2 and g.units[1].alt > 2100 then bad = bad + 1 end   -- under the cloud deck
+	-- every target at msl_m when it is set (above the cloud deck: the project lead 2026-12-18, 17,000 ft), else under the deck
+	if cat ~= 2 and (mfx_range.msl_m and math.abs(g.units[1].alt - mfx_range.msl_m) > 0.5 or not mfx_range.msl_m and g.units[1].alt > 2100) then bad = bad + 1 end
 	if cat ~= 2 then   -- along the runway, either way
 		local p0, p2 = g.route.points[1], g.route.points[3]
 		local h = math.deg(math.atan2(p2.y - p0.y, p2.x - p0.x)) % 180
@@ -63,12 +69,16 @@ end
 mfx_range.stop("test")
 local n_sam, n_air, n_out, errs, left = 0, 0, 0, 0, 0
 for _, l in ipairs(logs) do
-	if l:find("SA%-11 %d+ put down") then n_sam = n_sam + 1 end
+	if l:find("MFX range %S+ %d+ put down") then n_sam = n_sam + 1 end
 	if l:find(" in at ") then n_air = n_air + 1 end
 	if l:find("out of missiles") then n_out = n_out + 1 end
 	if l:find("error") or l:find("could not") then errs = errs + 1 end
 end
 for _ in pairs(groups) do left = left + 1 end
+if mfx_range.hold then   -- held on one kind: every battery that kind
+	for _, k in ipairs(KINDS or {}) do if k ~= mfx_range.hold then bad = bad + 1 end end
+elseif KINDS and #KINDS >= 2 and KINDS[1] == KINDS[2] then bad = bad + 1 end   -- the next battery is another kind
+print("RANGE kinds " .. table.concat(KINDS or {}, " "))
 print(string.format("RANGE sams %d aircraft %d emptied %d errors %d bad %d left %d", n_sam, n_air, n_out, errs, bad, left))
 -- the reload: asked once, after the fifth launch (T 80) and its 25 s to play out
 print(string.format("RELOAD at %s", tostring(RELOAD_AT)))

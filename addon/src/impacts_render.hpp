@@ -28,6 +28,7 @@ public:
 		rel(ps_dms_); rel(ps_dss_); rel(dss_write_); rel(aux_tex_); rel(aux_rtv_); rel(aux_srv_); rel(dsv_); dsv_res_ = nullptr; aux_w_ = aux_h_ = aux_n_ = 0;
 		rel(ps_probe_); rel(rs_scissor_); rel(cb_probe_);
 		rel(ps_hgm_); rel(ps_hgs_); rel(ps_hput_); rel(cb_heal_); rel(blend_rgb_); rel(heal_tex_); rel(heal_rtv_); rel(heal_srv_); heal_w_ = 0;
+		rel(ps_upm_); rel(ps_ups_); rel(cb_up_); rel(lo_tex_); rel(lo_rtv_); rel(lo_srv_); rel(loa_tex_); rel(loa_rtv_); rel(loa_srv_); lo_w_ = lo_h_ = 0;
 		rel(light_srv_); rel(light_tex_); light_w_ = 0;
 		rel(scene_srv_); scene_res_ = nullptr; rel(scene_rtv_); scene_rtv_res_ = nullptr;
 		for (auto& b : bufs_) { rel(b.buf); rel(b.srv); b.cap = 0; }
@@ -109,9 +110,13 @@ public:
 	std::string light_note;   // (what the scene light did last, for the log: format, samples, made or why not)
 	bool draw(ID3D11DeviceContext* ctx, ID3D11Texture2D* bb, ID3D11Resource* depth, const CamView& cv, const Binned& B,
 	          int tile, uint32_t debug_flags, const LogFn& log, float gain = 1.0f, float expo_cur = 0.0f, float expo_ref = 0.0f,
-	          float glow_gain = 1.0f, float depth_write_alpha = 0.0f, float scene_light = 0.0f, float scene_light_mip = 5.0f)
+	          float glow_gain = 1.0f, float depth_write_alpha = 0.0f, float scene_light = 0.0f, float scene_light_mip = 5.0f,
+	          const CamView* full = nullptr)
 	{
+		// full: drawing at half size - cv (and B's tiles) are the half-size view, full the scene's own (see ps_up)
 		if (!dev_ || B.list.empty()) return false;
+		const bool half = full != nullptr && ps_upm_ && ps_ups_ && cb_up_ && lo_for(UINT(cv.W), UINT(cv.H));
+		if (full && !half) return false;   // (the caller draws at full size instead)
 		ID3D11DeviceContext1* c1 = nullptr;
 		if (FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1)))) return false;
 		bool ok = upload(ctx, 0, B.tubes.data(), B.tubes.size(), sizeof(GTube)) &&
@@ -148,6 +153,7 @@ public:
 			f.lift[0] = float(B.nz.lift_top); f.lift[1] = 0.0f; f.lift[2] = scene_light_mip; f.lift[3] = float(B.nz.glow_through);   // (lift.y: scene light, set below once its copy is made)
 			f.noise6[0] = float(B.nz.c_detail); f.noise6[1] = float(B.nz.c_edge); f.noise6[2] = float(B.nz.c_wisp); f.noise6[3] = float(B.nz.c_sharp);
 			f.lift[1] = scene_light > 0 && light_ok_for(bb) ? scene_light : 0.0f;
+			f.order[0] = float(B.order_lo); f.order[1] = float(B.order_k); f.order[2] = B.order_k > 0 ? 1.0f : 0.0f; f.order[3] = 0.0f;
 			D3D11_MAPPED_SUBRESOURCE m;
 			if (FAILED(ctx->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) ok = false;
 			else { std::memcpy(m.pData, &f, sizeof f); ctx->Unmap(cb_, 0); }
@@ -172,6 +178,34 @@ public:
 			// then a depth-only pass writes them into DCS's scene depth
 			const bool wd = depth_write_alpha > 0 && dsrv && aux_for(bb, ms) && dsv_for(depth) && ps_dms_ && ps_dss_ && dss_write_;
 			ID3D11RenderTargetView* main_rtv = bb_rtv_;
+			if (half) {
+				// the smoke at half size into the small targets (no blending: each pixel's own value; none = no smoke)
+				const float none_c[4] = {0, 0, 0, 1}, zero[4] = {0, 0, 0, 0};
+				ctx->ClearRenderTargetView(lo_rtv_, none_c);
+				ctx->ClearRenderTargetView(loa_rtv_, zero);
+				ID3D11RenderTargetView* rts[2] = {lo_rtv_, loa_rtv_};
+				ctx->OMSetRenderTargets(2, rts, nullptr);
+				ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+				ctx->OMSetDepthStencilState(dss_, 0);
+				ctx->RSSetState(rs_);
+				ctx->RSSetViewports(1, &vp);
+				q_begin(ctx);
+				ctx->Draw(3, 0);
+				// then into the scene at full size
+				ctx->OMSetRenderTargets(0, nullptr, nullptr);
+				D3D11_MAPPED_SUBRESOURCE mu;
+				if (SUCCEEDED(ctx->Map(cb_up_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mu))) {
+					const float u[4] = {float(cv.W), float(cv.H), float(full->W), float(full->H)};
+					std::memcpy(mu.pData, u, sizeof u);
+					ctx->Unmap(cb_up_, 0);
+				}
+				ctx->PSSetConstantBuffers(3, 1, &cb_up_);
+				ID3D11ShaderResourceView* lo2[2] = {lo_srv_, loa_srv_};
+				ctx->PSSetShaderResources(7, 2, lo2);
+				ctx->PSSetShader(ms ? ps_upm_ : ps_ups_, nullptr, 0);
+				const D3D11_VIEWPORT vpf{0, 0, float(full->W), float(full->H), 0, 1};
+				ctx->RSSetViewports(1, &vpf);
+			}
 			if (wd) {
 				const float zero[4] = {0, 0, 0, 0};
 				ctx->ClearRenderTargetView(aux_rtv_, zero);
@@ -184,9 +218,9 @@ public:
 			ctx->OMSetBlendState(blend_, bf, 0xffffffff);
 			ctx->OMSetDepthStencilState(dss_, 0);
 			ctx->RSSetState(rs_);
-			ctx->RSSetViewports(1, &vp);
-			q_begin(ctx);
+			if (!half) { ctx->RSSetViewports(1, &vp); q_begin(ctx); }
 			ctx->Draw(3, 0);
+			if (half) { ID3D11ShaderResourceView* off2[2] = {}; ctx->PSSetShaderResources(7, 2, off2); }
 			if (wd) {
 				ID3D11ShaderResourceView* off[1] = {nullptr};
 				ctx->PSSetShaderResources(4, 1, off);   // the scene depth becomes the depth target: not also a texture
@@ -312,6 +346,7 @@ public:
 		return true;
 	}
 
+	bool half_ready() const { return ps_upm_ && ps_ups_ && cb_up_; }   // (the half-size upsample compiled)
 	std::string depth_path;  // how depth is read, for the status file
 	bool depth_written = false;   // last frame wrote our smoke's depth into DCS's scene depth
 	double gpu_ms = -1;      // last measured GPU time of our draw (-1 = not yet)
@@ -337,6 +372,29 @@ private:
 	ID3D11Resource* dsv_res_ = nullptr;
 	ID3D11DepthStencilView* dsv_ = nullptr;
 	ID3D11PixelShader* ps_probe_ = nullptr;
+	ID3D11PixelShader *ps_upm_ = nullptr, *ps_ups_ = nullptr;   // half size: the upsample into the scene (scene depth MSAA / not)
+	ID3D11Buffer* cb_up_ = nullptr;
+	ID3D11Texture2D *lo_tex_ = nullptr, *loa_tex_ = nullptr;
+	ID3D11RenderTargetView *lo_rtv_ = nullptr, *loa_rtv_ = nullptr;
+	ID3D11ShaderResourceView *lo_srv_ = nullptr, *loa_srv_ = nullptr;
+	UINT lo_w_ = 0, lo_h_ = 0;
+	// the half-size targets: colour + transmittance (16-bit float, as the scene) and our smoke's depth + opacity
+	bool lo_for(UINT w, UINT h)
+	{
+		if (lo_tex_ && loa_tex_ && lo_w_ == w && lo_h_ == h) return true;
+		rel(lo_tex_); rel(lo_rtv_); rel(lo_srv_); rel(loa_tex_); rel(loa_rtv_); rel(loa_srv_); lo_w_ = lo_h_ = 0;
+		if (!dev_ || w == 0 || h == 0) return false;
+		D3D11_TEXTURE2D_DESC t{w, h, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+		D3D11_TEXTURE2D_DESC ta = t; ta.Format = DXGI_FORMAT_R32G32_FLOAT;
+		if (FAILED(dev_->CreateTexture2D(&t, nullptr, &lo_tex_)) || FAILED(dev_->CreateRenderTargetView(lo_tex_, nullptr, &lo_rtv_)) ||
+		    FAILED(dev_->CreateShaderResourceView(lo_tex_, nullptr, &lo_srv_)) || FAILED(dev_->CreateTexture2D(&ta, nullptr, &loa_tex_)) ||
+		    FAILED(dev_->CreateRenderTargetView(loa_tex_, nullptr, &loa_rtv_)) || FAILED(dev_->CreateShaderResourceView(loa_tex_, nullptr, &loa_srv_))) {
+			rel(lo_tex_); rel(lo_rtv_); rel(lo_srv_); rel(loa_tex_); rel(loa_rtv_); rel(loa_srv_);
+			return false;
+		}
+		lo_w_ = w; lo_h_ = h;
+		return true;
+	}
 	ID3D11RasterizerState* rs_scissor_ = nullptr;
 	ID3D11Buffer* cb_probe_ = nullptr;
 	ID3D11PixelShader *ps_hgm_ = nullptr, *ps_hgs_ = nullptr, *ps_hput_ = nullptr;
@@ -547,6 +605,16 @@ private:
 			} else { rel(a); rel(b); rel(c); }
 		}
 		rel(bhm); rel(bhs); rel(bhp);
+		ID3DBlob *bum = nullptr, *bus = nullptr;
+		if (one("ps_up", "ps_5_0", true, &bum) && one("ps_up", "ps_5_0", false, &bus)) {
+			ID3D11PixelShader *a = nullptr, *b = nullptr;
+			if (SUCCEEDED(dev_->CreatePixelShader(bum->GetBufferPointer(), bum->GetBufferSize(), nullptr, &a)) &&
+			    SUCCEEDED(dev_->CreatePixelShader(bus->GetBufferPointer(), bus->GetBufferSize(), nullptr, &b))) {
+				rel(ps_upm_); rel(ps_ups_); ps_upm_ = a; ps_ups_ = b;
+			} else { rel(a); rel(b); }
+		}
+		rel(bum); rel(bus);
+		if (!cb_up_) { D3D11_BUFFER_DESC cbd{16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0}; dev_->CreateBuffer(&cbd, nullptr, &cb_up_); }
 		ID3DBlob* bp = nullptr;
 		if (one("ps_probe", "ps_5_0", false, &bp)) {
 			ID3D11PixelShader* a = nullptr;

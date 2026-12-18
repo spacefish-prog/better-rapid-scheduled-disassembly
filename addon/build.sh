@@ -16,6 +16,8 @@ clang++ -std=c++20 -O2 -Wall -Wextra -o build/test_wake tests/test_wake.cpp
 ./build/test_wake ..
 clang++ -std=c++20 -O2 -Wall -Wextra -o build/test_impacts tests/test_impacts.cpp
 ./build/test_impacts ..
+clang++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -o build/test_trail_occlusion tests/test_trail_occlusion.cpp
+./build/test_trail_occlusion
 [ "${1:-}" = test ] && exit 0
 
 # ReShade (MSVC) and MinGW return structs from C++ methods differently: any ReShade API call that RETURNS a struct

@@ -876,8 +876,12 @@ inline void debris_primitives(const Wreck& W, size_t bi, double now, const Wreck
 				if (rho > 1e-4) {
 					Tube t{q, prev, r, rho, L ? L->lit(st_alb) : V3(), V3()};
 					t.nk = 16.0 / std::max(2.0 * r, 0.25);   // ragged, wispy edges (the trails' bulges)
-					const V3 x = (q - W.p0) * t.nk + V3(double(h % 61), double(h % 37), double(h % 53));
-					t.no = V3(std::fmod(std::fabs(x.x), 64.0), std::fmod(std::fabs(x.y), 64.0), std::fmod(std::fabs(x.z), 64.0));
+					// tube_erosion's coordinates (as damage_trail.hpp bulges): along = each end's distance from where the
+					// piece started, in noise units (adjacent segments share their ends), roll = one angle per piece. (Was a
+					// 3-D offset from the older lookup: up to ~60 texels in one segment - "tiger striping" on the streamers)
+					const double k_al = t.nk / 8.0, off = double(h % 997) * 3.1;   // (8: damage_smoke.bulge_along_stretch as shipped)
+					const double ua = len(q - p0) * k_al + off, ub = len(prev - p0) * k_al + off, base = 8192.0 * std::floor(std::min(ua, ub) / 8192.0);
+					t.no = V3(ua - base, ub - base, std::fmod(double(h % 6283) * 0.001, 6.283185));
 					P.tubes.push_back(t);
 				}
 			}

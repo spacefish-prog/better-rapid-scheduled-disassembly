@@ -183,6 +183,10 @@ for f = 1, 900 do   -- 15 s
 		OBJ["919"] = {Name = "AIM_9X", Type = {level1 = 4, level2 = 4, level3 = 7, level4 = 107}, Position = {x = -2000, y = 2000, z = 400 * L}}
 		OBJ["121"] = {Name = "SA-6 3M9", Type = {level1 = 4, level2 = 4, level3 = 34, level4 = 1}, Position = {x = 2500, y = 800 + 500 * L, z = -2500}}   -- (a name with a space)
 		OBJ["818"] = {Name = "SA5B55", Type = {level1 = 4, level2 = 4, level3 = 34, level4 = 80}, Position = {x = 3000, y = 1000 + 600 * L, z = 3000}}
+		-- the game repeating a fast missile's position over frames (here every third frame moves it): its packets must carry
+		-- the time of the position they hold, not the frame's
+		local Lq = math.floor(L / (3 * dt) + 1e-6) * 3 * dt
+		OBJ["717"] = {Name = "SA5B55", Type = {level1 = 4, level2 = 4, level3 = 34, level4 = 80}, Position = {x = -3000, y = 1000 + 1000 * Lq, z = 3000}}
 	end
 	if T < 5.0 then
 		OBJ["909"] = {Name = "AIM_9X", Type = {level1 = 4, level2 = 4, level3 = 7, level4 = 107}, Position = {x = -9000, y = 7000, z = 120 * T}}

@@ -5,14 +5,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace mfx {
 
 struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; float n[4]; };   // p0, p1: joint widths at a, b; n: a smoke trail's bulges (Tube::no, nk; nk 0 = smooth)
 struct GBlob { float c[3]; float rho; float m0[4]; float m1[4]; float col[3]; float p0; float em[3]; float p1; };   // p0: seed; rolling billows: (m1[2], m1[3], p1) = their turn; else p1: churn
-struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; float lift[4]; float noise6[4]; };
-static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 240, "GPU struct layout");
+struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; float lift[4]; float noise6[4]; float order[4]; };   // order: DepthBins' scale (lo, k), x on
+static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 256, "GPU struct layout");
 
 struct CamView {          // this frame's camera: DCS's own rotation + projection, Lua world position
 	V3 pos, fwd, right, up;
@@ -53,7 +54,17 @@ struct Binned {
 	// runtime's key cleanup, which deadlocked on its own lock, and that only happened once a burst had been drawn
 	std::vector<uint64_t> scratch_pairs;
 	std::vector<uint32_t> scratch_cnt, scratch_cur;
+	// (parallel binning: each chunk of shapes its own pairs and shapes, kept between frames as the lists above)
+	struct Chunk { std::vector<uint64_t> pairs; std::vector<GTube> tubes; std::vector<GBlob> blobs; size_t culled = 0, whole = 0; double sw = 0, swx = 0, swxx = 0; };
+	std::vector<Chunk> chunks;
+	size_t blob_entries = 0, tube_entries = 0;   // (tile, shape) pairs before the per-tile cap: puffs / tubes
+	size_t whole_tubes = 0, whole_blobs = 0;     // shapes over the whole screen (the camera inside their box)
+	// where this frame's smoke is (for DepthBins' scale): its shapes' log(distance), weighted by how much each can add
+	double dist_w = 0, dist_mean = 0, dist_sd = 0;
+	double order_lo = 0, order_k = 0;            // the scale the shader draws with (set by the renderer; 0 = KBuf)
 };
+// runs f(i) for i in 0..n, in any order and on any threads, and returns when all are done (empty: in turn, here)
+using ParFor = std::function<void(size_t, const std::function<void(size_t)>&)>;
 
 // world-axis half extents of the 3-sigma ellipsoid exp(-x'Mx): 3 * sqrt(diag(M^-1))
 inline V3 ellipsoid_half_extents(const double M[3][3])
@@ -116,7 +127,8 @@ inline bool shot_on_screen(const Shot& S, double age, const CamView& cv)
 	return screen_rect(cv, (lo + hi) * 0.5 - cv.pos, (hi - lo) * 0.5, r);
 }
 
-inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t max_per_tile = 4096, bool tight_tubes = true)
+inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t max_per_tile = 4096, bool tight_tubes = true, const ParFor& par = {},
+                bool tight_blobs = false)
 {
 	out.tubes.clear(); out.blobs.clear(); out.list.clear();
 	out.culled = 0;
@@ -129,10 +141,15 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 	// every (tile, shape) pair goes into ONE list as it is found, and is sorted into the tiles' lists at the end by
 	// counting (no list per tile: 2000 of them, each grown and walked separately, were most of this function's time).
 	// Kept from frame to frame, so nothing is allocated once it has grown
-	std::vector<uint64_t>& pairs = out.scratch_pairs;   // tile << 32 | shape
+	// The shapes go in chunks (on the workers when par is given); each chunk lists its own (tile, shape) pairs with its
+	// own shape numbers, and the chunks are put together in order - tubes, then puffs - so every tile's list is the
+	// same as one pass in turn would give
 	std::vector<uint32_t>& cnt = out.scratch_cnt;
 	std::vector<uint32_t>& cur = out.scratch_cur;
-	pairs.clear();
+	constexpr size_t CH = 256;
+	const size_t n_tc = (P.tubes.size() + CH - 1) / CH, n_bc = (P.blobs.size() + CH - 1) / CH;
+	if (out.chunks.size() < n_tc + n_bc) out.chunks.resize(n_tc + n_bc);
+	for (size_t c = 0; c < n_tc + n_bc; c++) { auto& k = out.chunks[c]; k.pairs.clear(); k.tubes.clear(); k.blobs.clear(); k.culled = 0; k.whole = 0; k.sw = k.swx = k.swxx = 0; }
 	auto rel = [&](const V3& p) { return p - cv.pos; };
 	auto box = [&](const V3& c, const V3& h, int& x0, int& y0, int& x1, int& y1) {
 		double r[4];
@@ -140,25 +157,30 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		x0 = std::max(0, int(r[0]) / tile); x1 = std::min(out.tiles_x - 1, int(r[2]) / tile);
 		y0 = std::max(0, int(r[1]) / tile); y1 = std::min(out.tiles_y - 1, int(r[3]) / tile);
 	};
-	auto put = [&](uint32_t id, int x0, int y0, int x1, int y1) {
+	auto put = [&](std::vector<uint64_t>& pairs, uint32_t id, int x0, int y0, int x1, int y1) {
 		for (int y = y0; y <= y1; y++)
 			for (int x = x0; x <= x1; x++) {
 				pairs.push_back((uint64_t(y * out.tiles_x + x) << 32) | id);
 			}
 	};
 	auto finite3 = [](const V3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
-	for (auto& t : P.tubes) {
+	auto tube_chunk = [&](size_t c) {
+	Binned::Chunk& K = out.chunks[c];
+	std::vector<uint64_t>& pairs = K.pairs;
+	const size_t e = std::min(P.tubes.size(), (c + 1) * CH);
+	for (size_t ti = c * CH; ti < e; ti++) {
+		const Tube& t = P.tubes[ti];
 		// never hand the GPU a broken shape: one NaN pixel in DCS's HDR scene spreads to a black screen
 		if (!finite3(t.a) || !finite3(t.b) || !std::isfinite(t.s) || !std::isfinite(t.rho) || !finite3(t.em) || !finite3(t.col) ||
-		    t.s <= 0 || len(t.b - t.a) > 1e5 || len(t.a - cv.pos) > 1e6) { out.culled++; continue; }
+		    t.s <= 0 || len(t.b - t.a) > 1e5 || len(t.a - cv.pos) > 1e6) { K.culled++; continue; }
 		// invisible: peak optical depth across the tube and peak glow both below what a pixel can show
 		const double peak = 1.7724538509 * t.s;
-		if (t.rho * peak < 2e-3 && std::max({t.em.x, t.em.y, t.em.z}) * peak < 2e-3) { out.culled++; continue; }
-		if (!std::isfinite(t.ja) || !std::isfinite(t.jb) || t.ja < 0 || t.jb < 0) { out.culled++; continue; }
+		if (t.rho * peak < 2e-3 && std::max({t.em.x, t.em.y, t.em.z}) * peak < 2e-3) { K.culled++; continue; }
+		if (!std::isfinite(t.ja) || !std::isfinite(t.jb) || t.ja < 0 || t.jb < 0) { K.culled++; continue; }
 		V3 ab[2] = {rel(t.a), rel(t.b)};
 		{   // a joint's cross-fade reaches past the tube's end (tube_integral: to TUBE_JOINT_CUT joint widths)
 			const V3 u = norm(ab[1] - ab[0]);
-			ab[0] = ab[0] - u * (TUBE_JOINT_CUT * t.ja); ab[1] = ab[1] + u * (TUBE_JOINT_CUT * t.jb);
+			ab[0] = ab[0] - u * (TUBE_JOINT_CUT * tube_end_w(t.ja, t.s)); ab[1] = ab[1] + u * (TUBE_JOINT_CUT * tube_end_w(t.jb, t.s));   // (a free end: its radius)
 		}
 		// how far out the tube is listed: 3 sigma, or less for a faint one - only as far as it still adds a 2000th
 		// (optical depth or glow) to a pixel. Old trails are wide and faint: this is most of their footprint
@@ -169,6 +191,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		int x0, y0, x1, y1;
 		box((lo + hi) * 0.5, (hi - lo) * 0.5, x0, y0, x1, y1);
 		if (x1 < x0) continue;
+		if (x0 == 0 && y0 == 0 && x1 == out.tiles_x - 1 && y1 == out.tiles_y - 1) K.whole++;
 		// the box is the tube's box in WORLD axes, seen on screen: for a long tube lying across the picture it is mostly
 		// tiles the tube is nowhere near (an old trail's segments are long and askew: measured in DCS, 4 of 5 of their
 		// tile entries). Where the whole tube is well in front of the camera, a tile is kept only if it is within the
@@ -198,7 +221,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		g.p0 = float(t.ja); g.p1 = float(t.jb);   // joint widths at a / b
 		g.n[0] = float(t.no.x); g.n[1] = float(t.no.y); g.n[2] = float(t.no.z); g.n[3] = std::isfinite(t.nk) && t.nk > 0 ? float(t.nk) : 0.0f;
 		if (tight) {
-			const uint32_t id = uint32_t(out.tubes.size());
+			const uint32_t id = uint32_t(K.tubes.size());
 			const double ex = pb[0] - pa[0], ey = pb[1] - pa[1], e2 = std::max(ex * ex + ey * ey, 1e-9);
 			bool any = false;
 			for (int y = y0; y <= y1; y++)
@@ -211,28 +234,42 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 				}
 			if (!any) continue;
 		} else
-		put(uint32_t(out.tubes.size()), x0, y0, x1, y1);
-		out.tubes.push_back(g);
+		put(pairs, uint32_t(K.tubes.size()), x0, y0, x1, y1);
+		K.tubes.push_back(g);
+		{ const double x = std::log(std::max(len((ga + gb) * 0.5), 0.1)); K.sw += vis_peak; K.swx += vis_peak * x; K.swxx += vis_peak * x * x; }
 	}
+	};
 	{   // (test only: what goes up with a negative density or a negative colour)
 		size_t nt = 0, nb = 0;
 		for (auto& t : P.tubes) nt += t.rho < 0 || t.col.x < 0 || t.col.y < 0 || t.col.z < 0 || t.s <= 0;
 		for (auto& b : P.blobs) nb += b.rho < 0 || b.col.x < 0 || b.col.y < 0 || b.col.z < 0;
 		out.neg_tubes = nt; out.neg_blobs = nb;
 	}
-	for (auto& b : P.blobs) {
+	auto blob_chunk = [&](size_t c) {
+	Binned::Chunk& K = out.chunks[n_tc + c];
+	std::vector<uint64_t>& pairs = K.pairs;
+	const size_t e = std::min(P.blobs.size(), (c + 1) * CH);
+	for (size_t bi = c * CH; bi < e; bi++) {
+		const Blob& b = P.blobs[bi];
 		bool bad = !finite3(b.c) || !std::isfinite(b.rho) || !finite3(b.em) || !finite3(b.col) || len(b.c - cv.pos) > 1e6;
 		for (int i = 0; i < 3 && !bad; i++) for (int j = 0; j < 3; j++) bad |= !std::isfinite(b.M[i][j]);
-		if (bad) { out.culled++; continue; }
+		if (bad) { K.culled++; continue; }
 		const double peak = 1.7724538509 / std::sqrt(std::max(sym3_min_eig(b.M), 1e-12));  // through the longest axis
-		if (b.rho * peak < 2e-3 && std::max({b.em.x, b.em.y, b.em.z}) * peak < 2e-3) { out.culled++; continue; }
+		if (b.rho * peak < 2e-3 && std::max({b.em.x, b.em.y, b.em.z}) * peak < 2e-3) { K.culled++; continue; }
 		V3 c = rel(b.c);
 		// the ellipsoid's true 3-sigma box (8 corners), not a sphere around its longest axis: stretched slices are
 		// long and thin and a sphere dragged them into many tiles they never touch
 		V3 h = ellipsoid_half_extents(b.M);
+		// (tight_blobs, as tight_tubes: only as far out as the puff still adds a 2000th - optical depth or glow - to a
+		// pixel; an old puff is wide and faint, and a camera inside its full 3-sigma box drew it over the whole screen)
+		if (tight_blobs) {
+			const double vis_peak = std::max({b.rho, b.em.x, b.em.y, b.em.z}) * peak;
+			h = h * (std::clamp(std::sqrt(std::log(std::max(vis_peak / 5e-4, 1.0001))), 1.0, 3.0) / 3.0);
+		}
 		int x0, y0, x1, y1;
 		box(c, h, x0, y0, x1, y1);
 		if (x1 < x0) continue;
+		if (x0 == 0 && y0 == 0 && x1 == out.tiles_x - 1 && y1 == out.tiles_y - 1) K.whole++;
 		GBlob g{};
 		for (int k = 0; k < 3; k++) { g.c[k] = float(c[k]); g.col[k] = float(b.col[k]); g.em[k] = float(b.em[k]); }
 		g.rho = float(b.rho);
@@ -247,13 +284,39 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		}
 		g.m0[0] = float(b.M[0][0]); g.m0[1] = float(b.M[0][1]); g.m0[2] = float(b.M[0][2]); g.m0[3] = float(b.M[1][1]);
 		g.m1[0] = float(b.M[1][2]); g.m1[1] = float(b.M[2][2]);
-		put(uint32_t(out.blobs.size()) | 0x80000000u, x0, y0, x1, y1);
-		out.blobs.push_back(g);
+		put(pairs, uint32_t(K.blobs.size()) | 0x80000000u, x0, y0, x1, y1);
+		K.blobs.push_back(g);
+		{ const double vp = std::max({b.rho, b.em.x, b.em.y, b.em.z}) * peak, x = std::log(std::max(len(c), 0.1)); K.sw += vp; K.swx += vp * x; K.swxx += vp * x * x; }
 	}
+	};
+	if (par) {
+		par(n_tc, [&](size_t c) { tube_chunk(c); });
+		par(n_bc, [&](size_t c) { blob_chunk(c); });
+	} else {
+		for (size_t c = 0; c < n_tc; c++) tube_chunk(c);
+		for (size_t c = 0; c < n_bc; c++) blob_chunk(c);
+	}
+	// put the chunks together: each chunk's shape numbers are moved on by the shapes of the chunks before it
+	{
+		double sw = 0, swx = 0, swxx = 0;
+		for (size_t c = 0; c < n_tc + n_bc; c++) { sw += out.chunks[c].sw; swx += out.chunks[c].swx; swxx += out.chunks[c].swxx; }
+		out.dist_w = sw;
+		out.dist_mean = sw > 0 ? swx / sw : 0.0;
+		out.dist_sd = sw > 0 ? std::sqrt(std::max(swxx / sw - out.dist_mean * out.dist_mean, 0.0)) : 0.0;
+	}
+	out.whole_tubes = out.whole_blobs = 0;
+	for (size_t c = 0; c < n_tc + n_bc; c++) (c < n_tc ? out.whole_tubes : out.whole_blobs) += out.chunks[c].whole;
+	std::vector<uint32_t> base(n_tc + n_bc, 0);
+	for (size_t c = 0; c < n_tc; c++) { base[c] = uint32_t(out.tubes.size()); out.tubes.insert(out.tubes.end(), out.chunks[c].tubes.begin(), out.chunks[c].tubes.end()); out.culled += out.chunks[c].culled; }
+	for (size_t c = n_tc; c < n_tc + n_bc; c++) { base[c] = uint32_t(out.blobs.size()); out.blobs.insert(out.blobs.end(), out.chunks[c].blobs.begin(), out.chunks[c].blobs.end()); out.culled += out.chunks[c].culled; }
 	out.range.assign(size_t(nt) * 2, 0);
 	out.max_per_tile = 0; out.busy_tiles = 0;
 	cnt.assign(size_t(nt), 0);
-	for (uint64_t pr : pairs) cnt[size_t(pr >> 32)]++;
+	out.blob_entries = out.tube_entries = 0;
+	for (size_t c = 0; c < n_tc + n_bc; c++) {
+		for (uint64_t pr : out.chunks[c].pairs) cnt[size_t(pr >> 32)]++;
+		(c < n_tc ? out.tube_entries : out.blob_entries) += out.chunks[c].pairs.size();
+	}
 	cur.resize(size_t(nt));
 	uint32_t total = 0;
 	for (int i = 0; i < nt; i++) {
@@ -266,10 +329,11 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		total += n;
 	}
 	out.list.resize(total);
-	for (uint64_t pr : pairs) {   // in the order found: a tile's list is in the same order as before
-		const size_t ti = size_t(pr >> 32);
-		if (cur[ti] - out.range[ti * 2] < out.range[ti * 2 + 1]) out.list[cur[ti]++] = uint32_t(pr);
-	}
+	for (size_t c = 0; c < n_tc + n_bc; c++)   // in the order found: a tile's list is in the same order as before
+		for (uint64_t pr : out.chunks[c].pairs) {
+			const size_t ti = size_t(pr >> 32);
+			if (cur[ti] - out.range[ti * 2] < out.range[ti * 2 + 1]) out.list[cur[ti]++] = uint32_t(pr) + base[c];   // (bit 31, a puff's, is kept)
+		}
 }
 
 } // namespace mfx

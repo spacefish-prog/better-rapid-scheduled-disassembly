@@ -457,6 +457,11 @@ local function follow(id, obj, t, launched_now)
 		return
 	end
 	local dt = t - m.t
+	-- its body's axis (the project lead 2026-12-18: an SA-10 pitching over after its vertical launch - "our smoke is not
+	-- drawn from the exhaust of the rocket, but from the center"): the nozzle is behind it and the exhaust goes out along
+	-- it, not along the flight path
+	local h, pt = tonumber(obj.Heading), tonumber(obj.Pitch)
+	if h and pt then m.fwd = {x = math.cos(pt) * math.cos(h), y = math.sin(pt), z = math.cos(pt) * math.sin(h)} end
 	if dt <= 1e-4 then return end
 	-- slow motion repeats positions over several frames: measure velocity only on a real move
 	if pos.x == m.pos.x and pos.y == m.pos.y and pos.z == m.pos.z then return end
@@ -584,6 +589,31 @@ local function motor_of(name)
 	L(string.format("missile motor %s: %s", tostring(name), ok and (res or "no motor in the game's data (drawn with the defaults)") or ("error " .. tostring(res))))
 	return cb.motors_e[name] or nil
 end
+-- the wind by height round the camera (MFXP1; MFXW1 is the wreck), every 2 s (the project lead 2026-12-18: "the layers of wind shear should
+-- be visible in the contrails"): the mission's wind from just above the ground up to 12 km; the renderer gives each bit
+-- of smoke the wind at its own height, the launch clouds the surface wind
+local WIND_AGL = {2, 10, 30, 60, 100, 200, 350, 500}
+local WIND_MSL = {1000, 1500, 2000, 3000, 4000, 5000, 6500, 8000, 10000, 12000}
+local function send_wind(t, cam)
+	if not MFX.enabled or (cb.wind_sent_t and t - cb.wind_sent_t < 2 and t >= cb.wind_sent_t) or not core_alive() then return end
+	cb.wind_sent_t = t
+	local gy = terrain_height(cam.p.x, cam.p.z)
+	local hs = {}
+	for _, a in ipairs(WIND_AGL) do hs[#hs + 1] = gy + a end
+	for _, h in ipairs(WIND_MSL) do if h > gy + 500 then hs[#hs + 1] = h end end
+	local list = {}
+	for _, h in ipairs(hs) do list[#list + 1] = string.format("%.0f", h) end
+	local res = in_mission(cb.env or "scripting", string.format([[local o = {} for _, y in ipairs({%s}) do local w = atmosphere.getWind({x = %.1f, y = y, z = %.1f})
+o[#o + 1] = string.format('%%.0f %%.2f %%.2f', y, w.x, w.z) end return table.concat(o, ' ')]], table.concat(list, ","), cam.p.x, cam.p.z))
+	if type(res) ~= "string" or res == "" or not res:match("^[%d%.%-]") then
+		if not cb.wind_warned then cb.wind_warned = true; L("wind by height: not read (" .. string.sub(tostring(res), 1, 160) .. ")") end
+		return
+	end
+	if not cb.wind_said then cb.wind_said = true; L("wind by height: sending " .. #hs .. " levels") end
+	local u = udp()
+	if not u then return end
+	pcall(u.sendto, u, string.format("MFXP1 %.3f %.1f %.1f %.1f %d %s", t, cam.p.x, cam.p.z, gy, #hs, res), "127.0.0.1", MFX.cam_port)
+end
 -- every motor_every frames: the flying missiles nearest the camera, with their motor (MFXM1)
 local function send_missiles(t, cam)
 	if not MFX.motor_smoke or not MFX.enabled or not cb.flying or cb.frame % math.max(1, MFX.motor_every or 2) ~= 0 or not core_alive() then return end
@@ -608,8 +638,13 @@ local function send_missiles(t, cam)
 		-- (the burst lines' ground block, centred on where it was first seen: " G cx cz g step n h.. water m mask")
 		if m.gblk == nil then local g = ground_block(m.pos.x, m.pos.z); m.gblk = g ~= "" and string.format(" G %.1f %.1f%s", m.pos.x, m.pos.z, g) or false end
 		local gs = (m.gblk and m.t - m.launch_t < 5) and m.gblk or ""
-		pcall(u.sendto, u, string.format("MFXM1 %d %.4f %s %s %.2f %.2f %.2f %.3f %.3f %.3f %.3f %.2f %.2f %s%s", cb.msl_seq, t, tostring(id), (string.gsub(tostring(m.name or "?"), "%s", "_")),
-			m.pos.x, m.pos.y, m.pos.z, m.vel.x, m.vel.y, m.vel.z, m.t - m.launch_t, m.wx or 0, m.wz or 0, mo or "-", gs), "127.0.0.1", MFX.cam_port)
+		local os_ = m.fwd and string.format(" O %.4f %.4f %.4f", m.fwd.x, m.fwd.y, m.fwd.z) or ""   -- its body's axis
+		-- stamped with the time of its position (m.t), not this frame's: the game repeats a position over some frames, and
+		-- a stale position sent as "now" put the renderer's newest smoke a frame's flight behind the missile, then jumped it
+		-- ahead (the project lead 2026-12-18, F6 zoomed in: "the smoke trails are highly visible flashing in and out of the
+		-- missile body"; not in slow motion) - with its own time the renderer carries it forward along its velocity
+		pcall(u.sendto, u, string.format("MFXM1 %d %.4f %s %s %.2f %.2f %.2f %.3f %.3f %.3f %.3f %.2f %.2f %s%s%s", cb.msl_seq, m.t, tostring(id), (string.gsub(tostring(m.name or "?"), "%s", "_")),
+			m.pos.x, m.pos.y, m.pos.z, m.vel.x, m.vel.y, m.vel.z, m.t - m.launch_t, m.wx or 0, m.wz or 0, mo or "-", os_, gs), "127.0.0.1", MFX.cam_port)
 	end
 end
 local function track_missiles(t, cam)
@@ -1192,6 +1227,7 @@ function cb.onSimulationFrame()
 		if tg > 0 and cb.frame % tg == 1 then send_test_ground(cam) end
 		track_missiles(t, cam)
 		send_missiles(t, cam)
+		send_wind(t, cam)
 		keep_damage_recorder(cb.frame)
 		keep_range(cb.frame)
 		poll_damage(t)

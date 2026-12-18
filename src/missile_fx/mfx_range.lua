@@ -1,6 +1,6 @@
 -- BRSD test range: a looping live-fire range at an airfield, so the kill effects can be watched without flying.
--- An SA-11 battery a few km from the field, always on the same spot; aircraft of the other coalition fly over it one after another (random types,
--- heights and headings, not evading); when its launchers have no missiles left it is removed and a fresh one put down in the same place.
+-- A SAM battery a few km from the field, always on the same spot, the types taking turns (batteries); aircraft of the other coalition fly over it one after another (random types,
+-- heights and headings, not evading); when its launchers have no missiles left (or it has had battery_max_s) it is removed and the next one put down.
 -- Aircraft that get through are removed once well past the field.
 --
 -- Loaded into the running mission by the BRSD hook while Scripts\MissileFX\mfx_range.lua exists (addon/deploy.sh
@@ -11,12 +11,29 @@ if mfx_range and mfx_range.stop then pcall(mfx_range.stop, "reloaded") end
 
 local R = {
 	airfield = "Mozdok",
-	-- an SA-11 battery (DCS's names: Scripts\Database\db_countries.lua; an unknown type comes out a Leopard 2): search
-	-- radar, command post, two launchers; offsets in metres from its spot (x north, z east)
-	sam_units = {
-		{"SA-11 Buk SR 9S18M1", 0, 0}, {"SA-11 Buk CC 9S470M1", -60, 40},
-		{"SA-11 Buk LN 9A310M1", 120, -80}, {"SA-11 Buk LN 9A310M1", 120, 80},
+	-- each battery: DCS's unit names (Scripts\Database\db_countries.lua; an unknown type comes out a Leopard 2), offsets in
+	-- metres from its spot (x north, z east)
+	-- (the project lead 2026-12-18: "a fresh range test with different batteries to watch"): the batteries take turns -
+	-- the next one each time the last is out of missiles or has had battery_max_s; km: its own distance from the field
+	-- (the short-range ones nearer the aircraft's track)
+	batteries = {
+		{kind = "SA-6", units = {{"Kub 1S91 str", 0, 0}, {"Kub 2P25 ln", 100, -80}, {"Kub 2P25 ln", 100, 80}}},
+		{kind = "SA-8", units = {{"Osa 9A33 ln", 0, 0}, {"Osa 9A33 ln", 80, 60}}},
+		{kind = "SA-18", km = 1.5, units = {{"SA-18 Igla manpad", 0, 0}, {"SA-18 Igla manpad", 15, 10}, {"SA-18 Igla manpad", -15, 10}}},
+		{kind = "SA-15", units = {{"Tor 9A331", 0, 0}, {"Tor 9A331", 80, 60}}},
+		{kind = "SA-3", units = {{"p-19 s-125 sr", 0, 0}, {"snr s-125 tr", -60, 40}, {"5p73 s-125 ln", 120, -80}, {"5p73 s-125 ln", 120, 80}}},
+		{kind = "SA-13", km = 2.0, units = {{"Strela-10M3", 0, 0}, {"Strela-10M3", 60, 50}}},
+		{kind = "SA-10", units = {{"S-300PS 64H6E sr", 0, 0}, {"S-300PS 40B6M tr", -60, 40}, {"S-300PS 54K6 cp", -80, -40},
+		                          {"S-300PS 5P85C ln", 120, -80}, {"S-300PS 5P85C ln", 120, 80}}},
+		{kind = "SA-19", km = 3.0, units = {{"2S6 Tunguska", 0, 0}, {"2S6 Tunguska", 80, 60}}},
+		{kind = "SA-2", units = {{"p-19 s-125 sr", 0, 0}, {"SNR_75V", -60, 40}, {"S_75M_Volhov", 120, -80}, {"S_75M_Volhov", 120, 80}, {"S_75M_Volhov", 160, 0}}},
+		{kind = "SA-11", units = {{"SA-11 Buk SR 9S18M1", 0, 0}, {"SA-11 Buk CC 9S470M1", -60, 40},
+		                          {"SA-11 Buk LN 9A310M1", 120, -80}, {"SA-11 Buk LN 9A310M1", 120, 80}}},
 	},
+	battery_max_s = 150,
+	-- one battery kind only, no time limit, a fresh one when it is empty (the project lead 2026-12-18: "pause the range on
+	-- the sa-10 so we can dial this in"; then "change the launcher to SA-6", "replace the sa-6 with sa-2"); nil = they take turns
+	hold = "SA-2",
 	sam_side = coalition.side.RED,  -- the aircraft are the other side
 	sam_km = 5.0,                   -- from the field ...
 	sam_bearing_deg = 180,          -- ... this way (true): always the same spot (the project lead 2026-12-17)
@@ -30,6 +47,9 @@ local R = {
 	                                -- targets need to come from the same location"); false = either way, beside it too
 	runway_way = 1,                 -- which way along the runway (1 or -1)
 	ceiling_m = 2100,               -- ... and never above this (sea level): under the cloud deck (the project lead: 7500 ft)
+	-- every target at this height above sea level instead (alt_m / ceiling_m unused): above the cloud deck, so the
+	-- trails climb through it (the project lead 2026-12-18: "move their spawn altitude up to 17,000 feet"); nil = alt_m
+	msl_m = 17000 * 0.3048,
 	planes = {
 		{"F-16C_50", 230}, {"F-15C", 240}, {"FA-18C_hornet", 230}, {"F-4E-45MC", 240}, {"F-5E-3", 220},
 		{"A-10C", 170}, {"AV8BNA", 200}, {"Tornado IDS", 240}, {"F-14B", 240}, {"B-1B", 250},
@@ -75,26 +95,30 @@ end
 
 -- its spot: sam_km from the field on sam_bearing_deg, always the same (on water or a road, the next 15 degrees round,
 -- the same way every time)
-local function sam_spot(c)
+local function sam_spot(c, km)
 	local a0 = math.rad(R.sam_bearing_deg)
 	for i = 0, 23 do
 		local a = a0 + i * math.pi / 12
-		local p = {x = c.x + math.cos(a) * R.sam_km * 1000, y = c.z + math.sin(a) * R.sam_km * 1000}
+		local p = {x = c.x + math.cos(a) * km * 1000, y = c.z + math.sin(a) * km * 1000}
 		if land.getSurfaceType(p) == land.SurfaceType.LAND then return p, a end
 	end
-	return {x = c.x + math.cos(a0) * R.sam_km * 1000, y = c.z + math.sin(a0) * R.sam_km * 1000}, a0
+	return {x = c.x + math.cos(a0) * km * 1000, y = c.z + math.sin(a0) * km * 1000}, a0
 end
 
 local function spawn_sam()
 	local c = field()
 	if not c then log("no airfield '" .. R.airfield .. "' in this map"); return end
 	local cid = country_of(R.sam_side)
-	if not cid then log("no country on the SA-8's side in this mission"); return end
+	if not cid then log("no country on the batteries' side in this mission"); return end
 	R.seq = R.seq + 1
-	local p, a = sam_spot(c)
-	local name = "MFX range SA-11 " .. R.seq
+	R.bi = (R.bi or 0) % #R.batteries + 1   -- the next battery's turn
+	if R.hold then for i, x in ipairs(R.batteries) do if x.kind == R.hold then R.bi = i end end end
+	local b = R.batteries[R.bi]
+	local km = b.km or R.sam_km
+	local p, a = sam_spot(c, km)
+	local name = "MFX range " .. b.kind .. " " .. R.seq
 	local units = {}
-	for i, su in ipairs(R.sam_units) do
+	for i, su in ipairs(b.units) do
 		units[i] = {name = name .. "-" .. i, type = su[1], x = p.x + su[2], y = p.y + su[3], heading = a + math.pi, skill = "Excellent", playerCanDrive = false}
 	end
 	coalition.addGroup(cid, Group.Category.GROUND, {name = name, task = "Ground Nothing", visible = false, units = units, route = {points = {}}})
@@ -105,7 +129,7 @@ local function spawn_sam()
 		ctl:setOption(AI.Option.Ground.id.ROE, AI.Option.Ground.val.ROE.OPEN_FIRE)
 		ctl:setOption(AI.Option.Ground.id.ALARM_STATE, AI.Option.Ground.val.ALARM_STATE.RED)
 	end
-	log(string.format("%s put down %.1f km from %s, bearing %.0f, at %.0f %.0f", name, R.sam_km, R.airfield, (math.deg(a) + 360) % 360, p.x, p.y))
+	log(string.format("%s put down %.1f km from %s, bearing %.0f, at %.0f %.0f", name, km, R.airfield, (math.deg(a) + 360) % 360, p.x, p.y))
 end
 
 local function missiles_left(g)   -- the whole battery's
@@ -172,6 +196,7 @@ local function spawn_air()
 	local p2 = {x = ox + dx * R.past_km * 1500, y = oz + dz * R.past_km * 1500}
 	local gnd = land.getHeight(p0)
 	local galt = math.min(math.max(land.getHeight(p1), gnd) + alt, R.ceiling_m)
+	if R.msl_m and not helo then galt = R.msl_m end
 	R.seq = R.seq + 1
 	local name = string.format("MFX range %s %d", t[1], R.seq)
 	local wp = function(p) return {x = p.x, y = p.y, alt = galt, alt_type = "BARO", speed = spd, type = "Turning Point", action = "Turning Point", task = {id = "ComboTask", params = {tasks = {}}}} end
@@ -190,7 +215,7 @@ local function spawn_air()
 	pcall(ctl.setOption, ctl, AI.Option.Air.id.ECM_USING, AI.Option.Air.val.ECM_USING.NEVER_USE)
 	pcall(ctl.setOption, ctl, AI.Option.Air.id.FLARE_USING, AI.Option.Air.val.FLARE_USING.NEVER)
 	R.air[#R.air + 1] = {name = name, t0 = timer.getTime()}
-	log(string.format("%s in at %.0f m, %.0f m/s, %.1f km beside %s", name, alt, spd, off / 1000, R.airfield))
+	log(string.format("%s in at %.0f m (sea level), %.0f m/s, %.1f km beside %s", name, galt, spd, off / 1000, R.airfield))
 end
 
 local function remove(name)
@@ -203,7 +228,7 @@ local function tick(_, t)
 	R.beat = t   -- the hook reinstalls a range whose beat has stopped (a mission reload keeps this table, not its timer)
 	local ok, err = pcall(function()
 		local c = field()
-		-- the SA-11: replace it once its launchers have no missiles left (and their last ones have had time to fly), or
+		-- the battery: replace it once its launchers have no missiles left (and their last ones have had time to fly), or
 		-- once it is gone (destroyed: the range keeps no wrecks)
 		local g = R.sam and Group.getByName(R.sam.name)
 		if not g or not g:isExist() or #(g:getUnits() or {}) == 0 then
@@ -225,11 +250,15 @@ local function tick(_, t)
 				R.sam.said = true
 				log(string.format("%s carries %d missiles", R.sam.name, n))
 			end
-			if n > 0 or R.sam.most == 0 then R.sam.empty_t = nil   -- empty only once it has had missiles
+			if R.battery_max_s > 0 and not R.hold and t - (R.sam.t0 or t) > R.battery_max_s then
+				log(R.sam.name .. " has had its turn: removed, the next battery put down")
+				remove(R.sam.name)
+				spawn_sam()
+			elseif n > 0 or R.sam.most == 0 then R.sam.empty_t = nil   -- empty only once it has had missiles
 			else
 				R.sam.empty_t = R.sam.empty_t or t
 				if t - R.sam.empty_t > R.respawn_s then
-					log(R.sam.name .. " is out of missiles: removed, a new one put down in the same place")
+					log(R.sam.name .. " is out of missiles: removed, the next battery put down")
 					remove(R.sam.name)
 					spawn_sam()
 				end

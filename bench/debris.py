@@ -419,11 +419,54 @@ def tube_integral(o, d, a, b, s, zmax):
     sin = np.sqrt(sin2)
     full = math.sqrt(math.pi) * sig / sin * np.exp(-D2 / (sig * sig))
     wa = sig * np.maximum(np.abs(du), 1e-3) / sin + 1e-6
-    win = 0.5 * (_erf((L[None, :] - s_l) / wa) - _erf((0.0 - s_l) / wa))
-    full = np.minimum(full * np.clip(win, 0, 1), L[None, :] + 2 * sig)
+    # free ends (the bench has no joints) fade over the tube's radius (impacts_sim.hpp tube_end_w, the project lead
+    # 2026-12-18: "our smoke ends with a hard square edge")
+    je = sig
+    we = np.sqrt(wa * wa + je * je)
+    win = 0.5 * (_erf((L[None, :] - s_l) / we) - _erf((0.0 - s_l) / we))
+    full = np.minimum(full * np.clip(win, 0, 1), L[None, :] + 2 * sig + 2 * je)
     wz = sig / sin + 1e-6
     occl = 0.5 * (1 + _erf((zmax[:, None] - t_r) / wz)) * 0.5 * (1 + _erf(t_r / wz))
-    return full * occl, t_r
+    I = full * occl
+    tc = t_r
+    # a ray nearly along the tube: the smoke summed along the ray at 9 points (impacts_sim.hpp tube_integral, the
+    # project lead 2026-12-18: "psychadelic double concentric ring fields")
+    near = sin < 0.3
+    if near.any():
+        hh = np.clip((sin - 0.1) / 0.2, 0.0, 1.0)
+        hb = hh * hh * (3.0 - 2.0 * hh)
+        sg = sig / (sin * math.sqrt(2.0))
+        adu = np.maximum(np.abs(du), 1e-3)
+        dus = np.where(np.abs(du) < 1e-6, 1e-6, du)
+        Lb = L[None, :]
+        zb = zmax[:, None]
+
+        def span(e0, e1):
+            ta, tb = (wu - e0) / dus, (Lb + e1 + wu) / dus
+            A = np.maximum(np.maximum(np.minimum(ta, tb), t_r - 3.0 * sg), 0.0)
+            B = np.minimum(np.minimum(np.maximum(ta, tb), t_r + 3.0 * sg), zb)
+            return A, B
+        A, B = span(je, je)
+        hs = np.maximum(B - A, 0.0) / 8.0 * adu
+        e0 = np.maximum(je, hs)
+        e1 = e0
+        A, B = span(e0, e1)
+        h = (B - A) / 8.0
+        sw = np.zeros_like(I); swt = np.zeros_like(I)
+        for k in range(9):
+            tk = A + h * k
+            pk = d[:, None, :] * tk[:, :, None] - w0
+            sk = np.einsum("nmk,mk->nm", pk, u)
+            dist2 = np.maximum(np.einsum("nmk,nmk->nm", pk, pk) - sk * sk, 0.0)
+            ramp = np.clip((sk + e0) / (2.0 * e0), 0, 1) * np.clip((Lb + e1 - sk) / (2.0 * e1), 0, 1)
+            wk = np.exp(-dist2 / (sig * sig)) * ramp * (0.5 if k in (0, 8) else 1.0)
+            sw += wk; swt += wk * tk
+        ok = B > A
+        In = np.where(ok, sw * h, 0.0)
+        tn = np.where(ok & (sw > 1e-300), swt / np.maximum(sw, 1e-300), t_r)
+        I = np.where(near, In * (1.0 - hb) + I * hb, I)
+        tc = np.where(near, tn * (1.0 - hb) + t_r * hb, t_r)
+    return I, tc
 
 
 def blob_integral(o, d, c, M, zmax):
