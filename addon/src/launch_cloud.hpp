@@ -92,6 +92,10 @@ struct LaunchCfg {
 	// few carried far: smeared along the wind's path), stretched along the wind by 1 + dust_smear_per_ms x the wind as it
 	// ages; the wind's extra fading dust_fade_x as strong as on the exhaust; lifted dust_lift_x as much by the hot gas
 	double dust_drift_x = 1.0, dust_smear = 0, dust_wfade_x = 1.0, dust_lift_x = 0.6;
+	// the blast kicking the dust up (the project lead 2026-12-18: "get kicked up higher"): each dust puff is thrown up
+	// kick_lo .. hi m (the slow inner dust near the blast the most) over about kick_s, then sinks back over sink_s (heavy
+	// dust); while up it stays rounder (round: 0 = as flat as the blanket, 1 = round). 0 m = off
+	double kick_lo = 0, kick_hi = 0, kick_s = 1.0, kick_sink_s = 20.0, kick_round = 0.7;
 	// (the project lead 2026-12-18: the dust "should also not leave a ring in the middle as it traverses the ground with
 	// wind. it perfectly holds its shape"): its spread speeds drawn as u^dust_fill_pow (0.7 = as the exhaust; higher =
 	// more slow puffs, the middle filled)
@@ -109,6 +113,7 @@ struct LaunchCfg {
 		if (!(k > 0) || std::fabs(k - 1.0) < 1e-9) return c;
 		const double q = std::sqrt(k);
 		c.jet_speed *= k; c.spread_ms *= k; c.creep_ms *= k; c.roll_m *= k; c.r0 *= k; c.grow *= k; c.max_m *= k;
+		c.kick_lo *= k; c.kick_hi *= k; c.kick_s *= q; c.kick_sink_s *= q;
 		c.chunk_m *= k; c.hot_rise_ms *= q; c.rise_ms *= q; c.chunk_ms *= q;
 		if (c.hug_s > 0) c.hug_s *= q; c.jet_s *= q; c.jet_tau *= q; c.tau_s *= q; c.roll_s *= q; c.settle_s *= q; c.life_s *= q; c.decay_8x_s *= q; if (c.dust_life_s > 0) c.dust_life_s *= q; if (c.dust_decay_8x_s > 0) c.dust_decay_8x_s *= q; c.turn_s *= q; c.cool_s *= q;
 		c.dens /= q;
@@ -162,6 +167,13 @@ struct LaunchCfg {
 		edge_from = std::max(0.0, c["edge_from"].d(edge_from));
 		edge_full = std::max(edge_from + 0.01, c["edge_full"].d(edge_full));
 		hug_s = c["hug_s"].d(hug_s);
+		{
+			const Json& kk = c["dust_kick"];
+			kick_lo = std::clamp(kk["m"].lo(kick_lo), 0.0, 500.0); kick_hi = std::clamp(kk["m"].hi(kick_hi), kick_lo, 500.0);
+			kick_s = std::clamp(kk["s"].d(kick_s), 0.05, 30.0);
+			kick_sink_s = std::clamp(kk["sink_s"].d(kick_sink_s), 0.5, 600.0);
+			kick_round = std::clamp(kk["round"].d(kick_round), 0.0, 1.0);
+		}
 		{
 			const Json& w = c["wind"];
 			wfade_ref = std::max(0.0, w["fade_ref_ms"].d(0.0)); wfade_max = std::max(1.0, w["fade_max_x"].d(wfade_max));
@@ -279,7 +291,7 @@ inline bool launch_puff(const LaunchCloud& C, int i, double now, const LaunchCfg
 	double r = r_noz;
 	double travelled = 0;
 	V3 pos;
-	double settle = 0, roll_k = 0, edge_w = 0;
+	double settle = 0, roll_k = 0, edge_w = 0, kick_w = 0;
 	V3 radial(1, 0, 0);
 	const bool struck = t_hit >= 0;
 	if (!struck) return false;   // shed too high for the jet to reach the ground: the missile's own trail is the smoke there
@@ -326,14 +338,22 @@ inline bool launch_puff(const LaunchCloud& C, int i, double now, const LaunchCfg
 		const double lift = dust ? 0.0 : c.rise_ms * std::max(0.0, ta - c.settle_s * 0.5) * (0.5 + u01(h, 9));
 		// the hot edge curling up: buoyant while hot, the fastest-spreading (the edge) most, stopping as it cools
 		const double hot = c.hot_rise_ms * (c.inner_lift + 1.6 * edge) * c.cool_s * (1.0 - std::exp(-ta / c.cool_s)) * (dust ? c.dust_lift_x : 1.0);
-		pos.y = gy + (rr * roll_k) * (1.0 + std::sin(ph)) + lift + hot;
+		// the blast kicking it up: thrown up fast, sinking back slowly (the inner dust, near the blast, highest)
+		double kick = 0;
+		if (dust && c.kick_hi > 0) {
+			const double K = (c.kick_lo + (c.kick_hi - c.kick_lo) * u01(h, 16)) * (0.55 + 0.45 * (1.0 - edge));
+			kick = K * (1.0 - std::exp(-ta / c.kick_s)) * std::exp(-ta / c.kick_sink_s);
+			kick_w = c.kick_round * std::clamp(kick / std::max(0.5 * K, 0.5), 0.0, 1.0);
+		}
+		pos.y = gy + (rr * roll_k) * (1.0 + std::sin(ph)) + lift + hot + kick;
 	}
 	// its shape: round in the jet, flattening into the blanket; out on the ground at least a third as big as its distance
 	// from the strike and stretched round the ring, so neighbours run together into one rolling front
 	const double Rh = struck && a >= t_hit ? len(V3(pos.x - (e + d * s_hit).x, 0.0, pos.z - (e + d * s_hit).z)) : 0.0;
 	r = std::min(r_noz + 0.32 * travelled + 0.5 * c.grow * std::sqrt(std::max(a, 0.0)) * sz_k, c.max_m);
 	(void)Rh;
-	const double fl = 1.0 - (1.0 - c.flat) * settle * (1.0 - 0.6 * edge_w);   // (the curling edge stays rounder than the sheet on the ground)
+	double fl = 1.0 - (1.0 - c.flat) * settle * (1.0 - 0.6 * edge_w);   // (the curling edge stays rounder than the sheet on the ground)
+	fl = fl + (1.0 - fl) * kick_w;   // (kicked up: rounder while it is up)
 	const double arc = std::clamp(1.0 + 0.6 * Rh / std::max(r, 0.5), 1.0, 3.0);
 	V3 sig(r, r * fl, r * arc);
 	{   // never under the ground: its centre at least its half-height above the terrain under it
@@ -519,7 +539,7 @@ inline void launch_bounds(const LaunchCloud& C, double now, const LaunchCfg& c, 
 {
 	const double R = c.spread_ms * c.tau_s * 1.5 + c.jet_speed * c.jet_tau + c.max_m + (len(C.wind) + 1.4 * c.creep_ms) * std::max(0.0, now - C.t0) + c.roll_m;
 	const double Rd = c.chunk_ms * 3.0 + 20.0;   // (the thrown bits)
-	lo = C.p0 - V3(std::max(R, Rd), std::max(R, Rd), std::max(R, Rd)); hi = C.p0 + V3(std::max(R, Rd), R * 0.5 + 0.5 * C.acc * c.jet_s * c.jet_s + Rd, std::max(R, Rd));
+	lo = C.p0 - V3(std::max(R, Rd), std::max(R, Rd), std::max(R, Rd)); hi = C.p0 + V3(std::max(R, Rd), R * 0.5 + 0.5 * C.acc * c.jet_s * c.jet_s + Rd + c.kick_hi, std::max(R, Rd));   // (kick: the dust thrown up)
 }
 
 }  // namespace mfx

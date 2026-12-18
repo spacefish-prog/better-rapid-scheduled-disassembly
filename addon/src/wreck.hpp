@@ -56,6 +56,15 @@ struct WreckCfg {
 	// reddening and shrinking (the project lead 2026-12-17: "burn for only a few seconds and then burn out. The burn
 	// out should shimmer and flash and turn more red over the course of a second or 2")
 	double piece_burn_lo = 3.0, piece_burn_hi = 6.0, piece_burnout_s = 1.5;
+	// a broken-off piece's fire catches on its own (the project lead 2026-12-18: "the debris fires flame up simultaneously
+	// as the main fire. This should be decoupled"): its own time in ignition.onset_s, at least ignite_gap_s from the main
+	// wreck's
+	double piece_ign_gap = 0.8;
+	// streamers and sparks start shedding after_s (random per piece, lo .. hi) once its fire has caught, not with it
+	double debris_after_lo = 0.8, debris_after_hi = 2.0;
+	// a fireball lobe that has let go of the airframe is a parcel of burning air: it keeps the airframe's speed, slowed to
+	// the wind's over drag_s (larger: carried along further)
+	double fb_drag_s = 0.6;
 	// fuel: below fuel_none of its tanks nothing burns; fuel_ref_kg = a full load when the tanks' size is not known
 	double fuel_none = 0.03, fuel_ref_kg = 3000;
 	// the crash-site fire (the project lead 2026-12-17: "Replace the post crash fire with our own effect"): where the main
@@ -136,6 +145,7 @@ struct WreckCfg {
 		piece_fire_tau = std::clamp(pc["fire_tau_s"].d(piece_fire_tau), 0.01, 60.0);
 		piece_burn_lo = std::clamp(pc["burn_s"].lo(piece_burn_lo), 0.1, 120.0); piece_burn_hi = std::clamp(pc["burn_s"].hi(piece_burn_hi), piece_burn_lo, 120.0);
 		piece_burnout_s = std::clamp(pc["burnout_s"].d(piece_burnout_s), 0.05, 20.0);
+		piece_ign_gap = std::clamp(pc["ignite_gap_s"].d(piece_ign_gap), 0.0, 30.0);
 		fuel_none = std::clamp(w["fuel"]["none_below"].d(fuel_none), 0.0, 1.0);
 		fuel_ref_kg = std::clamp(w["fuel"]["ref_kg"].d(fuel_ref_kg), 1.0, 1e6);
 		if (w["crash"].type == Json::Obj) {
@@ -199,6 +209,8 @@ struct WreckCfg {
 			st_smoke_s = std::clamp(st["smoke_s"].d(st_smoke_s), 0.1, 30.0);
 			st_head_m = std::clamp(st["drop_m"].d(st_head_m), 0.01, 2.0); st_flame_m = std::clamp(st["flame_m"].d(st_flame_m), 0.0, 20.0);
 			st_wisp_m = std::clamp(st["wisp_m"].lo(st_wisp_m), 0.01, 3.0); st_wisp_grow = std::clamp(st["wisp_m"].hi(st_wisp_grow), 0.0, 5.0);
+			debris_after_lo = std::clamp(db["after_s"].lo(debris_after_lo), 0.0, 30.0);
+			debris_after_hi = std::clamp(db["after_s"].hi(debris_after_hi), debris_after_lo, 30.0);
 			const Json& sp = db["sparks"];
 			sp_rate = std::clamp(sp["per_s"].d(sp_rate), 0.0, 500.0); sp_tau = std::clamp(sp["tail_s"].d(sp_tau), 0.1, 600.0);
 			sp_st_rate = std::clamp(sp["per_streamer_s"].d(sp_st_rate), 0.0, 500.0);
@@ -222,6 +234,7 @@ struct WreckCfg {
 		burn = std::clamp(f["burn"].d(burn), 0.05, 1.0);
 		attach = std::clamp(f["attached"].d(attach), 0.0, 1.0);
 		boil_hz = std::clamp(f["boil_hz"].d(boil_hz), 0.0, 20.0);
+		fb_drag_s = std::clamp(f["drag_s"].d(fb_drag_s), 0.02, 20.0);
 	}
 };
 
@@ -306,6 +319,8 @@ struct WreckBody {
 	V3 lie_nose, lie_top;
 	std::shared_ptr<LiveTrail> trail;
 	double burn_end = -1;   // a broken-off piece: when its fire starts burning out (model time); -1 = burns until down
+	double t_ign = 0;      // when its own fire catches (model time): the main wreck's is Wreck::t_ign, each piece its own
+	double debris_t = 0;   // when it starts shedding streamers and sparks (model time)
 };
 
 struct Wreck {
@@ -322,7 +337,16 @@ struct Wreck {
 	std::vector<WreckBody> bodies;
 	std::string type;
 	// the fireball's lobes (fixed at the kill)
-	struct Lobe { V3 o, axis; double delay, life, R, lag, ratio, spin, phase; uint32_t body; };
+	struct Lobe {
+		V3 o, axis; double delay, life, R, lag, ratio, spin, phase; uint32_t body;
+		// set by advance() as it passes them (the zip, the project lead 2026-12-18: lobes "start at a different position
+		// around the wreck and then zip around trailing smoke"): where on the airframe it lit, fixed in the world then - a
+		// fireball never turns rigidly with the tumbling airframe - and the way the air went past; then where and how
+		// fast it was when it let go, from where it drifts on as a parcel of air
+		int st = 0;   // 0 not lit yet, 1 lit (o_w, dir0, sp_b), 2 let go (rel_p, rel_v)
+		V3 o_w, dir0 = V3(0, -1, 0), rel_p, rel_v;
+		double sp_b = 0, rel_age = 0;   // (rel_age: its age when advance() let it go)
+	};
 	std::vector<Lobe> lobes;
 	double fb_end = 0;   // model time when the last lobe has gone
 	// how much fuel it had (the project lead 2026-12-17: "Burn by the amount of fuel on board the target aircraft. No
@@ -430,11 +454,25 @@ inline Wreck make_wreck(const KillIn& k, const WreckCfg& wc, const DamageCfg& dc
 		b.trail->carry = wc.carry_s;
 		b.trail->slot_base = 64;   // 0..63: the fireball's puffs
 		if (i > 0) { b.trail->dens_x = wc.piece_smoke; b.trail->r_cap = wc.piece_smoke_max_m; b.trail->fire_end_s = wc.piece_fire_s; b.trail->fire_tau_s = wc.piece_fire_tau; }
-		b.trail->ign_t = W.t_ign; b.trail->build_s = wc.smoke_build_s; b.trail->flare_s = wc.flare_s;
+		b.t_ign = W.t_ign;
+		if (i > 0) {   // a broken-off piece catches on its own, never with the main wreck
+			uint64_t hi = W.seed ^ (0xC2B2AE3D27D4EB4Full * uint64_t(i + 3)); hi ^= hi >> 31; hi *= 0xBF58476D1CE4E5B9ull; hi ^= hi >> 29;
+			double t = a.t + wc.onset_lo + (wc.onset_hi - wc.onset_lo) * double(hi & 0xFFFF) / 65535.0;
+			if (std::fabs(t - W.t_ign) < wc.piece_ign_gap) {   // too close to the main fire: before it if there is room, else after
+				const bool before = ((hi >> 20) & 1) && W.t_ign - wc.piece_ign_gap >= a.t + wc.onset_lo;
+				t = before ? W.t_ign - wc.piece_ign_gap : W.t_ign + wc.piece_ign_gap;
+			}
+			b.t_ign = t;
+		}
+		{
+			uint64_t hd = W.seed ^ (0x94D049BB133111EBull * uint64_t(i + 5)); hd ^= hd >> 31; hd *= 0xBF58476D1CE4E5B9ull; hd ^= hd >> 29;
+			b.debris_t = b.t_ign + wc.debris_after_lo + (wc.debris_after_hi - wc.debris_after_lo) * double(hd & 0xFFFF) / 65535.0;
+		}
+		b.trail->ign_t = b.t_ign; b.trail->build_s = wc.smoke_build_s; b.trail->flare_s = wc.flare_s;
 		if (i > 0) {   // a broken-off piece: a few seconds of fire, then out (its fire trail and smoke with it)
 			uint64_t hb = W.seed ^ (0x9E3779B97F4A7C15ull * uint64_t(i + 11)); hb ^= hb >> 31; hb *= 0xBF58476D1CE4E5B9ull; hb ^= hb >> 29;
 			const double burn = wc.piece_burn_lo + (wc.piece_burn_hi - wc.piece_burn_lo) * double(hb & 0xFFFF) / 65535.0;
-			b.burn_end = W.t_ign + burn;
+			b.burn_end = b.t_ign + burn;
 			b.trail->fire_end_s = burn + 0.5 * wc.piece_burnout_s;
 			b.trail->smoke_end_t = b.burn_end; b.trail->smoke_out_s = wc.piece_burnout_s;
 		}
@@ -461,7 +499,7 @@ inline Wreck make_wreck(const KillIn& k, const WreckCfg& wc, const DamageCfg& dc
 		L.spin = R.uni(2.0, 6.0) * (R.u01() < 0.5 ? -1.0 : 1.0);
 		L.phase = R.uni(0.0, 6.2832);
 		W.lobes.push_back(L);
-		W.fb_end = std::max(W.fb_end, W.t_ign + L.delay + L.life);
+		W.fb_end = std::max(W.fb_end, W.bodies[L.body].t_ign + L.delay + L.life);
 	}
 	return W;
 }
@@ -507,6 +545,39 @@ inline void track(Wreck& W, const WreckTrack& m)
 	}
 }
 constexpr double TRACK_FRESH_S = 1.5, TRACK_PULL_S = 0.15;
+
+// a fireball lobe at `age` s after it lit: its centre (without its rise), the way the air goes past it and how fast,
+// and how far it is swept. Riding the airframe while it burns hard (its place on the airframe fixed in the world when it
+// lit, swept aft along the air's way then); after that a parcel of burning air let go at rel_p with rel_v, slowed to the
+// wind's speed over drag_s - left behind, never swung round the wreck by its tumble or a turn of its fall
+inline double lobe_let_go(const Wreck::Lobe& Lb, const WreckCfg& wc) { return wc.attach * wc.burn * Lb.life; }
+inline double lobe_sweep(const Wreck& W, const Wreck::Lobe& Lb, double sp, double age, const WreckCfg& wc)
+{
+	return std::min(sp * Lb.lag * std::min(age / 0.3, 1.0), wc.fb_sweep_len * std::max(W.length, 5.0));
+}
+inline V3 lobe_centre(const Wreck& W, const Wreck::Lobe& Lb, double age, const WreckCfg& wc, V3& dir, double& sp, double& sweep)
+{
+	const WreckBody& b = W.bodies[std::min<size_t>(Lb.body, W.bodies.size() - 1)];
+	if (Lb.st == 2) {   // let go: drifting, slowing to the wind
+		// (at the wreck's own time, like everything riding it: never ahead of the airframe it was let go by)
+		const double age_sim = std::min(age, W.t_sim - b.t_ign - Lb.delay);
+		const double dt = std::max(age_sim - Lb.rel_age, 0.0), tau = wc.fb_drag_s, k = std::exp(-dt / tau);
+		const V3 vr = Lb.rel_v - W.wind;
+		dir = Lb.dir0; sp = len(vr) * k;
+		sweep = lobe_sweep(W, Lb, Lb.sp_b, lobe_let_go(Lb, wc), wc) * k;
+		return Lb.rel_p + W.wind * dt + vr * (tau * (1.0 - k));
+	}
+	V3 o_w = Lb.o_w;
+	if (Lb.st == 0) {   // (not seen by advance() yet: as it lies now)
+		const V3 vrel = b.v - W.wind;
+		const double s = len(vrel);
+		dir = s > 1 ? vrel / s : V3(0, -1, 0); sp = s;
+		o_w = b.ax[0] * Lb.o.x + b.ax[1] * Lb.o.y + b.ax[2] * Lb.o.z;
+	}
+	else { dir = Lb.dir0; sp = Lb.sp_b; }
+	sweep = lobe_sweep(W, Lb, sp, age, wc);
+	return b.p + o_w - dir * sweep;
+}
 
 // fly the wreck on to `now` (fixed steps; never backwards), feeding each piece's burning trail as it goes
 inline void advance(Wreck& W, double now, const WreckCfg& wc, const DamageCfg& dc)
@@ -566,6 +637,25 @@ inline void advance(Wreck& W, double now, const WreckCfg& wc, const DamageCfg& d
 				b.trail->ended = true; b.trail->head_t = -1e9;
 			}
 		}
+		for (auto& Lb : W.lobes) {   // the fireball's lobes: where each lit, where each let go
+			if (Lb.st == 2) continue;
+			const WreckBody& b = W.bodies[std::min<size_t>(Lb.body, W.bodies.size() - 1)];
+			const double age = W.t_sim - b.t_ign - Lb.delay;
+			if (age < 0) continue;
+			if (Lb.st == 0) {
+				const V3 vrel = b.v - W.wind;
+				const double s = len(vrel);
+				Lb.dir0 = s > 1 ? vrel / s : V3(0, -1, 0); Lb.sp_b = s;
+				Lb.o_w = b.ax[0] * Lb.o.x + b.ax[1] * Lb.o.y + b.ax[2] * Lb.o.z;
+				Lb.st = 1;
+			}
+			if (Lb.st == 1 && age >= lobe_let_go(Lb, wc)) {
+				V3 d; double sp, sw;
+				Lb.rel_p = lobe_centre(W, Lb, age, wc, d, sp, sw);
+				Lb.rel_v = b.v; Lb.rel_age = age;
+				Lb.st = 2;
+			}
+		}
 	}
 }
 
@@ -576,25 +666,14 @@ inline void fireball_primitives(const Wreck& W, double now, const WreckCfg& wc, 
 	const double boil = wc.boil_hz * 6.2832;
 	for (size_t i = 0; i < W.lobes.size(); i++) {
 		const Wreck::Lobe& Lb = W.lobes[i];
-		const double age = now - W.t_ign - Lb.delay;
-		if (age < 0 || age > Lb.life) continue;
 		const WreckBody& b = W.bodies[std::min<size_t>(Lb.body, W.bodies.size() - 1)];
+		const double age = now - b.t_ign - Lb.delay;
+		if (age < 0 || age > Lb.life) continue;
 		const double u = age / Lb.life;
-		// riding the airframe while it burns hard, then let go: it lags behind more and more as the airframe falls on
-		const double held = std::clamp((u - wc.attach * wc.burn) / std::max(1.0 - wc.attach * wc.burn, 1e-3), 0.0, 1.0);
-		const V3 vrel = b.v - W.wind;
-		const double sp = len(vrel);
-		const V3 dir = sp > 1 ? vrel / sp : V3(0, -1, 0);
-		const V3 o = b.ax[0] * Lb.o.x + b.ax[1] * Lb.o.y + b.ax[2] * Lb.o.z;   // fixed in the airframe: tumbles with it
 		const double r = Lb.R * (0.25 + 0.75 * (1.0 - std::exp(-age / wc.rise_s))) * (1.0 + 0.35 * u);
-		// swept aft by the air: further the faster, and more once it has let go
-		// (at most fb_sweep_len x the airframe's length behind it: the fireball stays round the airframe; swept 100 m+
-		// back off a fast wreck it left the airframe ahead of the fire)
-		// (by the speed at the kill, not today's: the wreck slows hard, and a sweep that shrank with it pulled the lobes
-		// back onto the fuselage over a few seconds - the project lead 2026-12-18: they "seek or zip toward the fuselage")
-		const double sp_sweep = std::max(sp, W.sp0);
-		const double sweep = std::min(sp_sweep * (Lb.lag * std::min(age / 0.3, 1.0) + 0.6 * held * held * std::min(age, 1.5)), wc.fb_sweep_len * std::max(W.length, 5.0));
-		const V3 c = b.p + o - dir * sweep + V3(0, 2.0 * age * age, 0);
+		// riding the airframe while it burns hard, then let go: left behind, slowing to the wind (lobe_centre)
+		V3 dir; double sp, sweep;
+		const V3 c = lobe_centre(W, Lb, age, wc, dir, sp, sweep) + V3(0, 2.0 * age * age, 0);
 		const double hot = std::clamp(1.0 - u / wc.burn, 0.0, 1.0);
 		const double fade = (1.0 - smooth01(0.7, 1.0, u)) * smooth01(0.0, 0.1, age);   // in as it lights, out as it goes
 		const double along = std::min(r * Lb.ratio + 0.5 * sweep, wc.stretch_max * r);
@@ -654,7 +733,7 @@ inline void burning_primitives(const Wreck& W, size_t bi, double now, const Wrec
 {
 	if (bi >= W.bodies.size() || wc.fire_pockets <= 0 || !W.burns) return;
 	const WreckBody& b = W.bodies[bi];
-	const double since_kill = now - W.t_ign;   // (from when its fire caught)
+	const double since_kill = now - b.t_ign;   // (from when its own fire caught)
 	if (since_kill < wc.fire_from_s) return;
 	const double flare = smooth01(0.0, wc.flare_s, since_kill - wc.fire_from_s);   // starting small, flaring up
 	double land_k = 1.0;   // down: the fire dies down over 2 s (DCS's own crater fire takes over)
@@ -754,7 +833,16 @@ inline void burning_primitives(const Wreck& W, size_t bi, double now, const Wrec
 // a box round the fireball now
 inline void fireball_bounds(const Wreck& W, double now, const WreckCfg& wc, V3& lo, V3& hi)
 {
-	(void)now;
+	for (auto& Lb : W.lobes) {   // a lobe let go drifts behind its wreck: its own place
+		const WreckBody& b = W.bodies[std::min<size_t>(Lb.body, W.bodies.size() - 1)];
+		const double age = now - b.t_ign - Lb.delay;
+		if (age < 0 || age > Lb.life) continue;
+		V3 d; double sp, sw;
+		const V3 c = lobe_centre(W, Lb, age, wc, d, sp, sw) + V3(0, 2.0 * age * age, 0);
+		const double m = 3.0 * Lb.R * 1.35 * wc.stretch_max + 10.0;
+		lo = V3(std::min(lo.x, c.x - m), std::min(lo.y, c.y - m), std::min(lo.z, c.z - m));
+		hi = V3(std::max(hi.x, c.x + m), std::max(hi.y, c.y + m), std::max(hi.z, c.z + m));
+	}
 	for (auto& b : W.bodies) {   // (the burning pockets fit in it too)
 		const double sp = len(b.v - W.wind);
 		const double m = wc.spread * W.span * 1.6 + 2.5 * std::max(wc.r_span * W.span, wc.r_min) * 1.35 + sp * (wc.lag_s * 1.6 + 0.9) + 10.0;
@@ -795,10 +883,11 @@ inline void debris_primitives(const Wreck& W, size_t bi, double now, const Wreck
 	const WreckBody& b = W.bodies[bi];
 	if (!b.trail) return;
 	const LiveTrail& T = *b.trail;
-	const double age = now - W.t_ign;   // from when its fire caught
+	const double t0 = b.debris_t;   // its shedding starts a while after its own fire caught (WreckCfg debris_after)
+	const double age = now - t0;
 	if (age <= 0) return;
-	double shed_end = b.landed_t >= 0 ? b.landed_t - W.t_ign : 1e30;   // down: nothing more shed
-	if (b.burn_end > 0) shed_end = std::min(shed_end, b.burn_end - W.t_ign);   // a piece burnt out: nothing more shed
+	double shed_end = b.landed_t >= 0 ? b.landed_t - t0 : 1e30;   // down: nothing more shed
+	if (b.burn_end > 0) shed_end = std::min(shed_end, b.burn_end - t0);   // a piece burnt out: nothing more shed
 	const double sz = std::clamp(std::sqrt(W.span * std::sqrt(std::max(b.share, 0.05)) / 12.0), 0.5, 2.5);
 	const uint64_t seed = W.seed ^ (uint64_t(bi + 1) * 0xD1B54A32D192ED03ull);
 	auto uh = [](uint64_t h, int j) { return double((h >> (j * 16)) & 0xFFFF) / 65535.0; };
@@ -850,7 +939,7 @@ inline void debris_primitives(const Wreck& W, size_t bi, double now, const Wreck
 	const double st_keep = wc.st_burn_hi + wc.st_smoke_s;
 	schedule(wc.st_rate * sz, wc.st_tau, st_keep, 0x57AE, [&](uint64_t h, double born) {
 		V3 p0, vs;
-		if (!debris_src(T, W.t_ign + born, p0, vs)) return;
+		if (!debris_src(T, t0 + born, p0, vs)) return;
 		const double burn = wc.st_burn_lo + (wc.st_burn_hi - wc.st_burn_lo) * uh(h, 0);
 		const double e = age - born;
 		if (e > burn + wc.st_smoke_s) return;
@@ -918,7 +1007,7 @@ inline void debris_primitives(const Wreck& W, size_t bi, double now, const Wreck
 	// sparks straight off the airframe
 	schedule(wc.sp_rate * sz, wc.sp_tau, wc.sp_life_hi, 0x5A4C, [&](uint64_t h, double born) {
 		V3 p0, vs;
-		if (!debris_src(T, W.t_ign + born, p0, vs)) return;
+		if (!debris_src(T, t0 + born, p0, vs)) return;
 		spark(h, born, p0, vs);
 	});
 }

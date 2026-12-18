@@ -126,12 +126,40 @@ int main(int argc, char** argv)
 			}
 			CHECK(n >= 5 && worst < 1.0, "the fireball's first lobe slid %.1f m forward onto the wreck as it slowed (%d samples)", worst, n);
 		}
+		{   // a lobe never whirls round the wreck with its tumble (the project lead 2026-12-18: the fireball "starts at a
+			// different position around the wreck and then zips around"): spun at DCS's fastest reported tumble, the
+			// first lobe's place beside the airframe (across the air's way) holds still while it rides it
+			Wreck W = wreck_at(56, V3(220, -20, 0));
+			W.bodies[0].w = V3(0.3, 12.0, 4.0);
+			double s = 100.0;
+			run_to(W, s, W.t_ign - 100.0 + 0.35);
+			const Wreck::Lobe& L0 = W.lobes[0];
+			const double rel_end = W.t_ign + L0.delay + lobe_let_go(L0, kc) - 100.0;
+			V3 first; bool have = false; double worst = 0;
+			for (; s - 100.0 < rel_end - 0.02; ) {
+				const WreckBody& b = W.bodies[0];
+				V3 d; double sp, sw;
+				const V3 c = lobe_centre(W, L0, s - W.t_ign - L0.delay, kc, d, sp, sw) + d * sw;   // (its sweep put back)
+				const V3 rel = c - b.p;
+				if (!have) { first = rel; have = true; } else worst = std::max(worst, len(rel - first));
+				run_to(W, s, s - 100.0 + 1.0 / 30);
+			}
+			CHECK(have && worst < 0.5, "a lobe moved %.1f m round its tumbling wreck while riding it", worst);
+		}
 		// sparks and streamers tail off over the fall; a spark is a hot streak (no smoke), never brighter than the fire
 		Wreck W = wreck_at(10, V3(220, -30, 0));
 		double s = 100.0;
 		int sp2 = 0, sp20 = 0, heads = 0;
 		double brightest = 0, fire_peak = 0;
-		for (double t : {2.0, 20.0}) {
+		{   // its shedding waits for its own start, a while after its fire caught (never with the light-up)
+			CHECK(W.bodies[0].debris_t >= W.bodies[0].t_ign + kc.debris_after_lo - 1e-9 && W.bodies[0].debris_t <= W.bodies[0].t_ign + kc.debris_after_hi + 1e-9,
+			      "debris starts %.2f s after its fire (config %.1f .. %.1f)", W.bodies[0].debris_t - W.bodies[0].t_ign, kc.debris_after_lo, kc.debris_after_hi);
+			run_to(W, s, W.bodies[0].debris_t - 100.0 - 0.05);
+			Prims D; debris_primitives(W, 0, s, kc, &Ld, D);
+			CHECK(D.tubes.empty() && D.blobs.empty(), "debris shed before its start (%u tubes)", unsigned(D.tubes.size()));
+		}
+		for (double t0 : {2.0, 20.0}) {
+			const double t = W.bodies[0].debris_t - 100.0 + t0;
 			run_to(W, s, t);
 			Prims D; debris_primitives(W, 0, s, kc, &Ld, D);
 			Prims T = trail_primitives(*W.bodies[0].trail, s, cfg);
@@ -139,7 +167,7 @@ int main(int argc, char** argv)
 			for (auto& tb : D.tubes) {
 				if (tb.rho > 0) continue;
 				if (tb.s >= 0.1) { heads++; continue; }   // a molten drop or its flame tongue; sparks are thinner
-				(t < 5 ? sp2 : sp20)++;
+				(t0 < 5 ? sp2 : sp20)++;
 				brightest = std::max(brightest, std::max({tb.em.x, tb.em.y, tb.em.z}));
 			}
 		}
@@ -152,8 +180,21 @@ int main(int argc, char** argv)
 		while (B.bodies.size() < 2 && tries++ < 20) { B = wreck_at(56.8 + 0.01 * tries, V3(220, -30, 0)); }
 		if (B.bodies.size() >= 2) {
 			// a piece burns a few seconds, then burns out: dimmer, redder, gone (the project lead 2026-12-17)
-			const double be = B.bodies[1].burn_end - 100.0;
-			CHECK(be >= kc.piece_burn_lo - 1e-6 && be <= kc.piece_burn_hi + 1e-6, "a piece burns %.1f s (config %.1f .. %.1f)", be, kc.piece_burn_lo, kc.piece_burn_hi);
+			const double be = B.bodies[1].burn_end - 100.0, burn = B.bodies[1].burn_end - B.bodies[1].t_ign;
+			CHECK(burn >= kc.piece_burn_lo - 1e-6 && burn <= kc.piece_burn_hi + 1e-6, "a piece burns %.1f s (config %.1f .. %.1f)", burn, kc.piece_burn_lo, kc.piece_burn_hi);
+			// its fire catches on its own, never with the main wreck's (the project lead 2026-12-18)
+			for (size_t i = 1; i < B.bodies.size(); i++)
+				CHECK(std::fabs(B.bodies[i].t_ign - B.t_ign) >= kc.piece_ign_gap - 1e-9, "piece %u lit %.2f s from the main fire (at least %.1f)", unsigned(i), B.bodies[i].t_ign - B.t_ign, kc.piece_ign_gap);
+			{   // and its fireball lobes light with it, not with the main wreck
+				bool ok = true;
+				for (auto& L : B.lobes) if (L.body > 0) {
+					Wreck C = B; for (auto& Lc : C.lobes) Lc.st = 0;
+					Prims P; fireball_primitives(C, B.t_ign + 0.5 * kc.piece_ign_gap, kc, Ld, P, false);
+					for (auto& bl : P.blobs) ok &= C.lobes[bl.slot / 3].body == 0 || C.bodies[C.lobes[bl.slot / 3].body].t_ign <= B.t_ign + 0.5 * kc.piece_ign_gap;
+					break;
+				}
+				CHECK(ok, "a piece's fireball lit before its own fire");
+			}
 			auto licks = [&](double& red) {
 				Prims P; burning_primitives(B, 1, sb, kc, Ld, P, false);
 				double g = 0, rx = 0, gy = 0;
@@ -1319,7 +1360,8 @@ int main(int argc, char** argv)
 		}
 		{
 			Prims P;
-			fireball_primitives(W, 100.0 + kc.fb_life_hi + kc.ignite_s + 0.1, kc, Lt, P, true);
+			double t_last = W.t_ign; for (auto& bd : W.bodies) t_last = std::max(t_last, bd.t_ign);   // (each piece lights on its own)
+			fireball_primitives(W, t_last + kc.fb_life_hi + kc.ignite_s + 0.1, kc, Lt, P, true);
 			CHECK(P.blobs.empty(), "the fireball is still there after %.1f s (%u puffs)", kc.fb_life_hi + kc.ignite_s + 0.1, unsigned(P.blobs.size()));
 		}
 		CHECK(fin, "the wreck or its fire went non-finite");
@@ -1358,15 +1400,17 @@ int main(int argc, char** argv)
 			Prims Pb, Pf;
 			advance(W, 0, kc, dc);
 			Wreck W2 = make_wreck(kb, kc, dc, nullptr);
-			advance(W2, 100.5, kc, dc); advance(F, 100.5, kc, dc);
-			fireball_primitives(W2, 100.5, kc, Lt, Pb, true); fireball_primitives(F, 100.5, kc, Lt, Pf, true);
+			double tb = W2.t_ign; for (auto& bd : W2.bodies) tb = std::max(tb, bd.t_ign);   // (once its last piece has lit)
+			tb += 0.5;
+			advance(W2, tb, kc, dc); advance(F, F.t_ign + 0.5, kc, dc);
+			fireball_primitives(W2, tb, kc, Lt, Pb, true); fireball_primitives(F, F.t_ign + 0.5, kc, Lt, Pf, true);
 			V3 lo(1e30, 1e30, 1e30), hi(-1e30, -1e30, -1e30), lo2 = lo, hi2 = hi;
 			for (auto& bl : Pb.blobs) { lo = V3(std::min(lo.x, bl.c.x), std::min(lo.y, bl.c.y), std::min(lo.z, bl.c.z)); hi = V3(std::max(hi.x, bl.c.x), std::max(hi.y, bl.c.y), std::max(hi.z, bl.c.z)); }
 			for (auto& bl : Pf.blobs) { lo2 = V3(std::min(lo2.x, bl.c.x), std::min(lo2.y, bl.c.y), std::min(lo2.z, bl.c.z)); hi2 = V3(std::max(hi2.x, bl.c.x), std::max(hi2.y, bl.c.y), std::max(hi2.z, bl.c.z)); }
 			CHECK(len(hi - lo) > 2.0 * len(hi2 - lo2), "a B-52's fireball (%.0f m) is not much bigger than a fighter's (%.0f m)", len(hi - lo), len(hi2 - lo2));
 			// inside its bounds
 			V3 blo(1e30, 1e30, 1e30), bhi(-1e30, -1e30, -1e30);
-			fireball_bounds(W2, 100.5, kc, blo, bhi);
+			fireball_bounds(W2, tb, kc, blo, bhi);
 			bool inside = true;
 			for (auto& bl : Pb.blobs) inside &= bl.c.x >= blo.x && bl.c.x <= bhi.x && bl.c.y >= blo.y && bl.c.y <= bhi.y && bl.c.z >= blo.z && bl.c.z <= bhi.z;
 			CHECK(inside, "fireball puffs outside its bounds");
@@ -1400,6 +1444,15 @@ int main(int argc, char** argv)
 		}
 	}
 
+	{   // a missile trail's stretch in a cloud's shadow: no sun left at full strength, its sky light dimmed by the AO
+		const std::vector<AnchorT> sun{{V3(0, 0, 0), 0.0}, {V3(100, 0, 0), 1.0}}, ao{{V3(0, 0, 0), 0.4}, {V3(100, 0, 0), 1.0}};
+		const TrailShade ts{&sun, 1.0, 0.3, &ao, 1.0}, plain{&sun, 0.85, 0.3};
+		const auto [s0, k0] = ts.at(V3(0, 0, 0));
+		const auto [s1, k1] = ts.at(V3(100, 0, 0));
+		const auto [sp, kp] = plain.at(V3(0, 0, 0));
+		CHECK(s0 < 1e-9 && std::fabs(k0 - 0.4) < 1e-9 && std::fabs(s1 - 1.0) < 1e-9 && std::fabs(k1 - 1.0) < 1e-9 && sp > 0.1 && std::fabs(kp - 0.7) < 1e-9,
+		      "trail shade: in shadow sun %.2f sky %.2f, in sun %.2f %.2f; without AO %.2f %.2f", s0, k0, s1, k1, sp, kp);
+	}
 	if (fails) { std::printf("%d wake/damage check(s) FAILED\n", fails); return 1; }
 	std::printf("wake + damage smoke OK\n");
 	return 0;

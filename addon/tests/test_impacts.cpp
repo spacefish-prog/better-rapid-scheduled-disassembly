@@ -613,6 +613,26 @@ int main(int argc, char** argv)
 		std::printf("free end square on: steepest 5 cm change %.3f of the tube's smoke\n", st / top);
 	}
 
+	// the runaway motor laid by our missile smoke (the project lead 2026-12-18): with runaway_live the burst draws the
+	// motor's flame but no longer its own trail of tubes
+	{
+		ShotIn si = in; si.weapon = "SA2V755"; si.kg = 196; si.flight_s = 12; si.runaway = 1; si.seed = 7;
+		Shot S = simulate(si, cfg);
+		const Piece* mp = nullptr;
+		for (auto& pc : S.pieces) if (pc.kind == Piece::Motor) mp = &pc;
+		CHECK(mp != nullptr, "runaway: no motor piece with runaway forced");
+		if (mp) {
+			const double age = std::min(1.5, 0.5 * mp->burn);
+			Prims own = primitives(S, age, cfg, 0);
+			S.runaway_live = true;
+			Prims live = primitives(S, age, cfg, 0);
+			auto glowing = [](const Prims& P) { int n = 0; for (auto& t : P.tubes) n += t.rho <= 0 && std::max({t.em.x, t.em.y, t.em.z}) > 0; return n; };
+			CHECK(live.tubes.size() < own.tubes.size() && glowing(live) == glowing(own) && glowing(live) > 0,
+			      "runaway_live: tubes %zu -> %zu, flame tubes %d -> %d (its smoke tubes go, its flame stays)", own.tubes.size(), live.tubes.size(), glowing(own), glowing(live));
+			std::printf("runaway laid by our missile smoke: the burst's tubes %zu -> %zu, flame kept (%d)\n", own.tubes.size(), live.tubes.size(), glowing(live));
+		}
+	}
+
 	// smoke in depth order (DepthBins, the project lead 2026-12-18: "our smoke should not be visible behind our smoke"):
 	// a dense puff in front hides a dense one behind it, whichever colour; and nothing jumps as the one behind moves
 	// through the bins

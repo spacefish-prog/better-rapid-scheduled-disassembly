@@ -245,6 +245,10 @@ struct Shot {
 	double kg_drawn = 0, scale = 1;
 	V3 V, axis, e1, e2, p0;
 	std::vector<Piece> pieces;
+	// the runaway motor's smoke laid by our missile smoke (the renderer feeds a live missile trail along the motor's path,
+	// the project lead 2026-12-18: "i want the sa-2 runaway motor to match our custom smoke"): primitives() then draws
+	// only its flame, not the trail of tubes below
+	bool runaway_live = false;
 	int ring_n = 0;
 	double ring_break_t = 0;
 	struct Disc { bool on = false; double R, rise, grow, th, rho, life, roll; Slices st; std::vector<double> jitter; } disc;
@@ -1764,11 +1768,12 @@ inline Prims primitives(const Shot& S, double age, const Json& cfg, int occluder
 
 	for (auto& pc : S.pieces) {
 		if (pc.kind == Piece::Motor) {
-			// the runaway sustainer: its smoke trail along the corkscrew it flew, and while it burns its flame
+			// the runaway sustainer: its smoke trail along the corkscrew it flew (unless our missile smoke lays it:
+			// runaway_live), and while it burns its flame
 			const double te = std::min(age, pc.burn);
 			const V3 tcol = L.lit(pc.alb);
 			size_t prev = NO_TUBE;
-			for (size_t c = 0; c + 1 < pc.cut.size(); c++) {
+			for (size_t c = 0; !S.runaway_live && c + 1 < pc.cut.size(); c++) {
 				const size_t i0 = pc.cut[c], i1 = pc.cut[c + 1];
 				if (pc.t[i0] >= te) break;
 				const bool live = pc.t[i1] > te;

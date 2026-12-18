@@ -465,9 +465,19 @@ inline double trail_T_at(const std::vector<AnchorT>& A, const V3& p, bool depth 
 // the cloud shadow along a trail (sun_at: the sun's share read at points along it, the same points as its cloud
 // occlusion probes; the project lead 2026-12-18: a trail climbing through a cloud's shadow was lit all as one, bright in
 // the shade): each piece lit by its own stretch's, sun_shade = 1 - k (1 - share), sky_shade = 1 - sky (1 - share)
+// ao_at (when given): the clouds' ambient occlusion at the same points; its sky light dimmed by ao_k of it as well, as
+// the game dims its own ground and dust (a missile's trail: the project lead 2026-12-18, "give the missile trails the
+// same shadow" as the launch dust)
 struct TrailShade { const std::vector<AnchorT>* sun_at = nullptr; double k = 1.0, sky = 0.3;
+                    const std::vector<AnchorT>* ao_at = nullptr; double ao_k = 0.0;
                     bool on() const { return sun_at && !sun_at->empty(); }
-                    std::pair<double, double> at(const V3& p) const { const double s = std::clamp(trail_T_at(*sun_at, p, false), 0.0, 1.0); return {1.0 - k * (1.0 - s), 1.0 - sky * (1.0 - s)}; } };
+                    std::pair<double, double> at(const V3& p) const
+                    {
+                        const double s = std::clamp(trail_T_at(*sun_at, p, false), 0.0, 1.0);
+                        double sk = 1.0 - sky * (1.0 - s);
+                        if (ao_at && !ao_at->empty() && ao_k > 0) sk = std::min(sk, 1.0 - ao_k * (1.0 - std::clamp(trail_T_at(*ao_at, p, false), 0.0, 1.0)));
+                        return {1.0 - k * (1.0 - s), sk};
+                    } };
 inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, double sun_shade = 1.0, double sky_shade = 1.0, const TrailShade& ts = {})
 {
 	Prims P;

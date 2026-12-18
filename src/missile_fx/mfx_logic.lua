@@ -49,14 +49,17 @@ local MFX = {
 	-- aircraft for the renderer (the project lead 2026-12-17): their wakes (wing-tip vortices, rotor downwash) move our
 	-- smoke, and damaged ones trail our smoke. Every aircraft within air_range_m of the camera, nearest first, at most
 	-- air_max, one "MFXA1 ..." packet each per simulation frame. air_max = 0: none (no wakes, no damage smoke)
-	air_range_m = 12000, air_max = 32,
+	-- (the project lead 2026-12-18: "increase the distance we draw fire and smoke": 12 -> 30 km; kills, wrecks and damage
+	-- smoke come only from aircraft on this list)
+	air_range_m = 30000, air_max = 32,
 	-- how often the damage of aircraft hit so far is read from the mission (seconds of model time)
 	damage_poll_s = 0.1,   -- a hit kills within a fraction of a second: read it before the aircraft is gone
 	kill_window_s = 1.5,
 	-- missile motor smoke drawn by the renderer from each missile's own motor data in the game (the project lead
 	-- 2026-12-17: "Replace the missile smoke based on their data stored in the game"): missiles within motor_range_m of the
 	-- camera (the nearest motor_max), a packet every motor_every frames
-	motor_smoke = true, motor_range_m = 25000, motor_max = 24, motor_every = 1,
+	motor_smoke = true, motor_range_m = 40000,   -- (25 -> 40 km, the project lead 2026-12-18)
+	motor_max = 24, motor_every = 1,
 	wreck_probe = false,   -- log every object near a kill for 15 s (how the wreck was found; diagnostic)   -- an aircraft gone from the export is a kill if the mission confirms it within this
 	-- one dcs.log line when an aircraft is hit, destroyed, or leaves the export: what DCS reported (life, events)
 	damage_log = true,

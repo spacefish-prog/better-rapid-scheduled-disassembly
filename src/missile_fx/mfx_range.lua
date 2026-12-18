@@ -27,25 +27,32 @@ local R = {
 		                          {"S-300PS 5P85C ln", 120, -80}, {"S-300PS 5P85C ln", 120, 80}}},
 		{kind = "SA-19", km = 3.0, units = {{"2S6 Tunguska", 0, 0}, {"2S6 Tunguska", 80, 60}}},
 		{kind = "SA-2", units = {{"p-19 s-125 sr", 0, 0}, {"SNR_75V", -60, 40}, {"S_75M_Volhov", 120, -80}, {"S_75M_Volhov", 120, 80}, {"S_75M_Volhov", 160, 0}}},
+		-- (one launcher a battery: the project lead 2026-12-18, "half the amount of launchers")
 		{kind = "SA-11", units = {{"SA-11 Buk SR 9S18M1", 0, 0}, {"SA-11 Buk CC 9S470M1", -60, 40},
-		                          {"SA-11 Buk LN 9A310M1", 120, -80}, {"SA-11 Buk LN 9A310M1", 120, 80}}},
+		                          {"SA-11 Buk LN 9A310M1", 120, 0}}},
 	},
 	battery_max_s = 150,
 	-- one battery kind only, no time limit, a fresh one when it is empty (the project lead 2026-12-18: "pause the range on
-	-- the sa-10 so we can dial this in"; then "change the launcher to SA-6", "replace the sa-6 with sa-2"); nil = they take turns
-	hold = "SA-2",
+	-- the sa-10 so we can dial this in"; then "change the launcher to SA-6", "replace the sa-6 with sa-2", "replace the sa-2 with buk"); nil = they take turns
+	hold = "SA-11",
 	sam_side = coalition.side.RED,  -- the aircraft are the other side
 	sam_km = 5.0,                   -- from the field ...
 	sam_bearing_deg = 180,          -- ... this way (true): always the same spot (the project lead 2026-12-17)
+	-- four batteries at once, each on its own spot round the field, each replaced on its own when empty (the project lead
+	-- 2026-12-18: "add 3 more buk batteries, all with the same respawn on empty logic"); bearings from the field (true)
+	sam_bearings = {180, 0, 90, 270},
 	respawn_s = 8,                  -- an empty SA-8 is replaced this long after its last missile is gone
-	max_air = 2,                    -- aircraft in the air at once
-	gap_s = {12, 30},               -- between two aircraft
+	-- (the project lead 2026-12-18: "double the amount of aircraft on the range, coming from different locations")
+	max_air = 4,                    -- aircraft in the air at once
+	gap_s = {6, 15},                -- between two aircraft
 	start_km = 18,                  -- they appear this far from the field ...
 	past_km = 18,                   -- ... and are removed once this far past it
 	alt_m = {1200, 1200},           -- above the ground (one height: every target on the same track) ...
 	same_track = true,              -- every target from the same end of the runway, over its line (the project lead: "the
 	                                -- targets need to come from the same location"); false = either way, beside it too
 	runway_way = 1,                 -- which way along the runway (1 or -1)
+	any_heading = true,             -- each from its own heading across the field (runway, same_track unused); false = the runway
+	cross_m = {-3000, 3000},        -- (any_heading) passing this far beside the field
 	ceiling_m = 2100,               -- ... and never above this (sea level): under the cloud deck (the project lead: 7500 ft)
 	-- every target at this height above sea level instead (alt_m / ceiling_m unused): above the cloud deck, so the
 	-- trails climb through it (the project lead 2026-12-18: "move their spawn altitude up to 17,000 feet"); nil = alt_m
@@ -85,7 +92,7 @@ end
 local function pick(t) return t[math.random(#t)] end
 local function uni(a, b) return a + (b - a) * math.random() end
 
-R.seq, R.sam, R.air, R.on = 0, nil, {}, true
+R.seq, R.sams, R.air, R.on = 0, {}, {}, true
 
 local function field()
 	local ab = Airbase.getByName(R.airfield)
@@ -95,8 +102,8 @@ end
 
 -- its spot: sam_km from the field on sam_bearing_deg, always the same (on water or a road, the next 15 degrees round,
 -- the same way every time)
-local function sam_spot(c, km)
-	local a0 = math.rad(R.sam_bearing_deg)
+local function sam_spot(c, km, bearing_deg)
+	local a0 = math.rad(bearing_deg)
 	for i = 0, 23 do
 		local a = a0 + i * math.pi / 12
 		local p = {x = c.x + math.cos(a) * km * 1000, y = c.z + math.sin(a) * km * 1000}
@@ -105,7 +112,7 @@ local function sam_spot(c, km)
 	return {x = c.x + math.cos(a0) * km * 1000, y = c.z + math.sin(a0) * km * 1000}, a0
 end
 
-local function spawn_sam()
+local function spawn_sam(slot)
 	local c = field()
 	if not c then log("no airfield '" .. R.airfield .. "' in this map"); return end
 	local cid = country_of(R.sam_side)
@@ -115,14 +122,14 @@ local function spawn_sam()
 	if R.hold then for i, x in ipairs(R.batteries) do if x.kind == R.hold then R.bi = i end end end
 	local b = R.batteries[R.bi]
 	local km = b.km or R.sam_km
-	local p, a = sam_spot(c, km)
+	local p, a = sam_spot(c, km, R.sam_bearings[slot] or R.sam_bearing_deg)
 	local name = "MFX range " .. b.kind .. " " .. R.seq
 	local units = {}
 	for i, su in ipairs(b.units) do
 		units[i] = {name = name .. "-" .. i, type = su[1], x = p.x + su[2], y = p.y + su[3], heading = a + math.pi, skill = "Excellent", playerCanDrive = false}
 	end
 	coalition.addGroup(cid, Group.Category.GROUND, {name = name, task = "Ground Nothing", visible = false, units = units, route = {points = {}}})
-	R.sam = {name = name, empty_t = nil, t0 = timer.getTime()}
+	R.sams[slot] = {name = name, empty_t = nil, t0 = timer.getTime()}
 	local g = Group.getByName(name)
 	if g then
 		local ctl = g:getController()
@@ -179,9 +186,13 @@ local function spawn_air()
 	local alt = helo and uni(R.helo_alt_m[1], R.helo_alt_m[2]) or uni(R.alt_m[1], R.alt_m[2])
 	local spd = t[2] * uni(0.9, 1.1)
 	-- along the runway (the project lead: not across it), either way, just beside it or over it
-	local rw = runway()
+	local rw = not R.any_heading and runway()
 	local dx, dz, off, ox, oz
-	if rw then
+	if R.any_heading then
+		local a = math.random() * 2 * math.pi
+		dx, dz, off = math.cos(a), math.sin(a), uni(R.cross_m[1], R.cross_m[2])
+		ox, oz = c.x - dz * off, c.z + dx * off
+	elseif rw then
 		local sgn = R.same_track and R.runway_way or (math.random() < 0.5 and -1 or 1)
 		dx, dz, off = rw.dx * sgn, rw.dz * sgn, R.same_track and 0 or uni(-400, 400)
 		ox, oz = rw.x - dz * off, rw.z + dx * off
@@ -230,37 +241,40 @@ local function tick(_, t)
 		local c = field()
 		-- the battery: replace it once its launchers have no missiles left (and their last ones have had time to fly), or
 		-- once it is gone (destroyed: the range keeps no wrecks)
-		local g = R.sam and Group.getByName(R.sam.name)
-		if not g or not g:isExist() or #(g:getUnits() or {}) == 0 then
-			if R.sam then log(R.sam.name .. " is gone: a new one"); remove(R.sam.name) end
-			spawn_sam()
-		else
-			local n = missiles_left(g)
-			if R.sam.left and n < R.sam.left then   -- launched since the last look
-				R.fired = R.fired + (R.sam.left - n)
-				if R.reload_after > 0 and R.fired >= R.reload_after and not R.fired_t then
-					R.fired_t = t
-					log(string.format("%d missiles fired: the sky is cleared in %d s (our effects only; the mission runs on)", R.fired, R.reload_wait_s))
-				end
-			end
-			R.sam.left = n
-			if R.fired_t and not R.want_reload and t - R.fired_t >= R.reload_wait_s then R.want_reload = true; log("asking for a clear sky") end
-			R.sam.most = math.max(R.sam.most or 0, n)
-			if not R.sam.said and t - (R.sam.t0 or t) > 5 then   -- what DCS says it carries (once)
-				R.sam.said = true
-				log(string.format("%s carries %d missiles", R.sam.name, n))
-			end
-			if R.battery_max_s > 0 and not R.hold and t - (R.sam.t0 or t) > R.battery_max_s then
-				log(R.sam.name .. " has had its turn: removed, the next battery put down")
-				remove(R.sam.name)
-				spawn_sam()
-			elseif n > 0 or R.sam.most == 0 then R.sam.empty_t = nil   -- empty only once it has had missiles
+		for slot = 1, #R.sam_bearings do
+			local S = R.sams[slot]
+			local g = S and Group.getByName(S.name)
+			if not g or not g:isExist() or #(g:getUnits() or {}) == 0 then
+				if S then log(S.name .. " is gone: a new one"); remove(S.name) end
+				spawn_sam(slot)
 			else
-				R.sam.empty_t = R.sam.empty_t or t
-				if t - R.sam.empty_t > R.respawn_s then
-					log(R.sam.name .. " is out of missiles: removed, the next battery put down")
-					remove(R.sam.name)
-					spawn_sam()
+				local n = missiles_left(g)
+				if S.left and n < S.left then   -- launched since the last look
+					R.fired = R.fired + (S.left - n)
+					if R.reload_after > 0 and R.fired >= R.reload_after and not R.fired_t then
+						R.fired_t = t
+						log(string.format("%d missiles fired: the sky is cleared in %d s (our effects only; the mission runs on)", R.fired, R.reload_wait_s))
+					end
+				end
+				S.left = n
+				if R.fired_t and not R.want_reload and t - R.fired_t >= R.reload_wait_s then R.want_reload = true; log("asking for a clear sky") end
+				S.most = math.max(S.most or 0, n)
+				if not S.said and t - (S.t0 or t) > 5 then   -- what DCS says it carries (once)
+					S.said = true
+					log(string.format("%s carries %d missiles", S.name, n))
+				end
+				if R.battery_max_s > 0 and not R.hold and t - (S.t0 or t) > R.battery_max_s then
+					log(S.name .. " has had its turn: removed, the next battery put down")
+					remove(S.name)
+					spawn_sam(slot)
+				elseif n > 0 or S.most == 0 then S.empty_t = nil   -- empty only once it has had missiles
+				else
+					S.empty_t = S.empty_t or t
+					if t - S.empty_t > R.respawn_s then
+						log(S.name .. " is out of missiles: removed, the next battery put down")
+						remove(S.name)
+						spawn_sam(slot)
+					end
 				end
 			end
 		end
@@ -288,7 +302,7 @@ end
 
 function R.stop(why)
 	R.on = false
-	if R.sam then remove(R.sam.name) end
+	for _, S in pairs(R.sams) do remove(S.name) end
 	for _, a in ipairs(R.air) do remove(a.name) end
 	R.air = {}
 	log("stopped (" .. tostring(why) .. ")")

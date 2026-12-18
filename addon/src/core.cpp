@@ -799,8 +799,10 @@ void capture_frame(command_queue* queue, swapchain* sc, bool late);
 struct ActiveShot { mfx::Shot sim; double t0; std::vector<mfx::V3> cols; uint64_t lit_frame = 0; bool classic = false;
                     std::vector<mfx::V3> slot_col; std::vector<uint8_t> slot_ok; uint64_t id = 0;
                     std::shared_ptr<mfx::LiveTrail> trail;
+                    std::shared_ptr<mfx::LiveTrail> runaway;   // a burst whose runaway motor lays our missile smoke: that trail (also its own shot's)
+                    bool runaway_done = false;
                     std::shared_ptr<mfx::Wreck> wreck; uint32_t body = 0;
-                    std::shared_ptr<mfx::LaunchCloud> launch; };   // a missile's ground launch cloud (launch_cloud.hpp)   // a killed aircraft's piece (wreck.hpp); body 0 draws its fireball
+                    std::shared_ptr<mfx::LaunchCloud> launch; bool launch_said = false; };   // a missile's ground launch cloud (launch_cloud.hpp)   // a killed aircraft's piece (wreck.hpp); body 0 draws its fireball
 uint64_t g_shot_ids = 0;
 // relighting runs on a worker thread (lead 2026-11-28: lighting was 3.5-4.5 ms of our ~5 ms frame with six bursts
 // live). The job owns copies of the puffs, the shadow envelopes and the light; its colours land in each shot's slot
@@ -1188,12 +1190,80 @@ void wreck_packet(const mfx::WreckTrack& w)
 		}
 }
 
+// the runaway motor laid by our missile smoke (the project lead 2026-12-18: "i want the sa-2 runaway motor to match our
+// custom smoke"; runaway_smoke "missile", live; "classic" = the burst's own trail of tubes as before): a burst whose
+// physics has a runaway motor gets a live missile trail of its own (a shot of its own, so it lives on after the burst),
+// fed every frame from the motor's path as if it were a missile the game reports - the same smoke, bulges, growth,
+// wind, clouds and motor light as every missile's. Its smoke: the missile's own trail's, where one was seen near the
+// burst; else missile_smoke's for a motor not in the game's data
+const mfx::Piece* runaway_piece(const mfx::Shot& S) { for (auto& pc : S.pieces) if (pc.kind == mfx::Piece::Motor) return &pc; return nullptr; }
+void runaway_start(ActiveShot& sh)
+{
+	const mfx::Piece* pc = runaway_piece(sh.sim);
+	const mfx::Json& rs = g_icfg["runaway_smoke"];
+	if (!pc || pc->t.size() < 2 || sh.classic || (rs.type == mfx::Json::Str && rs.str == "classic")) return;
+	auto T = std::make_shared<mfx::LiveTrail>();
+	T->missile = true;
+	T->seed = sh.id * 2654435761ull ^ 0x5A2ull;
+	// its smoke: the missile's own trail (its head within 300 m of the burst in the last second), else the unknown motor's
+	for (auto& o : g_shots)
+		if (o.trail && o.trail->missile && o.trail->op_now > 0 && std::fabs(o.trail->head_t - sh.t0) < 1.0 && mfx::len(o.trail->head_p - sh.sim.p0) < 300.0) {
+			T->op_now = o.trail->op_now; T->alb_now = o.trail->alb_now; T->size = o.trail->size; T->sized = true;
+			break;
+		}
+	sh.runaway = T;
+	sh.sim.runaway_live = true;
+	logf("runaway motor: %s laid by our missile smoke for %.1f s%s", sh.sim.in.weapon.c_str(), pc->burn, T->sized ? " (the missile's own smoke)" : "");
+	ActiveShot r{};
+	r.t0 = sh.t0;
+	r.trail = T;
+	r.id = ++g_shot_ids;
+	g_shots.push_back(std::move(r));   // (sh may move with this: nothing of it is used after)
+}
+// every frame: each runaway motor's path into its trail, while it burns
+void runaway_feed()
+{
+	const mfx::MotorSmokeCfg mc(g_icfg);
+	const mfx::DamageCfg dc(g_mcfg);
+	for (auto& sh : g_shots) {
+		if (!sh.runaway || sh.runaway_done) continue;
+		const mfx::Piece* pc = runaway_piece(sh.sim);
+		if (!pc) { sh.runaway_done = true; continue; }
+		mfx::LiveTrail& T = *sh.runaway;
+		const double age = g_cam.t - sh.t0;
+		if (age < 0) continue;
+		const bool burning = age < pc->burn;
+		mfx::MissileIn m;
+		m.id = sh.id ^ 0xF00D000000000000ull; m.t = g_cam.t; m.name = sh.sim.in.weapon;
+		const double ta = std::min(age, pc->burn);
+		m.p = pc->at(ta);
+		m.v = (pc->at(ta) - pc->at(std::max(ta - 0.05, 0.0))) * (1.0 / 0.05);
+		{   // its body's axis: against the flame (the motor's own nozzle direction at that point of its path)
+			size_t ia = size_t(std::upper_bound(pc->t.begin(), pc->t.end(), float(ta)) - pc->t.begin());
+			if (!pc->ax.empty()) m.fwd = mfx::norm(pc->ax[std::min(ia > 0 ? ia - 1 : 0, pc->ax.size() - 1)] * -1.0);
+		}
+		m.wind = g_wprof.ok(m.t) ? g_wprof.at(m.p.y) : sh.sim.in.wind;
+		m.flight = age;
+		m.mo.known = true;
+		m.mo.b0 = m.mo.b1 = 0; m.mo.ob = 0;
+		m.mo.s0 = 0; m.mo.s1 = pc->burn;
+		m.mo.os = T.op_now > 0 ? T.op_now / std::max(mc.density_x, 1e-3) : mc.unknown_op;
+		m.mo.col = T.alb_now.x >= 0 && T.op_now > 0 ? T.alb_now * (1.0 / std::max(mc.albedo_x, 1e-3)) : pc->alb;
+		m.mo.cold = false;
+		m.mo.xback = 0.5; m.mo.dia = T.sized ? 0.0 : 0.5;
+		mfx::missile_feed(T, m, mc, dc);
+		if (!burning) sh.runaway_done = true;   // (the last packet: burnt out - the trail ends 2 s on and fades)
+		for (auto& o : g_shots) if (o.trail == sh.runaway && !o.runaway) { o.sim.life_max = T.done_t(dc) - o.t0; break; }
+	}
+}
+
 void harvest_shots()   // finished workers -> live shots (called every frame, under the lock)
 {
 	for (size_t i = 0; i < g_pending.size();) {
 		if (g_pending[i].f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
 			g_shots.push_back({g_pending[i].f.get(), g_pending[i].t0, {}, 0, g_pending[i].classic});
 			g_shots.back().id = ++g_shot_ids;
+			runaway_start(g_shots.back());
 			g_pending.erase(g_pending.begin() + std::ptrdiff_t(i));
 		} else {
 			i++;
@@ -2323,6 +2393,9 @@ struct ShadeVol { bool ok = false; double origin[3] = {}, scale[3] = {}, off[3] 
 // (0 = a burst's centre, else a point along a trail: the same points)
 std::unordered_map<ProbeKey, float, ProbeKeyHash> g_shot_sun;
 std::unordered_map<ProbeKey, double, ProbeKeyHash> g_shot_sun_at;  // when its last reading came in (s)
+// and the clouds' ambient occlusion there (the volume's other channel): the game dims the sky's light on its own ground
+// and dust by it (Bazar/shaders/deferred/shadows.hlsl SampleShadowClouds: shadow + AO) - the sky light under a cloud
+std::unordered_map<ProbeKey, float, ProbeKeyHash> g_shot_ao;
 uint64_t g_shade_reads = 0;
 const int SHADE_MAX = 64;
 const UINT SHADE_VIEW_SLOT = 7, SHADE_TEX_SLOT = 91, SHADE_OFF_ORIGIN = 1552, SHADE_OFF_CAM = 1568, SHADE_OFF_SCALE = 1712, SHADE_OFF_OFFSET = 1728;
@@ -2370,6 +2443,16 @@ void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<Prob
 				auto lx = [&](int y, int z) { return g(0, y, z) * (1 - f.x) + g(1, y, z) * f.x; };
 				auto ly = [&](int z) { return lx(0, z) * (1 - f.y) + lx(1, z) * f.y; };
 				const double v = ly(0) * (1 - f.z) + ly(1) * f.z;
+				{   // the AO channel (byte 0), as the game reads it (not squared); eased like the shadow (set after it)
+					auto g0 = [&](int x, int y, int z) { return double(static_cast<const unsigned char*>(m.pData)[size_t(z) * m.DepthPitch + size_t(y) * m.RowPitch + (i * 2 + size_t(x)) * 4]) / 255.0; };
+					auto ax = [&](int y, int z) { return g0(0, y, z) * (1 - f.x) + g0(1, y, z) * f.x; };
+					auto ay = [&](int z) { return ax(0, z) * (1 - f.y) + ax(1, z) * f.y; };
+					const double ao = ay(0) * (1 - f.z) + ay(1) * f.z;
+					auto it = g_shot_ao.find(rb.ids[i]);
+					auto at = g_shot_sun_at.find(rb.ids[i]);
+					if (it == g_shot_ao.end() || at == g_shot_sun_at.end()) g_shot_ao[rb.ids[i]] = float(ao);
+					else it->second = float(std::clamp(mfx::ease_over_time(it->second, ao, now_s - at->second, tau), 0.0, 1.0));
+				}
 				shade_set(rb.ids[i], v * v, now_s, tau);
 				g_shade_reads++;
 			}
@@ -2464,7 +2547,7 @@ void cloud_shade_tick(ID3D11DeviceContext* ctx, const std::vector<std::pair<Prob
 					const double u = (c.x - g_shvol.origin[0]) * g_shvol.scale[0] + g_shvol.off[0];
 					const double h = (c.y - g_shvol.origin[1]) * g_shvol.scale[1] + g_shvol.off[1];
 					const double w = (c.z - g_shvol.origin[2]) * g_shvol.scale[2] + g_shvol.off[2];
-					if (h > 1.0) { shade_set(id, 1.0, now_s, tau); continue; }   // above the clouds
+					if (h > 1.0) { g_shot_ao[id] = 1.0f; shade_set(id, 1.0, now_s, tau); continue; }   // above the clouds
 					auto place = [](double t, UINT n, UINT& i0, float& f) {
 						const double x = std::clamp(t, 0.0, 1.0) * n - 0.5;
 						const double i = std::clamp(std::floor(x), 0.0, double(n - 2));
@@ -2621,7 +2704,16 @@ bool impacts_frame(int stage)
 	// each trail's points along it (trail_occlusion.hpp), once per frame: its cloud occlusion probes and where the clouds'
 	// shadow on it is read; sun_at: the shadow readings at them that are in (a trail's pieces lit by their own stretch's)
 	std::vector<std::vector<mfx::TrailAnchor>> anch(nshots);
-	std::vector<std::vector<mfx::AnchorT>> sun_at(nshots);
+	std::vector<std::vector<mfx::AnchorT>> sun_at(nshots), ao_at(nshots);   // (ao_at: the clouds' AO at the same points)
+	// a missile's trail shaded as the game shades its ground and dust (the project lead 2026-12-18, "give the missile
+	// trails the same shadow"): its sun by the full shadow, its sky light by the clouds' AO (cloud_shadow_ao)
+	const double msl_sun_k = std::clamp(g_icfg["cloud_shadow_ao"]["missile_sun"].d(1.0), 0.0, 1.0);
+	const double msl_ao_k = std::clamp(g_icfg["cloud_shadow_ao"]["missile"].d(1.0), 0.0, 1.0);
+	// a launch cloud's fill light under a cloud (light.overcast_light: the lost sun given back flat; the game's ground gets
+	// none, and with it shadowed dust stayed at ~60% of its sunlit light - the project lead 2026-12-18: a site "in deep
+	// shadow that is still being rendered as bright as the others")
+	const double launch_overcast = std::clamp(g_icfg["cloud_shadow_ao"]["launch_overcast"].d(0.0), 0.0, 2.0);
+	const double launch_grey = std::clamp(g_icfg["cloud_shadow_ao"]["launch_overcast_grey"].d(0.0), 0.0, 1.0);
 	const bool occl_want = cloud_occlusion_wanted();
 	const bool trail_shadow = g_icfg["cloud_shadow_trail"].type == mfx::Json::Null || g_icfg["cloud_shadow_trail"].b;
 	const double trail_spacing = g_icfg["cloud_probe_trail_px"].d(40);
@@ -2673,14 +2765,46 @@ bool impacts_frame(int stage)
 				for (auto& a : anch[si]) {
 					auto it = g_shot_sun.find({s.id, a.seg});
 					auto at = g_shot_sun_at.find({s.id, a.seg});
-					if (it != g_shot_sun.end() && at != g_shot_sun_at.end()) sun_at[si].push_back({a.p, double(it->second)});   // (any age, as the probes')
+					if (it != g_shot_sun.end() && at != g_shot_sun_at.end()) {
+						sun_at[si].push_back({a.p, double(it->second)});   // (any age, as the probes')
+						auto ia = g_shot_ao.find({s.id, a.seg});
+						ao_at[si].push_back({a.p, ia != g_shot_ao.end() ? double(ia->second) : 1.0});
+					}
 				}
 			if (vol && sun_at[si].empty()) { auto it = g_shot_sun.find({s.id, 0}); if (it != g_shot_sun.end()) sh = it->second; }
 			s.sim.sun_shade = 1.0 - shade_k * (1.0 - sh); s.sim.sky_shade = 1.0 - shade_sky * (1.0 - sh);   // (1 when each piece has its own)
+			if (vol && s.trail && s.trail->missile && !s.wreck && sun_at[si].empty()) {   // a missile's trail lit as one: as the game
+				s.sim.sun_shade = std::min(s.sim.sun_shade, 1.0 - msl_sun_k * (1.0 - sh));
+				auto ia = g_shot_ao.find({s.id, 0});
+				if (ia != g_shot_ao.end()) s.sim.sky_shade = std::min(s.sim.sky_shade, 1.0 - msl_ao_k * (1.0 - double(ia->second)));
+			}
+			if (s.launch && vol) {   // a launch site's dust and smoke, on the ground: its sky light dimmed by the clouds' AO
+				// there, as the game dims its own ground and dust (the project lead 2026-12-18: "the dust around the launch
+				// sites looks like it's glowing. it needs to respect the shadow for where it is")
+				// and its sun by the full shadow, as the game shades the ground it lies on (cloud_shadow_strength leaves
+				// 15% of the sun on smoke in full shadow: on ground-level dust that read as a glow - measured 2026-12-18,
+				// sites in shadow at sun 0.00-0.20 drawn at x0.15-0.32 of the sun)
+				const double sun_k = std::clamp(g_icfg["cloud_shadow_ao"]["launch_sun"].d(1.0), 0.0, 1.0);
+				s.sim.sun_shade = std::min(s.sim.sun_shade, 1.0 - sun_k * (1.0 - sh));
+				auto ia = g_shot_ao.find({s.id, 0});
+				const double ao_k = std::clamp(g_icfg["cloud_shadow_ao"]["launch"].d(1.0), 0.0, 1.0);
+				if (ia != g_shot_ao.end()) s.sim.sky_shade = std::min(s.sim.sky_shade, 1.0 - ao_k * (1.0 - double(ia->second)));
+				if (!s.launch_said && g_cam.t - s.t0 > 3.0 && g_shot_sun.count({s.id, 0})) {
+					s.launch_said = true;
+					static std::mutex said_mx;   // (shot_shapes runs on the pool)
+					std::lock_guard<std::mutex> lk(said_mx);
+					const mfx::V3& q = s.launch->p0;   // (where in the clouds' shadow volume: 0..1 inside it on each axis)
+					logf("launch cloud #%llu at %.0f %.0f (%.0f m): sun %.2f, cloud AO %.2f -> sun x%.2f, sky x%.2f; volume u %.3f w %.3f h %.3f (h at 2 km %.3f)", (unsigned long long)s.id, q.x, q.z, q.y,
+					     sh, ia != g_shot_ao.end() ? double(ia->second) : -1.0, s.sim.sun_shade, s.sim.sky_shade,
+					     (q.x - g_shvol.origin[0]) * g_shvol.scale[0] + g_shvol.off[0], (q.z - g_shvol.origin[2]) * g_shvol.scale[2] + g_shvol.off[2],
+					     (q.y - g_shvol.origin[1]) * g_shvol.scale[1] + g_shvol.off[1], (2000.0 - g_shvol.origin[1]) * g_shvol.scale[1] + g_shvol.off[1]);
+				}
+			}
 		}
 		if (s.launch) {   // a ground launch's cloud
 			per[si] = mfx::Prims{};
 			mfx::Light fl(g_icfg);
+			fl.overcast = launch_overcast; fl.overcast_grey = launch_grey;   // (no cloud fill light, the sky's colour kept: shaded as the ground under it)
 			fl.shade(s.sim.sun_shade, s.sim.sky_shade);
 			const bool nz = mfx::frame_settings(per[si], g_icfg, fl);
 			mfx::launch_primitives(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg).scaled(s.launch->k), fl, per[si], nz);
@@ -2694,7 +2818,8 @@ bool impacts_frame(int stage)
 				}   // dirt, turf, embers thrown by the blast
 		} else
 		per[si] = s.trail ? mfx::trail_primitives(*s.trail, g_cam.t, s.trail->missile ? g_mcfg : g_icfg, s.sim.sun_shade, s.sim.sky_shade,
-		                                          mfx::TrailShade{sun_at[si].empty() ? nullptr : &sun_at[si], shade_k, shade_sky})
+		                                          s.trail->missile ? mfx::TrailShade{sun_at[si].empty() ? nullptr : &sun_at[si], std::max(shade_k, msl_sun_k), shade_sky, &ao_at[si], msl_ao_k}
+		                                                           : mfx::TrailShade{sun_at[si].empty() ? nullptr : &sun_at[si], shade_k, shade_sky})
 		                  : mfx::primitives(s.sim, g_cam.t - s.t0, cfg, 0);
 		if (s.trail && s.trail->missile) mfx::motor_light(*s.trail, g_cam.t, mfx::MotorSmokeCfg(g_icfg), mfx::DamageCfg(g_mcfg), per[si]);   // the burning motor lighting its smoke
 
@@ -2787,7 +2912,7 @@ bool impacts_frame(int stage)
 			it = live ? std::next(it) : g_shot_haze.erase(it);
 		}
 	}
-	if (!shade_on) { g_shot_sun.clear(); g_shot_sun_at.clear(); }
+	if (!shade_on) { g_shot_sun.clear(); g_shot_sun_at.clear(); g_shot_ao.clear(); }
 	else if (g_shot_sun.size() > 96) {   // drop the readings of bursts that are gone, and of trail points not read for a while
 		for (auto it = g_shot_sun.begin(); it != g_shot_sun.end();) {
 			bool live = false;
@@ -2795,6 +2920,7 @@ bool impacts_frame(int stage)
 			auto at = g_shot_sun_at.find(it->first);
 			if (live && it->first.second != 0 && (at == g_shot_sun_at.end() || anch_now_s - at->second > 10.0)) live = false;
 			if (!live && at != g_shot_sun_at.end()) g_shot_sun_at.erase(at);
+			if (!live) g_shot_ao.erase(it->first);
 			it = live ? std::next(it) : g_shot_sun.erase(it);
 		}
 	}
@@ -2829,6 +2955,7 @@ bool impacts_frame(int stage)
 		auto& s = g_shots[si];
 		auto& P = per[si];
 		mfx::Light light = s.classic ? light_classic : (s.trail && s.trail->missile ? light_missile : light_new);   // (a missile's motor smoke: its own)
+		if (s.launch) { light.overcast = launch_overcast; light.overcast_grey = launch_grey; }
 		light.shade(s.sim.sun_shade, s.sim.sky_shade);   // under a cloud
 		light_of[si] = light;
 		if (s.lit_frame == 0) {   // a new burst: lit now (below), so it never shows unlit
@@ -4585,6 +4712,7 @@ void c_present(command_queue* queue, swapchain* sc)
 		}
 	}
 	harvest_shots();
+	runaway_feed();   // (the runaway motors' trails, as the bursts' physics age)
 	ribbon_tick();
 	g_frame++;
 	device* dev = sc->get_device();

@@ -210,20 +210,22 @@ int main()
 		std::vector<Blob> plain = {a};
 		light_blobs(plain, L);
 		CHECK(std::abs(lum(two[0].col) - lum(plain[0].col)) < 1e-12, "an unshaded puff changed");
-		{   // missile smoke under a cloud's shadow: darker the deeper the shade, about half its sunlit value in full shade
-			// (it was 0.88 -> 0.77, and brighter at half shade than in full sun); the bursts' light has no such dimming
+		{   // missile smoke under a cloud's shadow, as shipped: darker the deeper the shade, and in full shade as dark against
+			// its sunlit self as the game's own ground (~0.2 .. 0.35 in its picture, 2026-12-18; it was 0.87 with the
+			// overcast fill light and 15% of the sun left on - the project lead: trails in deep shadow "as bright as the
+			// others"); its sun by the full shadow, its sky as cloud_shadow_sky (core: cloud_shadow_ao); the bursts' light
+			// has no extra display dimming
 			Json m = cfg;
 			Json& ml = m.obj["light"];
 			for (auto& [k, v] : cfg["missile_smoke"]["light"].obj) ml.obj[k] = v;
-			ml.obj["shadow_display"].type = Json::Num; ml.obj["shadow_display"].num = 0.5;   // (the setting itself; the config ships it off)
 			auto puff = [&](const Json& c, double sh) {
-				Light l(c); l.shade(1.0 - 0.85 * (1.0 - sh), 1.0 - 0.3 * (1.0 - sh));
+				Light l(c); l.shade(sh, 1.0 - 0.3 * (1.0 - sh));
 				Blob w = a; w.alb = V3(0.8, 0.8, 0.8); std::vector<Blob> o = {w}; light_blobs(o, l); return lum(o[0].col);
 			};
 			double prev = 1e9;
 			for (double sh = 1.0; sh >= -1e-9; sh -= 0.1) { const double v = puff(m, sh); CHECK(v < prev + 1e-9, "missile smoke brighter in deeper shade (share %.1f: %.3f)", sh, v); prev = v; }
 			const double r = puff(m, 0.0) / puff(m, 1.0);
-			CHECK(r > 0.35 && r < 0.65, "missile smoke in full shade %.2f of sunlit", r);
+			CHECK(r > 0.18 && r < 0.45, "missile smoke in full shade %.2f of sunlit (the game's ground: ~0.2 .. 0.35)", r);
 			CHECK(Light(cfg).shadow_display == 1.0, "the bursts' light dims in shade too");
 			Json mc = cfg;
 			for (auto& [k, v] : cfg["missile_smoke"]["light"].obj) mc.obj["light"].obj[k] = v;
