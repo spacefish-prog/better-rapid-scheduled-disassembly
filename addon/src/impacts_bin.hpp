@@ -12,8 +12,8 @@ namespace mfx {
 
 struct GTube { float a[3]; float s; float b[3]; float rho; float col[3]; float p0; float em[3]; float p1; float n[4]; };   // p0, p1: joint widths at a, b; n: a smoke trail's bulges (Tube::no, nk; nk 0 = smooth)
 struct GBlob { float c[3]; float rho; float m0[4]; float m1[4]; float col[3]; float p0; float em[3]; float p1; };   // p0: seed; rolling billows: (m1[2], m1[3], p1) = their turn; else p1: churn
-struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; float lift[4]; float noise6[4]; float order[4]; float camPos[4]; };   // order: DepthBins' scale (lo, k), x on; camPos: see impacts.hlsl
-static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 272, "GPU struct layout");
+struct FrameCB { float camF[4], camR[4], camU[4], screen[4]; uint32_t tiles[4]; float depthInfo[4]; float expo[4]; float noise[4]; float noise2[4]; float sun[4]; float noise3[4]; float noise4[4]; float noise5[4]; float lift[4]; float noise6[4]; float order[4]; float camPos[4]; float surf[4]; float surf2[4]; float surf3[4]; float surf4[4]; };   // order: DepthBins' scale (lo, k), x on; camPos: see impacts.hlsl
+static_assert(sizeof(GTube) == 80 && sizeof(GBlob) == 80 && sizeof(FrameCB) == 336, "GPU struct layout");
 
 struct CamView {          // this frame's camera: DCS's own rotation + projection, Lua world position
 	V3 pos, fwd, right, up;
@@ -167,6 +167,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 				pairs.push_back((uint64_t(y * out.tiles_x + x) << 32) | id);
 			}
 	};
+	const double fy = cv.H * 0.5 / cv.tan_v, fx = cv.W * 0.5 / cv.tan_h;
 	auto finite3 = [](const V3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
 	auto tube_chunk = [&](size_t c) {
 	Binned::Chunk& K = out.chunks[c];
@@ -175,7 +176,7 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 	for (size_t ti = c * CH; ti < e; ti++) {
 		const Tube& t = P.tubes[ti];
 		// never hand the GPU a broken shape: one NaN pixel in DCS's HDR scene spreads to a black screen
-		if (!finite3(t.a) || !finite3(t.b) || !std::isfinite(t.s) || !std::isfinite(t.rho) || !finite3(t.em) || !finite3(t.col) ||
+		if (!finite3(t.a) || !finite3(t.b) || !finite3(t.no) || !std::isfinite(t.s) || !std::isfinite(t.rho) || !finite3(t.em) || !finite3(t.col) ||
 		    t.s <= 0 || len(t.b - t.a) > 1e5 || len(t.a - cv.pos) > 1e6) { K.culled++; continue; }
 		// invisible: peak optical depth across the tube and peak glow both below what a pixel can show
 		const double peak = 1.7724538509 * t.s;
@@ -190,40 +191,48 @@ inline void bin(const Prims& P, const CamView& cv, int tile, Binned& out, size_t
 		// (optical depth or glow) to a pixel. Old trails are wide and faint: this is most of their footprint
 		const double vis_peak = std::max({t.rho, t.em.x, t.em.y, t.em.z}) * peak;
 		const double r3 = t.s * (tight_tubes ? std::clamp(std::sqrt(std::log(std::max(vis_peak / 5e-4, 1.0001))), 1.0, 3.0) : 3.0) + cam_margin_m;
-		V3 lo(std::min(ab[0].x, ab[1].x) - r3, std::min(ab[0].y, ab[1].y) - r3, std::min(ab[0].z, ab[1].z) - r3);
-		V3 hi(std::max(ab[0].x, ab[1].x) + r3, std::max(ab[0].y, ab[1].y) + r3, std::max(ab[0].z, ab[1].z) + r3);
 		int x0, y0, x1, y1;
-		box((lo + hi) * 0.5, (hi - lo) * 0.5, x0, y0, x1, y1);
-		if (x1 < x0) continue;
-		if (x0 == 0 && y0 == 0 && x1 == out.tiles_x - 1 && y1 == out.tiles_y - 1) K.whole++;
-		// the box is the tube's box in WORLD axes, seen on screen: for a long tube lying across the picture it is mostly
-		// tiles the tube is nowhere near (an old trail's segments are long and askew: measured in DCS, 4 of 5 of their
-		// tile entries). Where the whole tube is well in front of the camera, a tile is kept only if it is within the
-		// tube's reach of its line on screen: its radius there (3 sigma, as the box; widened for the stretch of a
-		// shape off the picture's middle), plus half a tile's diagonal
-		bool tight = false;
+		// where the whole tube is well in front of the camera its place on the screen comes straight from its line there: a tile
+		// is kept if it is within the tube's reach of it - its radius there (3 sigma; widened for the stretch of a shape off the
+		// picture's middle), plus half a tile's diagonal. (Its box in WORLD axes, seen on screen, is for a long tube lying across
+		// the picture mostly tiles the tube is nowhere near: measured in DCS, 4 of 5 of an old trail's tile entries - and its
+		// eight corners were most of the work here)
+		bool tight = false, in_box = true;
 		double pa[2] = {0, 0}, pb[2] = {0, 0}, reach = 0;
-		{
-			const double za = dot(ab[0], cv.fwd), zb = dot(ab[1], cv.fwd);
-			if (tight_tubes && za > 2.0 * r3 + 1.0 && zb > 2.0 * r3 + 1.0) {
-				const double fy = cv.H * 0.5 / cv.tan_v, fx = cv.W * 0.5 / cv.tan_h;
-				double rad = 0;
-				auto proj = [&](const V3& p, double z, double o[2]) {
-					const double tx = dot(p, cv.right) / z, ty = dot(p, cv.up) / z;
-					o[0] = cv.W * 0.5 + tx * fx; o[1] = cv.H * 0.5 - ty * fy;
-					rad = std::max(rad, r3 / (z - r3) * std::max(fx, fy) * (1.0 + tx * tx + ty * ty));
-				};
-				proj(ab[0], za, pa); proj(ab[1], zb, pb);
-				reach = rad + 0.7072 * tile + 2.0;
-				tight = true;
+		const double za = dot(ab[0], cv.fwd), zb = dot(ab[1], cv.fwd);
+		if (tight_tubes && za > 2.0 * r3 + 1.0 && zb > 2.0 * r3 + 1.0) {
+			double rad = 0, off = 0;   // off: how far off the picture's middle (tangent squared)
+			auto proj = [&](const V3& p, double z, double o[2]) {
+				const double iz = 1.0 / z, tx = dot(p, cv.right) * iz, ty = dot(p, cv.up) * iz;
+				o[0] = cv.W * 0.5 + tx * fx; o[1] = cv.H * 0.5 - ty * fy;
+				off = std::max(off, tx * tx + ty * ty);
+				rad = std::max(rad, r3 / (z - r3) * std::max(fx, fy) * (1.0 + tx * tx + ty * ty));
+			};
+			proj(ab[0], za, pa); proj(ab[1], zb, pb);
+			reach = rad + 0.7072 * tile + 2.0;
+			tight = true;
+			if (off < 2.0 * (cv.tan_h * cv.tan_h + cv.tan_v * cv.tan_v)) {   // (farther off to the side its reach is stretched out of all measure: its box then)
+			in_box = false;
+			const double m = rad + 2.0, mnx = std::min(pa[0], pb[0]) - m, mxx = std::max(pa[0], pb[0]) + m, mny = std::min(pa[1], pb[1]) - m, mxy = std::max(pa[1], pb[1]) + m;
+			if (mxx < 0 || mxy < 0 || mnx >= cv.W || mny >= cv.H) continue;
+			x0 = int(std::max(mnx, 0.0)) / tile; x1 = std::min(out.tiles_x - 1, int(std::min(mxx, cv.W - 1.0)) / tile);
+			y0 = int(std::max(mny, 0.0)) / tile; y1 = std::min(out.tiles_y - 1, int(std::min(mxy, cv.H - 1.0)) / tile);
 			}
 		}
+		if (in_box) {
+			V3 lo(std::min(ab[0].x, ab[1].x) - r3, std::min(ab[0].y, ab[1].y) - r3, std::min(ab[0].z, ab[1].z) - r3);
+			V3 hi(std::max(ab[0].x, ab[1].x) + r3, std::max(ab[0].y, ab[1].y) + r3, std::max(ab[0].z, ab[1].z) + r3);
+			box((lo + hi) * 0.5, (hi - lo) * 0.5, x0, y0, x1, y1);
+			if (x1 < x0) continue;
+		}
+		if (x0 == 0 && y0 == 0 && x1 == out.tiles_x - 1 && y1 == out.tiles_y - 1) K.whole++;
 		GTube g{};
 		const V3 ga = rel(t.a), gb = rel(t.b);   // the tube itself (the box above is wider by its joints)
 		for (int k = 0; k < 3; k++) { g.a[k] = float(ga[k]); g.b[k] = float(gb[k]); g.col[k] = float(t.col[k]); g.em[k] = float(t.em[k]); }
 		g.s = float(t.s); g.rho = float(t.rho);
 		g.p0 = float(t.ja); g.p1 = float(t.jb);   // joint widths at a / b
-		g.n[0] = float(t.no.x); g.n[1] = float(t.no.y); g.n[2] = float(t.no.z); g.n[3] = std::isfinite(t.nk) && t.nk > 0 ? float(t.nk) : 0.0f;
+		g.n[0] = float(t.no.x); g.n[1] = float(t.no.y); g.n[2] = float(t.no.z); g.n[3] = !(std::isfinite(t.nk) && t.nk > 0) ? 0.0f : t.lit < 0 ? float(t.nk)   // (tube_billow: 1000 x (1 + its sun share in %) + 200 + 20 x its level)
+		         : float((t.air ? 600000.0 : t.fire ? 400000.0 : t.soot ? 200000.0 : 0.0) + 1000.0 * (1.0 + std::round(std::clamp(t.lit, 0.0, 1.0) * 100.0)) + 200.0 + 20.0 * std::clamp(std::isfinite(t.lvl) ? t.lvl : 0.0, -8.0, 30.0));
 		if (tight) {
 			const uint32_t id = uint32_t(K.tubes.size());
 			const double ex = pb[0] - pa[0], ey = pb[1] - pa[1], e2 = std::max(ex * ex + ey * ey, 1e-9);

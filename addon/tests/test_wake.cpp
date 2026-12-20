@@ -164,11 +164,12 @@ int main(int argc, char** argv)
 			Prims D; debris_primitives(W, 0, s, kc, &Ld, D);
 			Prims T = trail_primitives(*W.bodies[0].trail, s, cfg);
 			for (auto& b : T.blobs) fire_peak = std::max(fire_peak, std::max({b.em.x, b.em.y, b.em.z}));
+			for (auto& b : T.tubes) if (b.fire) fire_peak = std::max(fire_peak, 1.7725 * b.s * b.em.x);   // (its flames: what a look through one sees)
 			for (auto& tb : D.tubes) {
 				if (tb.rho > 0) continue;
 				if (tb.s >= 0.1) { heads++; continue; }   // a molten drop or its flame tongue; sparks are thinner
 				(t0 < 5 ? sp2 : sp20)++;
-				brightest = std::max(brightest, std::max({tb.em.x, tb.em.y, tb.em.z}));
+				brightest = std::max(brightest, 1.7725 * tb.s * std::max({tb.em.x, tb.em.y, tb.em.z}));   // (as a look through it sees it, like the flames)
 			}
 		}
 		CHECK(sp2 >= 10 && sp20 < sp2 && heads >= 1, "debris: %d sparks at 2 s, %d at 20 s, %d streamer heads (should tail off)", sp2, sp20, heads);
@@ -258,6 +259,7 @@ int main(int argc, char** argv)
 			Prims T = trail_primitives(*W.bodies[0].trail, s, cfg);
 			// (smoke: the soot, not the fire trail's glowing clumps - young smoke is flame, not soot, inside its fire)
 			for (auto& b : T.blobs) { const double e = std::max({b.em.x, b.em.y, b.em.z}); trail_g += e; if (e < 1e-4) smoke = std::max(smoke, b.rho); }
+			for (auto& t : T.tubes) { if (t.fire) trail_g += t.em.x; else if (t.soot) smoke = std::max(smoke, t.rho * t.s); }
 		};
 		double r0, g0, t0, s0, r1, g1, t1, s1, r2, g2, t2, s2;
 		burn(0.0, r0, g0, t0, s0);
@@ -284,6 +286,8 @@ int main(int argc, char** argv)
 		CHECK(bad == 0 && by.size() == 5 && by.count("SA-6_3M9"), "the hook's missile lines: %d unreadable, %zu types (should be 0, 5, with SA-6_3M9)", bad, by.size());
 		Json mcfg = cfg;   // the renderer's missile settings: damage_smoke overlaid by missile_smoke.trail (as core.cpp builds g_mcfg)
 		for (auto& [k, v] : cfg["missile_smoke"]["trail"].obj) mcfg.obj["damage_smoke"].obj[k] = v;
+		// (the trail as tuned, the physics switched off: test_plume.cpp has the physics)
+		{ Json f; f.type = Json::Bool; f.b = false; mcfg.obj["damage_smoke"].obj["physics"].obj["enabled"] = f; }
 		const MotorSmokeCfg mc(cfg);
 		const DamageCfg mdc(mcfg);
 		// at a moment: how much smoke it lays and why
@@ -519,7 +523,12 @@ int main(int argc, char** argv)
 		{   // billowing with age: the old smoke carries more of its smoke in puffs, and bigger ones, than the young
 			const double tq = by["SA5B55"].back().t;
 			Prims Py = trail_primitives(T, tq + 0.5, mcfg), Po = trail_primitives(T, tq + 15.0, mcfg);
-			auto share = [](const Prims& Q) { double b = 0, t = 0; for (auto& x : Q.blobs) b += x.rho / std::sqrt(std::max((x.M[0][0] + x.M[1][1] + x.M[2][2]) / 3.0, 1e-12)); for (auto& x : Q.tubes) t += x.rho * x.s; return b / std::max(b + t, 1e-12); };
+			auto share = [](const Prims& Q) {   // (of all the smoke there: each shape's density over its volume)
+				double b = 0, t = 0;
+				for (auto& x : Q.blobs) b += x.rho * 5.568 / std::sqrt(std::max(x.M[0][0] * x.M[1][1] * x.M[2][2], 1e-30));
+				for (auto& x : Q.tubes) t += x.rho * 3.14159 * x.s * x.s * len(x.b - x.a);
+				return b / std::max(b + t, 1e-12);
+			};
 			const double sy = share(Py), so = share(Po);
 			std::printf("missile billow: the puffs' share of the smoke %.2f young, %.2f after 15 s\n", sy, so);
 			CHECK(so > sy + 0.1, "the missile trail does not billow with age: puffs' share %.2f young, %.2f old", sy, so);
@@ -844,7 +853,8 @@ int main(int argc, char** argv)
 			double g = 0;
 			for (auto& b : P.blobs) g += std::max({b.em.x, b.em.y, b.em.z});
 			for (auto& b : T.blobs) g += std::max({b.em.x, b.em.y, b.em.z});
-			if (smoke) { *smoke = 0; for (auto& tb : T.tubes) *smoke = std::max(*smoke, tb.rho * tb.s); for (auto& b : T.blobs) *smoke = std::max(*smoke, b.rho); }
+			for (auto& t : T.tubes) if (t.fire) g += t.em.x;
+			if (smoke) { *smoke = 0; for (auto& tb : T.tubes) if (!tb.fire) *smoke = std::max(*smoke, tb.rho * tb.s); for (auto& b : T.blobs) *smoke = std::max(*smoke, b.rho); }
 			return g;
 		};
 		double sm_before = 0, sm_early = 0, sm_late = 0;
@@ -1354,7 +1364,7 @@ int main(int argc, char** argv)
 			Prims PB = trail_primitives(*B.bodies[0].trail, t5, cfg);
 			int glow_tubes = 0;
 			double alb_max = 0;
-			for (auto& t : PB.tubes) { if (len(t.em) > 0) glow_tubes++; }
+			for (auto& t : PB.tubes) { if (len(t.em) > 0 && !t.fire) glow_tubes++; }   // (flames: torn tongues, not a glowing tube)
 			for (auto& bl : PB.blobs) alb_max = std::max(alb_max, bl.alb.x);
 			const size_t nb0 = PB.blobs.size();
 			burning_primitives(B, 0, t5, kc, lt, PB, false);
@@ -1373,8 +1383,9 @@ int main(int argc, char** argv)
 				int fire_blobs = 0;
 				double far_fire = 0;
 				for (auto& bl : PB.blobs) if (len(bl.em) > 0.05) { fire_blobs++; far_fire = std::max(far_fire, len(bl.c - B.bodies[0].p)); }
+				for (auto& t : PB.tubes) if (t.fire) { fire_blobs++; far_fire = std::max(far_fire, len(t.a - B.bodies[0].p)); }
 				const double sp = len(B.bodies[0].v);
-				CHECK(fire_blobs >= 8 && far_fire > 0.4 * sp && far_fire < 1.6 * sp + 60,
+				CHECK(fire_blobs >= 8 && far_fire > 10 && far_fire < 90,   // (as long as its fire is big, however fast: the project lead 2026-12-20)
 				      "the fire trail: %d clumps, reaching %.0f m behind a wreck at %.0f m/s", fire_blobs, far_fire, sp);
 				std::printf("fire trail %d clumps over %.0f m; ", fire_blobs, far_fire);
 			}
@@ -1534,6 +1545,43 @@ int main(int argc, char** argv)
 		CHECK(s0 < 1e-9 && std::fabs(k0 - 0.4) < 1e-9 && std::fabs(s1 - 1.0) < 1e-9 && std::fabs(k1 - 1.0) < 1e-9 && sp > 0.1 && std::fabs(kp - 0.7) < 1e-9,
 		      "trail shade: in shadow sun %.2f sky %.2f, in sun %.2f %.2f; without AO %.2f %.2f", s0, k0, s1, k1, sp, kp);
 	}
+	{   // missile smoke respects the shade, whatever DCS's exposure (the project lead 2026-12-20: two launch sites, one under cloud, "both have the
+		// same colored white missile smoke"): in full shadow well under half as bright as in the sun; half shade in between
+		auto num = [](double x) { Json j; j.type = Json::Num; j.num = x; return j; };
+		auto lit = [&](double expo, double sun_sh) {
+			Json m = cfg; for (auto& [k, v] : cfg["missile_smoke"]["light"].obj) m.obj["light"].obj[k] = v;
+			Json ls; ls.type = Json::Obj; ls.obj["elevation"] = num(62); ls.obj["azimuth"] = num(229); ls.obj["exposure"] = num(expo); m.obj["light"].obj["live_sun"] = ls;
+			Light L(m); L.shade(sun_sh, 0.7 + 0.3 * sun_sh); return L.lit(V3(0.855, 0.855, 0.855)).y;
+		};
+		for (double e : {0.3, 0.55, 0.75, 1.1}) {
+			const double sun = lit(e, 1), half = lit(e, 0.4), shade = lit(e, 0);
+			std::printf("missile smoke at exposure %.2f: sun %.2f, 40 %% sun %.2f, shade %.2f\n", e, sun, half, shade);
+			CHECK(shade < 0.5 * sun && half > shade && half <= sun, "its shade does not show: %.2f against %.2f in the sun", shade, sun);
+		}
+	}
+	{   // an air-to-air missile's trail: sampled as finely for its size as a SAM's, blooming as much in the end, still narrow
+		// just behind it (the project lead 2026-12-20: "don't curve and bend and bloom like SAM trails do")
+		Json m = cfg; for (auto& [k, v] : cfg["missile_smoke"]["trail"].obj) m.obj["damage_smoke"].obj[k] = v;
+		{ Json f; f.type = Json::Bool; f.b = false; m.obj["damage_smoke"].obj["physics"].obj["enabled"] = f; }
+		const DamageCfg md(m); const MotorSmokeCfg mc(cfg);
+		LiveTrail T; T.seed = 3;
+		for (double t = 0; t < 4.0; t += 0.04) {
+			MissileIn q; q.id = 5; q.t = t; q.flight = t; q.name = "x"; q.p = V3(900 * t, 5000 + 40 * t * t, 0); q.v = V3(900, 80 * t, 0); q.fwd = norm(q.v);
+			q.mo.known = true; q.mo.b1 = 9; q.mo.ob = 0.8; q.mo.dia = 0.178; missile_feed(T, q, mc, md);
+		}
+		double worst = 0, off = 0;
+		for (size_t i = 2; i < T.s.size(); i++) worst = std::max(worst, len(T.s[i].p - T.s[i - 1].p));
+		for (auto& q : T.s) { const double x = q.p.x + 1.5; off = std::max(off, std::fabs(q.p.y - (5000 + 40 * (x / 900) * (x / 900)))); }
+		CHECK(worst < 26 && off < 0.6, "an AAM's samples are up to %.1f m apart, %.2f m off its path", worst, off);
+		Prims P0 = trail_primitives(T, 3.96, m), P1 = trail_primitives(T, 9.0, m);
+		double near_s = 0, old_s = 0; int n = 0;
+		for (auto& t : P0.tubes) if (T.head_p.x - t.b.x < 100) near_s = std::max(near_s, t.s);
+		for (auto& t : P1.tubes) { old_s += t.s; n++; }
+		old_s /= std::max(n, 1);
+		std::printf("AAM trail: samples up to %.1f m apart; %.1f m wide within 100 m of it, %.1f m on average 5 s later\n", worst, 2 * near_s, 2 * old_s);
+		CHECK(near_s < 3.0 && old_s > 3.5 * sample_r0(T, false, md), "an AAM trail's bloom: %.2f m near it, %.2f m later", near_s, old_s);
+	}
+	CHECK(!cfg["missile_smoke"]["launch_view"]["enabled"].b, "a fighter's missile must have our trail from the rail, no cut from the game's (the project lead 2026-12-20)");
 	if (fails) { std::printf("%d wake/damage check(s) FAILED\n", fails); return 1; }
 	std::printf("wake + damage smoke OK\n");
 	return 0;

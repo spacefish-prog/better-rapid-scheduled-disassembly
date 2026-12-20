@@ -552,11 +552,12 @@ end
 --   the flight-model stage table (ModelData 14..20 stage times, 28..34 thrust) with exhaust = {r, g, b, opacity};
 --   booster / march tables (work_time, smoke_transparency, smoke_color; controller.boost_start / march_start);
 --   neither: the old t_b / t_acc / t_marsh times with exhaust.
--- Returned as the packet's fields "d b0 b1 ob s0 s1 os r g b cold xback" (times in s after launch), or nil: unknown.
+-- Returned as the packet's fields "d b0 b1 ob s0 s1 os r g b cold xback diameter" and each stage's propellant flow (kg/s)
+-- and thrust (N) "mb tb ms ts" (0 = not known; the renderer's trail physics, plume.hpp) (times in s after launch), or nil: unknown.
 local function motor_of(name)
 	-- (its own name per layout of the answer: a reloaded hook keeps cb; older caches had no diameter, or read a built-in missile as smokeless)
-	cb.motors_e = cb.motors_e or {}
-	local c = cb.motors_e[name]
+	cb.motors_f = cb.motors_f or {}
+	local c = cb.motors_f[name]
 	if c ~= nil then return c or nil end
 	local ok, res = pcall(function()
 		local R = rawget(_G, "resource_by_unique_name")
@@ -573,18 +574,29 @@ local function motor_of(name)
 		if dm > 20 then dm = dm / 1000 end
 		if dm < 0.02 or dm > 3 then dm = 0 end
 		local b0, b1, ob, s0, s1, os_ = 0, 0, 0, 0, 0, 0
-		local md, bo, ma = w.ModelData, w.booster, w.march
+		-- (the first stage is "booster" on ground and ship missiles, "boost" on air-to-air ones: read by the first name only, an
+		-- AIM-7 had no smoke till its sustainer and an R-27 counted as a missile with no motor at all)
+		local md, bo, ma = w.ModelData, w.booster or w.boost, w.march
+		local mb, tb, ms, ts = 0, 0, 0, 0   -- propellant flow (kg/s) and thrust (N), boost and sustain
+		local function flow(g)   -- a stage table's: fuel over its time, specific impulse
+			local f = (tonumber(g.fuel_mass) or 0) / g.work_time
+			return f, f * (tonumber(g.impulse) or 0) * 9.81
+		end
 		if type(bo) == "table" or type(ma) == "table" then
 			local ct = type(w.controller) == "table" and w.controller or {}
 			if type(bo) == "table" and (tonumber(bo.work_time) or 0) > 0.01 then
+				mb, tb = flow(bo)
 				b0 = tonumber(ct.boost_start) or 0; b1 = b0 + bo.work_time; ob = tonumber(bo.smoke_transparency) or op
 				if bo.smoke_opacity_type == 1 then cold = true end
 			end
 			if type(ma) == "table" and (tonumber(ma.work_time) or 0) > 0.01 then
+				ms, ts = flow(ma)
 				s0 = tonumber(ct.march_start) or b1; s1 = s0 + ma.work_time; os_ = tonumber(ma.smoke_transparency) or op
 				if type(ma.smoke_color) == "table" then r, g, b = ma.smoke_color[1] or r, ma.smoke_color[2] or g, ma.smoke_color[3] or b end
 				if ma.smoke_opacity_type == 1 then cold = true end
 			end
+			-- (a stage with time but no fuel burns nothing: an AIM-120's 0.1 s "boost")
+			if mb <= 0 and ms > 0 then b0, b1, ob = 0, 0, 0 end
 		elseif type(md) == "table" and tonumber(md[16]) then
 			-- stages 14 and 15 before the accelerating one: a delay, unless the table gives them thrust (then they burn too)
 			local t14, t15 = math.max(tonumber(md[14]) or 0, 0), math.max(tonumber(md[15]) or 0, 0)
@@ -595,19 +607,44 @@ local function motor_of(name)
 			local burn0 = (t14 > 0 and (tonumber(md[28]) or 0) > 0) and 0 or ((t15 > 0 and (tonumber(md[29]) or 0) > 0) and t14 or nil)
 			if burn0 then b0 = burn0; b1 = math.max(b1, d); ob = op end
 			if tm > 0 and (tonumber(md[31]) or 0) > 0 then s0, s1, os_ = d + ta, d + ta + tm, op end
+			-- the stages' propellant flow (21 .. 27) and thrust (28 .. 34), each window's average over its stages
+			local function avg(list)
+				local tt, f, th = 0, 0, 0
+				for _, i in ipairs(list) do
+					local q, t = math.max(tonumber(md[i]) or 0, 0), math.max(tonumber(md[i + 14]) or 0, 0)
+					if q < 1e6 and t > 0 then tt = tt + q; f = f + q * math.max(tonumber(md[i + 7]) or 0, 0); th = th + q * t end
+				end
+				if tt <= 0 then return 0, 0 end
+				return f / tt, th / tt
+			end
+			if burn0 and ta > 0 and (tonumber(md[30]) or 0) > 0 then   -- booster, then the main motor: two very different smokes
+				b1 = d; s0, s1, os_ = d, d + ta + ((tm > 0 and (tonumber(md[31]) or 0) > 0) and tm or 0), op
+				mb, tb = avg({14, 15}); ms, ts = avg({16, 17})
+			else
+				mb, tb = avg({14, 15, 16}); ms, ts = avg({17})
+			end
 		else
 			local d, ta, tm = tonumber(w.t_b) or 0, tonumber(w.t_acc) or 0, tonumber(w.t_marsh) or 0
 			if ta > 0 then b0, b1, ob = d, d + ta, op end
 			if tm > 0 then s0, s1, os_ = d + ta, d + ta + tm, op end
+			-- no flow in the game's data (SA-2, SA-6, SA-13 ...): about 40 % of its mass is propellant, burnt 5 times as fast in
+			-- boost as in sustain; a solid motor's exhaust speed. (A sustainer said to burn for minutes: a jet engine, no guess)
+			local M = tonumber(w.M) or 0
+			if M > 0 and tm < 60 and (ta > 0 or tm > 0) then
+				ms = 0.4 * M / (5 * ta + tm); mb = 5 * ms
+				ts, tb = ms * 2300, mb * 2300
+				if tm <= 0 then ms, ts = 0, 0 end
+				if ta <= 0 then mb, tb = 0, 0 end
+			end
 		end
 		-- no burn time in any layout (the game's built-in missiles, e.g. P_27T: a diameter and an exhaust, no motor):
 		-- not known, so the renderer's defaults - never read as a motor that makes no smoke
 		if b1 <= b0 and s1 <= s0 then return false end
-		return string.format("%.2f %.2f %.2f %.3f %.2f %.2f %.3f %.3f %.3f %.3f %d %.2f %.3f", b0, b0, b1, ob, s0, s1, os_, r, g, b, cold and 1 or 0, xb, dm)
+		return string.format("%.2f %.2f %.2f %.3f %.2f %.2f %.3f %.3f %.3f %.3f %d %.2f %.3f %.3f %.0f %.3f %.0f", b0, b0, b1, ob, s0, s1, os_, r, g, b, cold and 1 or 0, xb, dm, mb, tb, ms, ts)
 	end)
-	cb.motors_e[name] = (ok and res) or false
+	cb.motors_f[name] = (ok and res) or false
 	L(string.format("missile motor %s: %s", tostring(name), ok and (res or "no motor in the game's data (drawn with the defaults)") or ("error " .. tostring(res))))
-	return cb.motors_e[name] or nil
+	return cb.motors_f[name] or nil
 end
 -- the wind by height round the camera (MFXP1; MFXW1 is the wreck), every 2 s (the project lead 2026-12-18: "the layers of wind shear should
 -- be visible in the contrails"): the mission's wind from just above the ground up to 12 km; the renderer gives each bit

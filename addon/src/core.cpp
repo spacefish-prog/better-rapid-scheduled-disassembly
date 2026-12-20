@@ -1014,7 +1014,7 @@ void air_packet(const mfx::AirIn& a_in)
 		if (it == g_first_hurt.end() || a.t < it->second - 1.0) g_first_hurt[a.id] = a.t;   // (or the mission restarted)
 	}
 	if (g_first_hurt.size() > 4096) g_first_hurt.clear();
-	const mfx::DamageCfg dc(g_icfg);
+	const mfx::CfgRef<mfx::DamageCfg> dc_ref(g_icfg); const mfx::DamageCfg& dc = *dc_ref;
 	ActiveShot* tr = nullptr;
 	for (auto& sh : g_shots) if (sh.trail && !sh.wreck && !sh.trail->missile && sh.trail->air_id == a.id && !sh.trail->ended) { tr = &sh; break; }
 	if (tr && a.t < tr->trail->last_pkt_t - 1.0) { tr->trail->ended = true; tr = nullptr; }   // the mission restarted
@@ -1045,7 +1045,7 @@ void missile_packet(const mfx::MissileIn& m_in)
 	g_missile_packets++;
 	{   // a launch from the ground: its cloud (once per missile, from its first packet with the terrain round its launcher)
 		static std::unordered_map<uint64_t, double> launched;   // missile id -> its launch time
-		const mfx::LaunchCfg lc(g_icfg);
+		const mfx::CfgRef<mfx::LaunchCfg> lc_ref(g_icfg); const mfx::LaunchCfg& lc = *lc_ref;
 		const double t_launch = m.t - m.flight;
 		auto it = launched.find(m.id);
 		const bool fresh = it == launched.end() || std::fabs(it->second - t_launch) > 1.0;   // (ids come back after a restart)
@@ -1091,9 +1091,9 @@ void missile_packet(const mfx::MissileIn& m_in)
 			}
 		}
 	}
-	const mfx::MotorSmokeCfg mc(g_icfg);
+	const mfx::CfgRef<mfx::MotorSmokeCfg> mc_ref(g_icfg); const mfx::MotorSmokeCfg& mc = *mc_ref;
 	if (!mc.on) { launch_view_packet(m, nullptr); return; }
-	const mfx::DamageCfg dc(g_mcfg);
+	const mfx::CfgRef<mfx::DamageCfg> dc_ref(g_mcfg); const mfx::DamageCfg& dc = *dc_ref;
 	ActiveShot* tr = nullptr;
 	// (a trail whose motor went dark is finished: smoke again - a later pulse, a contrail height crossed - starts a new
 	// one, never a tube drawn across the dark stretch)
@@ -1129,7 +1129,7 @@ void missile_packet(const mfx::MissileIn& m_in)
 // from the newer clouds launched near it - worked out from their launch times alone (the same at any frame rate)
 void launch_site_keep()
 {
-	const mfx::LaunchCfg lc(g_icfg);
+	const mfx::CfgRef<mfx::LaunchCfg> lc_ref(g_icfg); const mfx::LaunchCfg& lc = *lc_ref;
 	std::vector<mfx::LaunchCloud*> L;
 	for (auto& s : g_shots) if (s.launch) L.push_back(s.launch.get());
 	std::vector<double> newer;
@@ -1151,7 +1151,7 @@ uint64_t g_kills = 0;
 void kill_packet(const mfx::KillIn& k)
 {
 	if (!g_icfg_ok) return;
-	const mfx::WreckCfg kc(g_icfg);
+	const mfx::CfgRef<mfx::WreckCfg> kc_ref(g_icfg); const mfx::WreckCfg& kc = *kc_ref;
 	if (!kc.on) return;
 	int wrecks = 0;
 	for (auto& sh : g_shots) {
@@ -1172,7 +1172,7 @@ void kill_packet(const mfx::KillIn& k)
 		if (said != k.a.id) { said = k.a.id; logf("kill: %s (id %llu) not drawn: %d wrecks already burning", k.a.type.c_str(), (unsigned long long)k.a.id, wrecks); }
 		return;
 	}
-	const mfx::DamageCfg dc(g_icfg);
+	const mfx::CfgRef<mfx::DamageCfg> dc_ref(g_icfg); const mfx::DamageCfg& dc = *dc_ref;
 	// already trailing smoke: that trail carries on from the wreck
 	ActiveShot* own = nullptr;
 	for (auto& sh : g_shots) if (sh.trail && !sh.wreck && sh.trail->air_id == k.a.id && !sh.trail->ended) { own = &sh; break; }
@@ -1255,8 +1255,8 @@ void runaway_start(ActiveShot& sh)
 // every frame: each runaway motor's path into its trail, while it burns
 void runaway_feed()
 {
-	const mfx::MotorSmokeCfg mc(g_icfg);
-	const mfx::DamageCfg dc(g_mcfg);
+	const mfx::CfgRef<mfx::MotorSmokeCfg> mc_ref(g_icfg); const mfx::MotorSmokeCfg& mc = *mc_ref;
+	const mfx::CfgRef<mfx::DamageCfg> dc_ref(g_mcfg); const mfx::DamageCfg& dc = *dc_ref;
 	for (auto& sh : g_shots) {
 		if (!sh.runaway || sh.runaway_done) continue;
 		const mfx::Piece* pc = runaway_piece(sh.sim);
@@ -1357,8 +1357,10 @@ void impacts_load_one(const wchar_t* name, mfx::Json& dst, bool& ok, FILETIME& f
 // the live sun goes into the settings every reload check (~2/s): everything that lights smoke builds its Light from
 // them (the frame thread, the lighting worker's copies, a new burst's copy). Without a live sun (no packets for 10 s, a
 // multiplayer client without the data): the configured fixed sun
+double g_exposure_slow = 0;   // DCS's exposure settled over a few seconds (expo_read_ready)
 void apply_live_sun(mfx::Json& cfg)
 {
+	cfg.changed();
 	if (cfg.type != mfx::Json::Obj) return;
 	mfx::Json& L = cfg.obj["light"];
 	if (L.type != mfx::Json::Obj) return;
@@ -1368,6 +1370,7 @@ void apply_live_sun(mfx::Json& cfg)
 	auto num = [](double x) { mfx::Json n; n.type = mfx::Json::Num; n.num = x; return n; };
 	ls.obj["elevation"] = num(g_sun.el);
 	ls.obj["azimuth"] = num(g_sun.az);
+	if (g_exposure_slow > 0) ls.obj["exposure"] = num(g_exposure_slow);   // (Light::shade: smoke in a cloud's shadow as the game exposes it)
 	if (g_sky.ok && GetTickCount64() - g_sky.tick < 5000) {
 		// into our units: a white surface under our sky term gives sky x 0.9 x hdr_gain in DCS's HDR scene; make that
 		// sky_from_dcs_gain x DCS's measured sky
@@ -1378,7 +1381,15 @@ void apply_live_sun(mfx::Json& cfg)
 	}
 	L.obj["live_sun"] = ls;
 }
-void impacts_load_config()
+// the settings read out once for every frame till the next time through here (mini_json.hpp CfgRef)
+void compile_configs()
+{
+	for (mfx::Json* j : {&g_icfg, &g_icfg_classic, &g_mcfg})
+		if (j->type == mfx::Json::Obj) mfx::compile_cfg<mfx::Light, mfx::FrameCfg, mfx::DamageCfg, mfx::TrailLook, mfx::WreckCfg, mfx::LaunchCfg, mfx::MotorSmokeCfg>(*j);
+}
+void impacts_load_config_now();
+void impacts_load_config() { impacts_load_config_now(); compile_configs(); }
+void impacts_load_config_now()
 {
 	impacts_load_one(L"impacts.json", g_icfg, g_icfg_ok, g_icfg_time);
 	impacts_load_one(L"impacts_classic.json", g_icfg_classic, g_icfg_classic_ok, g_icfg_classic_time);
@@ -2277,6 +2288,7 @@ void expo_read_ready(ID3D11DeviceContext* ctx)
 			std::nth_element(ks.begin(), ks.begin() + ks.size() / 2, ks.end());
 			double med = ks[ks.size() / 2];
 			g_exposure = g_exposure <= 0 ? med : std::exp(std::log(g_exposure) * 0.75 + std::log(med) * 0.25);
+			g_exposure_slow = g_exposure_slow <= 0 ? med : std::exp(std::log(g_exposure_slow) * 0.97 + std::log(med) * 0.03);   // (~3 s at 100 fps)
 		}
 	}
 }
@@ -2347,8 +2359,13 @@ void expo_measure(ID3D11DeviceContext* ctx)
 				g_expo_haze_ids[slot].clear();
 				const double sx = g_haze_ring_w > 0 ? double(hd.Width) / g_haze_ring_w : 1.0, sy = g_haze_ring_h > 0 ? double(hd.Height) / g_haze_ring_h : 1.0;
 				int n = 0;
-				for (auto& rg : g_haze_rings) {
-					if (n + HAZE_PTS > 256) break;
+				// (256 / HAZE_PTS rings fit a measurement: with more effects than that in view, in turn - the rest never got a
+				// haze colour at all and were drawn black in the distance)
+				static size_t first_ring = 0;
+				const size_t nr = g_haze_rings.size(), fit = size_t(256 / HAZE_PTS);
+				if (nr <= fit) first_ring = 0; else first_ring = (first_ring + fit) % nr;
+				for (size_t ri = 0; ri < std::min(nr, fit); ri++) {
+					const HazeRing& rg = g_haze_rings[(first_ring + ri) % nr];
 					g_expo_haze_ids[slot].push_back({rg.id, n});
 					for (int k = 0; k < HAZE_PTS; k++, n++) {
 						double x, y;
@@ -2737,7 +2754,7 @@ std::unordered_map<uint64_t, std::pair<double, mfx::V3>> g_head_prev;   // trail
 std::vector<double> g_head_jit;
 void head_jitter_tick()
 {
-	const mfx::DamageCfg mdc(g_mcfg);
+	const mfx::CfgRef<mfx::DamageCfg> mdc_ref(g_mcfg); const mfx::DamageCfg& mdc = *mdc_ref;
 	for (const auto& sh : g_shots) {
 		if (!sh.trail || !sh.trail->missile || sh.trail->ended || sh.trail->head_t < -1e8 || g_cam.t - sh.trail->head_t > 0.5) continue;
 		const mfx::V3 h = mfx::head_pos(*sh.trail, g_cam.t, mdc);
@@ -2811,13 +2828,15 @@ bool impacts_frame(int stage)
 	// done, or from before a mission restart (model time went back: the shot would replay at its old place later)
 	{   // damage trails: an aircraft that stopped reporting (gone, out of range) ends its trail; its smoke stays and fades.
 		// A wreck's pieces fly on (on screen or not) and feed their own trails until they are down
-		const mfx::DamageCfg dc(g_icfg);
-		const mfx::WreckCfg kc(g_icfg);
+		const mfx::CfgRef<mfx::DamageCfg> dc_ref(g_icfg); const mfx::DamageCfg& dc = *dc_ref;
+		const mfx::CfgRef<mfx::WreckCfg> kc_ref(g_icfg); const mfx::WreckCfg& kc = *kc_ref;
 		for (auto& s : g_shots)
 			if (s.trail) {
+				// (its smoke and fire take the wind at the height it has fallen to, as the missiles' trails do)
+				if (s.wreck && g_wprof.ok(g_cam.t) && !s.wreck->bodies.empty()) s.wreck->wind = g_wprof.at(s.wreck->bodies[0].p.y);
 				if (s.wreck) mfx::advance(*s.wreck, g_cam.t, kc, dc);
 				if (!s.wreck && !s.trail->ended && g_cam.t - s.trail->last_pkt_t > 2.0) s.trail->ended = true;
-				s.sim.life_max = s.trail->done_t(s.trail->missile ? mfx::DamageCfg(g_mcfg) : dc) - s.t0;
+				s.sim.life_max = s.trail->done_t(s.trail->missile ? (*mfx::CfgRef<mfx::DamageCfg>(g_mcfg)) : dc) - s.t0;
 				if (s.wreck && s.body == 0) s.sim.life_max = std::max({s.sim.life_max, s.wreck->fb_end - s.t0 + 0.5, s.wreck->crash_end(kc) - s.t0});
 			}
 	}
@@ -2852,6 +2871,7 @@ bool impacts_frame(int stage)
 		h.cam = mfx::V3(g_cam.pos[0], g_cam.pos[1], g_cam.pos[2]);
 		h.exposure = g_exposure;
 		h.gain = g_icfg["haze_gain"].d(1.0);
+		h.prepare();
 		return h;
 	};
 	const mfx::Haze haze_new = make_haze(light_new), haze_classic = make_haze(light_classic);
@@ -2902,8 +2922,8 @@ bool impacts_frame(int stage)
 	const mfx::CamView pod_cv = g_pod_cv_last;
 	// every motor burning now: each lights the smoke round it, other shots' too (missile_smoke.hpp motor_light) -
 	// launch clouds, other trails, bursts, wrecks' smoke it flies through (night only, as its own light)
-	const mfx::MotorSmokeCfg motor_mc(g_icfg);
-	const mfx::DamageCfg motor_dc(g_mcfg);
+	const mfx::CfgRef<mfx::MotorSmokeCfg> motor_mc_ref(g_icfg); const mfx::MotorSmokeCfg& motor_mc = *motor_mc_ref;
+	const mfx::CfgRef<mfx::DamageCfg> motor_dc_ref(g_mcfg); const mfx::DamageCfg& motor_dc = *motor_dc_ref;
 	const mfx::Json& mlj = g_icfg["missile_smoke"]["motor_light"];
 	const double others_reach = mlj["others_reach_x"].d(2.0);
 	std::vector<mfx::MotorLight> motors;
@@ -2923,9 +2943,9 @@ bool impacts_frame(int stage)
 		{
 			mfx::V3 lo, hi;
 			if (s.trail) {
-				mfx::trail_bounds(*s.trail, g_cam.t, cfg, lo, hi);
-				if (s.wreck) { const mfx::WreckCfg kcb(g_icfg); mfx::fireball_bounds(*s.wreck, g_cam.t, kcb, lo, hi); mfx::debris_bounds(*s.wreck, s.body, g_cam.t, kcb, lo, hi); }
-			} else if (s.launch) mfx::launch_bounds(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg).scaled(s.launch->k), lo, hi);
+				mfx::trail_bounds(*s.trail, g_cam.t, s.trail->missile ? g_mcfg : cfg, lo, hi);
+				if (s.wreck) { const mfx::CfgRef<mfx::WreckCfg> kcb_ref(g_icfg); const mfx::WreckCfg& kcb = *kcb_ref; mfx::fireball_bounds(*s.wreck, g_cam.t, kcb, lo, hi); mfx::debris_bounds(*s.wreck, s.body, g_cam.t, kcb, lo, hi); }
+			} else if (s.launch) mfx::launch_bounds(*s.launch, g_cam.t, (*mfx::CfgRef<mfx::LaunchCfg>(g_icfg)).scaled(s.launch->k), lo, hi);
 			else mfx::shot_bounds(s.sim, g_cam.t - s.t0, lo, hi);
 			if (wake_on && !g_wake.air.empty() && (s.wreck || !wc.wrecks_only)) {
 				g_wake.candidates(lo, hi, g_cam.t, wake_scratch);
@@ -2953,11 +2973,13 @@ bool impacts_frame(int stage)
 				s.detail = s.detail < 0 ? want : s.detail + (want - s.detail) * (1.0 - std::exp(-dt / std::max(lj["ease_s"].d(0.4), 0.01)));
 				s.detail_t = g_cam.t;
 				s.sim.view_lod = s.detail;
+				// (the nearest of its box to whoever sees it, as they see it)
+				{ const mfx::V3 e = (hi - lo) * 0.5, off = c - cv.pos; const double near_d = std::max(mfx::len(mfx::V3(std::max(std::fabs(off.x) - e.x, 0.0), std::max(std::fabs(off.y) - e.y, 0.0), std::max(std::fabs(off.z) - e.z, 0.0))), 1.0); s.sim.pixel_m = near_d * shot_px_angle; }
 			}
 		}
 		if (s.trail && !s.trail->s.empty() && (occl_want || shade_on))
 		{
-			const mfx::DamageCfg tdc(s.trail->missile ? g_mcfg : g_icfg);
+			const mfx::CfgRef<mfx::DamageCfg> tdc_ref(s.trail->missile ? g_mcfg : g_icfg); const mfx::DamageCfg& tdc = *tdc_ref;
 			anch[si] = mfx::trail_probe_anchors(*s.trail, g_cam.t, tdc, cv, trail_spacing, trail_max);
 			if (occl_want) {   // finer where the cloud's edge is
 				const uint64_t sid = s.id;
@@ -3018,12 +3040,12 @@ bool impacts_frame(int stage)
 		}
 		if (s.launch) {   // a ground launch's cloud
 			per[si] = mfx::Prims{};
-			mfx::Light fl(g_icfg);
+			mfx::Light fl(*mfx::CfgRef<mfx::Light>(g_icfg));
 			fl.overcast = launch_overcast; fl.overcast_grey = launch_grey;   // (no cloud fill light, the sky's colour kept: shaded as the ground under it)
 			fl.shade(s.sim.sun_shade, s.sim.sky_shade);
 			const bool nz = mfx::frame_settings(per[si], g_icfg, fl);
-			mfx::launch_primitives(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg).scaled(s.launch->k), fl, per[si], nz);
-			mfx::launch_debris(*s.launch, g_cam.t, mfx::LaunchCfg(g_icfg).scaled(s.launch->k), fl, per[si], cv.pos, 2.0 * cv.tan_v / std::max(cv.H, 1));
+			mfx::launch_primitives(*s.launch, g_cam.t, (*mfx::CfgRef<mfx::LaunchCfg>(g_icfg)).scaled(s.launch->k), fl, per[si], nz);
+			mfx::launch_debris(*s.launch, g_cam.t, (*mfx::CfgRef<mfx::LaunchCfg>(g_icfg)).scaled(s.launch->k), fl, per[si], cv.pos, 2.0 * cv.tan_v / std::max(cv.H, 1));
 			// lit by its own missile's motor while it burns, by distance from the nozzle - as the trail is (the project lead
 			// 2026-12-18: "make its illumination come from the missile itself, not a hardcoded value")
 			// (and every other burning motor near it: others_reach_x; 0 = its own only)
@@ -3051,19 +3073,19 @@ bool impacts_frame(int stage)
 			wake_ms_w[size_t(wid)] += 1000.0 * double(w1.QuadPart - w0.QuadPart) / double(g_qpf.QuadPart);
 		}
 		if (s.wreck && s.body == 0) {   // the fuel fireball riding the wreck
-			mfx::Light fl(g_icfg);
+			mfx::Light fl(*mfx::CfgRef<mfx::Light>(g_icfg));
 			fl.shade(s.sim.sun_shade, s.sim.sky_shade);
 			const bool nz = per[si].nz.on > 0.5 || mfx::frame_settings(per[si], g_icfg, fl);   // (an empty trail set none)
-			mfx::fireball_primitives(*s.wreck, g_cam.t, mfx::WreckCfg(g_icfg), fl, per[si], nz);
-			mfx::crash_primitives(*s.wreck, g_cam.t, mfx::WreckCfg(g_icfg), fl, per[si], nz);   // down: the crash-site fire
-			mfx::crash_smoke_primitives(*s.wreck, g_cam.t, mfx::WreckCfg(g_icfg), mfx::DamageCfg(g_icfg), fl, per[si], nz);   // and its smoke
+			mfx::fireball_primitives(*s.wreck, g_cam.t, (*mfx::CfgRef<mfx::WreckCfg>(g_icfg)), fl, per[si], nz);
+			mfx::crash_primitives(*s.wreck, g_cam.t, (*mfx::CfgRef<mfx::WreckCfg>(g_icfg)), fl, per[si], nz);   // down: the crash-site fire
+			mfx::crash_smoke_primitives(*s.wreck, g_cam.t, (*mfx::CfgRef<mfx::WreckCfg>(g_icfg)), (*mfx::CfgRef<mfx::DamageCfg>(g_icfg)), fl, per[si], nz);   // and its smoke
 		}
 		if (s.wreck) {   // each piece burning as it falls
-			mfx::Light fl(g_icfg);
+			mfx::Light fl(*mfx::CfgRef<mfx::Light>(g_icfg));
 			fl.shade(s.sim.sun_shade, s.sim.sky_shade);
 			const bool nz = per[si].nz.on > 0.5 || mfx::frame_settings(per[si], g_icfg, fl);
-			mfx::burning_primitives(*s.wreck, s.body, g_cam.t, mfx::WreckCfg(g_icfg), fl, per[si], nz);
-			const mfx::WreckCfg kcf(g_icfg);
+			mfx::burning_primitives(*s.wreck, s.body, g_cam.t, (*mfx::CfgRef<mfx::WreckCfg>(g_icfg)), fl, per[si], nz);
+			const mfx::CfgRef<mfx::WreckCfg> kcf_ref(g_icfg); const mfx::WreckCfg& kcf = *kcf_ref;
 			mfx::debris_primitives(*s.wreck, s.body, g_cam.t, kcf, &fl, per[si]);   // streamers, sparks
 			mfx::fire_light(per[si], kcf.fire_light_k);   // the fire lighting the smoke round it
 		}
@@ -3079,6 +3101,9 @@ bool impacts_frame(int stage)
 			mfx::V3 c(0, 0, 0);
 			double w = 0;
 			for (auto& b : per[si].blobs) { c = c + b.c * b.rho; w += b.rho; }
+			// (a trail far away is its tube alone, its puffs handed over: with no centre it got no haze and no cloud shadow,
+			// and stood out dark against the hazed scene - the project lead 2026-12-20: "giant black blobs at a distance")
+			if (w <= 0 && g_shots[si].trail) for (auto& t : per[si].tubes) { const double k = t.rho * t.s * mfx::len(t.b - t.a); c = c + (t.a + t.b) * (0.5 * k); w += k; }
 			if (w > 0) centres.push_back({g_shots[si].id, c * (1.0 / w)});
 		}
 		// the haze-colour rings: just outside each burst's cloud on screen
@@ -3088,6 +3113,7 @@ bool impacts_frame(int stage)
 				if (!vis[si] || g_shots[si].id != id) continue;
 				double rm = 0;
 				for (auto& b : per[si].blobs) rm = std::max(rm, mfx::len(b.c - c) + 1.0 / std::sqrt(std::max(mfx::sym3_min_eig(b.M), 1e-9)));
+				if (per[si].blobs.empty()) for (auto& t : per[si].tubes) rm = std::max(rm, std::max(mfx::len(t.a - c), mfx::len(t.b - c)) + t.s);
 				const mfx::V3 d = c - cv.pos;
 				const double z = mfx::dot(d, cv.fwd);
 				if (z < 1.0) break;
@@ -3262,7 +3288,7 @@ bool impacts_frame(int stage)
 	{
 		const mfx::Json& gj = g_icfg["night_cloud_glow"];
 		if (gj.type == mfx::Json::Obj && (gj["enabled"].type == mfx::Json::Null || gj["enabled"].b) && (stage == 3 || stage == 4)) {
-			glow_night_k = 1.0 - mfx::smooth01(-0.1, 0.1, mfx::Light(g_icfg).sun_dir.y);
+			glow_night_k = 1.0 - mfx::smooth01(-0.1, 0.1, mfx::CfgRef<mfx::Light>(g_icfg)->sun_dir.y);
 			glow_cfg.strength = gj["strength"].d(glow_cfg.strength);
 			glow_cfg.mfp_m = gj["mean_free_path_m"].d(glow_cfg.mfp_m);
 			glow_cfg.min_spread_m = gj["min_spread_m"].d(glow_cfg.min_spread_m);
@@ -3277,6 +3303,9 @@ bool impacts_frame(int stage)
 	const bool glow_want = occl_on && glow_night_k > 0.01;
 	const bool cast_want = glow_want && cast_base >= 0 && cast_k > 0 && cv.pos.y < cast_base;   // (seen from under the base)
 	g_cast_base = cast_base;
+	mfx::V3 haze_mean;
+	for (auto& [hid, hc] : g_shot_haze) haze_mean = haze_mean + hc * (1.0 / double(g_shot_haze.size()));
+	const bool haze_any = !g_shot_haze.empty();
 	for (size_t si = 0; si < nshots; si++) {
 		if (!vis[si]) continue;
 		if (occl_on) {
@@ -3322,6 +3351,7 @@ bool impacts_frame(int stage)
 			if (hz.on) {
 				auto hit = g_shot_haze.find(g_shots[si].id);
 				if (hit != g_shot_haze.end()) { hz.measured = true; hz.I_hdr = hit->second; }
+				else if (haze_any) { hz.measured = true; hz.I_hdr = haze_mean; }   // (not measured yet: as the others round it)
 				if (!per[si].blobs.empty()) {
 					const mfx::V3 Tc = hz.trans(per[si].blobs[0].c), d = per[si].blobs[0].c - hz.cam;
 					char t[160]; std::snprintf(t, sizeof t, " #%llu: %.0f m away, alt %.0f (cam %.0f), T %.2f/%.2f/%.2f, exposure %.2f;", (unsigned long long)g_shots[si].id, mfx::len(d), per[si].blobs[0].c.y, hz.cam.y, Tc.x, Tc.y, Tc.z, hz.exposure);
@@ -3493,7 +3523,7 @@ bool impacts_frame(int stage)
 			// the game's own light on our smoke (scene_light: strength, blur mip), in its HDR scene only
 			// (night only, blended through twilight like the sunset colours: in daylight the blurred picture round the smoke is
 			// bright sky, and added at night's strength it turned our smoke flat white - the project lead 2026-12-18)
-			const double sun_y = mfx::Light(g_icfg).sun_dir.y;
+			const double sun_y = mfx::CfgRef<mfx::Light>(g_icfg)->sun_dir.y;
 			const double night_k = 1.0 - mfx::smooth01(-0.1, 0.1, sun_y);   // the sun 6 deg under the horizon .. 6 deg up
 			const float sl = hdr && g_icfg["scene_light"]["enabled"].b ? float(g_icfg["scene_light"]["strength"].d(0.4) * night_k) : 0.0f;
 			const float slm = float(g_icfg["scene_light"]["mip"].d(5.0));
@@ -4486,9 +4516,9 @@ std::map<uint64_t, std::vector<std::shared_ptr<mfx::LiveTrail>>> g_crash_trails;
 void crash_frame()
 {
 	if (!g_icfg_ok) return;
-	const mfx::WreckCfg kc(g_icfg);
+	const mfx::CfgRef<mfx::WreckCfg> kc_ref(g_icfg); const mfx::WreckCfg& kc = *kc_ref;
 	if (!kc.crash_on) { g_crash_trails.clear(); return; }
-	const mfx::DamageCfg dc(g_icfg);
+	const mfx::CfgRef<mfx::DamageCfg> dc_ref(g_icfg); const mfx::DamageCfg& dc = *dc_ref;
 	std::set<uint64_t> live;
 	const size_t n0 = g_shots.size();
 	for (size_t i = 0; i < n0; i++) {
@@ -4567,7 +4597,7 @@ void on_reshade_present(effect_runtime*)
 	g_sd_target = -1;
 	{
 		static uint64_t last = 0;
-		if (!g_shots.empty() && GetTickCount64() - last >= 1000) {
+		if (!g_shots.empty() && GetTickCount64() - last >= 30000) {
 			last = GetTickCount64();
 			std::string dl;   // the depths DCS's HDR scene drew with last frame (night uses other buffers than day)
 			for (auto& [res, n] : g_hdr_draws_prev) {
@@ -4953,7 +4983,8 @@ void report_stats()
 			}
 	}
 	g_stats_line = std::string(b) + "; camera position in buffer: " + (pos.empty() ? "none within 10 m" : pos);
-	logf("%s", g_stats_line.c_str());
+	static uint64_t said = 0;
+	if (GetTickCount64() - said >= 30000) { said = GetTickCount64(); logf("%s", g_stats_line.c_str()); }   // (status.txt has every one)
 	g_st = Stats{};
 }
 
@@ -5058,7 +5089,7 @@ void write_status()
 			}
 			{   // how far each flying missile's smoke is pushed ahead of its last packet (the project lead 2026-12-18: the missile
 				// engulfed in its own smoke in flight): its packet's age and the metres that adds
-				const mfx::DamageCfg mdc(g_mcfg);
+				const mfx::CfgRef<mfx::DamageCfg> mdc_ref(g_mcfg); const mfx::DamageCfg& mdc = *mdc_ref;
 				std::vector<double> ages, ms;
 				for (const auto& sh : g_shots)
 					if (sh.trail && sh.trail->missile && !sh.trail->ended && sh.trail->head_t > -1e8) {
@@ -5181,6 +5212,11 @@ bool c_init(const mfx::Host* h)
 {
 	g_host = *h;
 	g_base = h->base_dir;
+	{   // (a long log starts a new file, the old one kept as mfx_old.log: it grew for ever - 660 MB, 2026-12-20)
+		WIN32_FILE_ATTRIBUTE_DATA fa;
+		if (GetFileAttributesExW((g_base + L"mfx.log").c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > (16u << 20)))
+			MoveFileExW((g_base + L"mfx.log").c_str(), (g_base + L"mfx_old.log").c_str(), MOVEFILE_REPLACE_EXISTING);
+	}
 	g_log = _wfopen((g_base + L"mfx.log").c_str(), L"a");
 	QueryPerformanceFrequency(&g_qpf);
 	logf("---- %s loaded; device %p swapchain %p", BUILD, static_cast<void*>(h->device), static_cast<void*>(h->swapchain));
@@ -5196,6 +5232,7 @@ void c_shutdown()
 	g_lw.stop();   // joins the lighting worker
 	g_pool.stop();   // and the shape / tile workers
 	g_pairmap.stop();   // and the wake tracer map's builder
+	mfx::shader_store().stop();   // and the shader compiler
 #ifdef MFX_DEV_TOOLS
 	dev_tools_shutdown();
 #endif
@@ -5582,8 +5619,10 @@ void c_present(command_queue* queue, swapchain* sc)
 		if (now - last > 60000) { last = now; logf("memory: DCS %.2f GB private", process_private_gb()); }
 	}
 	if (g_shots.empty() && g_frame % 60 == 0) { g_win_frame_ms = 0; g_win_cpu_ms = 0; }   // the worst-frame window covers only time with shots live
-	if (!g_shots.empty() && g_frame % 60 == 0)
+	static uint64_t perf_said = 0;
+	if (!g_shots.empty() && GetTickCount64() - perf_said >= 1000)   // (by the clock, not by frames: five lines a second at 300 fps)
 	{
+		perf_said = GetTickCount64();
 		logf("impacts perf: %u shots (%u off screen), CPU %.2f ms, GPU %.2f ms, vfov %.1f, %u tubes %u blobs, %u entries, %u busy tiles, max %u/tile, fps %.0f, "
 		     "worst frame %.1f ms, worst CPU %.2f ms; CPU: shapes %.2f (wakes %.2f), lighting %.2f, tiles %.2f, shader check %.2f, upload + draw %.2f; "
 		     "aircraft %u, wake elements %u, damage trails %u, wreck pieces %u (kills %llu)",

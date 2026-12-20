@@ -110,12 +110,12 @@ end}
 -- the game's missile data as DCS's GUI state holds it (resource_by_unique_name, flat keys): one per layout the hook reads
 resource_by_unique_name = {
 	["weapons.missiles.AIM_120C"] = {name = "AIM_120C", Diam = 178, exhaust = {0.8, 0.8, 0.8, 0.05}, smoke_opacity_type = 1, X_back = -1.8,
-		ModelData = {[14] = -1, [15] = -1, [16] = 8, [17] = 0, [30] = 16325, [31] = 0}},   -- the flight model's stage table
+		ModelData = {[14] = -1, [15] = -1, [16] = 8, [17] = 0, [23] = 6.41, [30] = 16325, [31] = 0}},   -- the flight model's stage table
 	["weapons.missiles.SA5B55"] = {name = "SA5B55", Diam = 860, exhaust = {1, 1, 1, 1}, X_back = -4.1,
-		ModelData = {[14] = 0.9, [15] = 0, [16] = 10.6, [17] = 0, [30] = 210000, [31] = 0}},
+		ModelData = {[14] = 0.9, [15] = 0, [16] = 10.6, [17] = 0, [23] = 87.74, [30] = 210000, [31] = 0}},
 	["weapons.missiles.AIM_9X"] = {name = "AIM_9X", Diam = 127, exhaust = {1, 1, 1, 1}, X_back = -1.5, controller = {boost_start = 0, march_start = 0},
 		booster = {work_time = 0.001, smoke_transparency = 0.5},
-		march = {work_time = 5.2, smoke_transparency = 0.5, smoke_color = {0.7, 0.7, 0.7}, smoke_opacity_type = 1}},
+		march = {work_time = 5.2, fuel_mass = 27.2, impulse = 235, smoke_transparency = 0.5, smoke_color = {0.7, 0.7, 0.7}, smoke_opacity_type = 1}},
 	-- a built-in missile (the game's P_27T): a diameter, an exhaust and a nozzle, but no motor in any layout
 	["weapons.missiles.SA-6_3M9"] = {name = "SA-6_3M9", Diam = 330, exhaust = {1, 1, 1, 1}, X_back = -2.0},
 }

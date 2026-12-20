@@ -261,7 +261,7 @@ rr = subprocess.run(["luajit", os.path.join(ROOT, "tests", "range_sim.lua"), os.
 m = re.search(r"RANGE sams (\d+) aircraft (\d+) emptied (\d+) errors (\d+) bad (\d+) left (\d+)", rr.stdout)
 check(m and int(m[1]) >= 2 and int(m[2]) >= 5 and int(m[3]) == 1 and m[4] == "0" and m[5] == "0" and m[6] == "0", f"the test range: {rr.stdout.strip()} {rr.stderr.strip()[-300:]}")
 mr = re.search(r"RELOAD at (\d+)", rr.stdout)
-check(mr and 105 <= int(mr[1]) <= 110, f"the test range asks for a reload 25 s after its fifth launch (T 80): {rr.stdout.strip()[-80:]}")
+check(mr and 74 <= int(mr[1]) <= 82, f"the test range asks for a reload 25 s after its fifth launch (T 50): {rr.stdout.strip()[-80:]}")
 # missile motors (MFXM1): each type's motor read from the game's data (resource_by_unique_name), sent only for missiles
 # whose launch the hook saw; the renderer lays smoke only while that motor burns (the C++ test reads these lines)
 msl = [d for h, p, d in (u.split("|", 2) for u in udp) if d.startswith("MFXM1")]
@@ -269,9 +269,9 @@ mo = {}
 for d in msl:
     f = d.split()
     mo.setdefault(f[4], f[14:f.index("G")] if "G" in f else f[14:])
-check(mo.get("AIM_120C") == "0.00 0.00 8.00 0.050 0.00 0.00 0.000 0.800 0.800 0.800 1 1.80 0.178".split(), f"AIM_120C's motor from its stage table: {mo.get('AIM_120C')}")
-check(mo.get("SA5B55") == "0.90 0.90 11.50 1.000 0.00 0.00 0.000 1.000 1.000 1.000 0 4.10 0.860".split(), f"SA5B55's motor (0.9 s delay, 10.6 s boost): {mo.get('SA5B55')}")
-check(mo.get("AIM_9X") == "0.00 0.00 0.00 0.000 0.00 5.20 0.500 0.700 0.700 0.700 1 1.50 0.127".split(), f"AIM_9X's motor from booster/march: {mo.get('AIM_9X')}")
+check(mo.get("AIM_120C") == "0.00 0.00 8.00 0.050 0.00 0.00 0.000 0.800 0.800 0.800 1 1.80 0.178 6.410 16325 0.000 0".split(), f"AIM_120C's motor from its stage table: {mo.get('AIM_120C')}")
+check(mo.get("SA5B55") == "0.90 0.90 11.50 1.000 0.00 0.00 0.000 1.000 1.000 1.000 0 4.10 0.860 87.740 210000 0.000 0".split(), f"SA5B55's motor (0.9 s delay, 10.6 s boost): {mo.get('SA5B55')}")
+check(mo.get("AIM_9X") == "0.00 0.00 0.00 0.000 0.00 5.20 0.500 0.700 0.700 0.700 1 1.50 0.127 0.000 0 5.231 12059".split(), f"AIM_9X's motor from booster/march: {mo.get('AIM_9X')}")
 # the terrain round the launcher (the burst lines' ground block, " G cx cz g ..."), centred where it was first seen and
 # sent for its first 5 s only: the renderer's launch cloud reads it
 g818 = [d.split() for d in msl if d.split()[3] == "818"]

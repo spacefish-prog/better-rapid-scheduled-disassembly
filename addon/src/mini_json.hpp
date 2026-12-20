@@ -3,12 +3,27 @@
 #pragma once
 #include <cctype>
 #include <cstdlib>
+#include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mfx {
+
+// settings read out of a config once and kept with it (CfgRef below; compile_cfg fills it): reading a struct of settings takes
+// hundreds of lookups by name, and every effect did it several times a frame. Never copied or moved along: a copy is usually
+// about to be changed. Whoever changes a config in place drops it (Json::changed) and compiles it again
+struct Compiled {
+	std::shared_ptr<const std::array<std::shared_ptr<const void>, 12>> v;
+	Compiled() = default;
+	Compiled(const Compiled&) {}
+	Compiled(Compiled&& o) noexcept { o.v.reset(); }
+	Compiled& operator=(const Compiled&) { v.reset(); return *this; }
+	Compiled& operator=(Compiled&& o) noexcept { v.reset(); o.v.reset(); return *this; }
+};
 
 struct Json {
 	enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
@@ -16,9 +31,11 @@ struct Json {
 	bool b = false;
 	std::string str;
 	std::vector<Json> arr;
-	std::map<std::string, Json> obj;
+	std::map<std::string, Json, std::less<>> obj;
+	Compiled compiled;
+	void changed() { compiled.v.reset(); }
 
-	const Json& operator[](const std::string& k) const
+	const Json& operator[](std::string_view k) const
 	{
 		static const Json none;
 		if (type != Obj) return none;
@@ -30,12 +47,38 @@ struct Json {
 		static const Json none;
 		return (type == Arr && i < arr.size()) ? arr[i] : none;
 	}
+	template <size_t N> const Json& operator[](const char (&k)[N]) const { return (*this)[std::string_view(k, N - 1)]; }
 	bool has(const std::string& k) const { return type == Obj && obj.count(k); }
 	double d(double def = 0) const { return type == Num ? num : (type == Bool ? (b ? 1 : 0) : def); }
 	// [a, b] range or a single number (range of zero width)
 	double lo(double def = 0) const { return type == Arr && arr.size() >= 1 ? arr[0].d(def) : d(def); }
 	double hi(double def = 0) const { return type == Arr && arr.size() >= 2 ? arr[1].d(def) : lo(def); }
 };
+
+// a struct of settings C (made from a whole config: C(const Json&), its place C::CFG_SLOT): the one kept with the config, else read now
+template <class C>
+class CfgRef {
+	std::optional<C> own;
+	const C* p;
+public:
+	explicit CfgRef(const Json& j)
+	{
+		p = j.compiled.v ? static_cast<const C*>((*j.compiled.v)[size_t(C::CFG_SLOT)].get()) : nullptr;
+		if (!p) { own.emplace(j); p = &*own; }
+	}
+	CfgRef(const CfgRef&) = delete;
+	CfgRef& operator=(const CfgRef&) = delete;
+	const C& operator*() const { return *p; }
+	const C* operator->() const { return p; }
+};
+template <class... C>
+void compile_cfg(Json& j)
+{
+	j.changed();   // (what is made below reads j itself)
+	auto a = std::make_shared<std::array<std::shared_ptr<const void>, 12>>();
+	(void(((*a)[size_t(C::CFG_SLOT)] = std::make_shared<const C>(j))), ...);
+	j.compiled.v = std::move(a);
+}
 
 class JsonParser {
 public:

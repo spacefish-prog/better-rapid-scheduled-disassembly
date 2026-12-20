@@ -14,6 +14,7 @@
 // so a helicopter's downwash pushes its own smoke down and a jet's vortices roll its own trail up.
 #pragma once
 #include "wake.hpp"
+#include "plume.hpp"
 
 #include <deque>
 
@@ -36,6 +37,14 @@ struct DamageCfg {
 	// missile at 470 m/s, over it from a chase view): x (1 - speed / swell_speed_ms), at least swell_min. At launch, all of
 	// it; in flight a narrow trail that broadens later. 0 = off (the full swell at any speed)
 	double swell_speed = 0, swell_min = 0.15;
+	// ... and the rest of that swell comes later, over ~swell_late_s, when the missile is far ahead (the project lead
+	// 2026-12-20: air-to-air trails "don't ... bloom like SAM trails do": fired at 300 m/s and up, they lost 85 % of the
+	// bloom for good, a SAM's slow first kilometre had all of it). 0 = never, as before
+	double swell_late_s = 0;
+	// a missile's samples at most this many starting radii apart, whatever its speed (between max_seg_m / 2.5 and max_seg_m):
+	// its lumps and sideways bends run by the sample, so a thin fast trail with one every 45 m bent too long and too gently
+	// to see, a SAM's, ~10 m apart off the launcher, curled. Filled in between two packets along the path flown. 0 = off
+	double seg_radii = 0;
 	// billowing with age (the project lead 2026-12-17: missile smoke with "whispier edges ... the tube look is good, but i
 	// want it to 'expand' and billow more like smoke does over time"): over billow_s the puffs' share of the smoke goes
 	// from puff_share to puff_share_old and they grow to puff_grow_old x - a crisp tube at first, breaking up into billows
@@ -132,11 +141,18 @@ struct DamageCfg {
 	double kill_fire_s = 1.0, kill_fire_r = 0.7, kill_fire_glow = 3.0, kill_fire_dens = 0.5;
 	int kill_fire_per = 3;
 	double kill_fire_lit = 0.35;   // its soot just behind the fire glowing dull orange from inside
+	PlumeCfg plume;   // a missile's trail from its motor's physics (plume.hpp; damage_smoke.physics, from missile_smoke.trail)
+	// its soot while it goes by its physics: as bright as this share of what white missile smoke there would be, fresh and old
+	// (damage_smoke.kill.surface.bright)
+	double soot_lo = 0.26, soot_hi = 0.38;
+	FireCfg fire;     // a burning wreck's from its fire's and its fall's (damage_smoke.kill.physics)
+	static constexpr int CFG_SLOT = 2;
 	explicit DamageCfg(const Json& cfg)
 	{
 		const Json& d = cfg["damage_smoke"];
 		if (d.type != Json::Obj) return;
 		on = d["enabled"].type == Json::Null ? true : d["enabled"].b;
+		plume = PlumeCfg(d["physics"]); fire = FireCfg(d["kill"]["physics"]);
 		auto v3 = [](const Json& a, V3 def) { return a.type == Json::Arr && a.arr.size() >= 3 ? V3(a[0].d(), a[1].d(), a[2].d()) : def; };
 		min_damage = std::clamp(d["min_damage"].d(min_damage), 0.0, 1.0);
 		fire_damage = std::clamp(d["fire_damage"].d(fire_damage), 0.0, 1.0);
@@ -158,6 +174,7 @@ struct DamageCfg {
 		puffs_every = std::clamp(int(d["puffs_every"].d(puffs_every)), 0, 64);
 		puff_share = std::clamp(d["puff_share"].d(puff_share), 0.0, 1.0);
 		swell_speed = std::max(0.0, d["swell_speed_ms"].d(swell_speed)); swell_min = std::clamp(d["swell_min"].d(swell_min), 0.0, 1.0);
+		swell_late_s = std::max(0.0, d["swell_late_s"].d(0.0)); seg_radii = std::max(0.0, d["seg_radii"].d(0.0));
 		if (d["puff_fade_px"].type == Json::Arr) { puff_px_lo = std::max(0.0, d["puff_fade_px"].lo(0)); puff_px_hi = std::max(puff_px_lo + 0.01, d["puff_fade_px"].hi(0)); }
 		billow_s = std::max(0.0, d["billow_s"].d(0.0));
 		puff_share_old = std::clamp(d["puff_share_old"].d(puff_share), 0.0, 1.0);
@@ -209,7 +226,7 @@ struct DamageCfg {
 		kill_damage = std::clamp(k["damage"].d(kill_damage), 0.0, 1.0);
 		kill_r = std::clamp(k["radius_x"].d(kill_r), 0.1, 20.0);
 		kill_dens = std::clamp(k["density_x"].d(kill_dens), 0.0, 20.0);
-		kill_alb = v3(k["albedo"], kill_alb);
+		kill_alb = v3(k["albedo"], kill_alb); soot_lo = std::clamp(k["surface"]["bright"].lo(soot_lo), 0.0, 1.0); soot_hi = std::clamp(k["surface"]["bright"].hi(soot_hi), soot_lo, 1.0);
 		kill_grey = std::clamp(k["grey_x"].d(kill_grey), 0.0, 1.0);
 		kill_alb_vary = std::clamp(k["albedo_vary"].d(kill_alb_vary), 0.0, 10.0);
 		{
@@ -292,7 +309,9 @@ struct TrailSample { double t; V3 p, v, wind; double sev, fire; uint64_t n; bool
                      double au = 0;
                      double gy = -1e30;
                      V3 fwd = V3();   // the body's axis when laid (a rocket's exhaust goes out along it); zero: along v
-                     double rise = -1, rtau = 20; };   // a plume off a fire on the ground (plume_z): rise = its updraft at the source (m/s), rtau = the source's radius (m); rise -1: damage smoke   // the ground under it (a missile's near its launcher: its smoke rides along it)   // its place along the trail in starting radii, fixed when laid: the bulges ride with the smoke
+                     PlumeLaid pl = PlumeLaid();   // a rocket's trail by its physics (plume.hpp), when laid so
+                     V3 blown; double whirl = 0;   // by the exhaust from above it since: how far (m), how often turned over (rad) - PlumeCfg blast_k
+	                 double rise = -1, rtau = 20; };   // a plume off a fire on the ground (plume_z): rise = its updraft at the source (m/s), rtau = the source's radius (m); rise -1: damage smoke   // the ground under it (a missile's near its launcher: its smoke rides along it)   // its place along the trail in starting radii, fixed when laid: the bulges ride with the smoke
 
 // each stretch of a wreck's smoke lives its own time: kill.life_s x 0.6 .. 1.25 (the longest decides when it is all gone)
 constexpr double KILL_LIFE_MAX = 1.25;
@@ -310,9 +329,12 @@ struct LiveTrail {
 	double carry = -1;   // given to every sample shed from now on (see TrailSample)
 	double rise_ms = -1, rise_tau = 20;   // smoke off a fire on the ground: its plume's updraft and source radius (TrailSample::rise / rtau)
 	double emit_s = -1;   // its own sampling interval (-1: damage_smoke.emit_s)
+	double seg_m = 0;     // its own longest stretch between samples (0: damage_smoke.max_seg_m); a missile's: seg_radii
 	double dens_x = 1.0;   // its smoke's strength (a wreck's falling debris: lighter than the main wreck)
 	double r_cap = 0;   // its smoke never wider than this radius (m; 0: no cap) - a broken-off piece's thin column
 	// a missile's motor smoke: given to every sample shed from now on (its strength and colour this moment; see missile_smoke.hpp)
+	struct Box { double t0 = 1e30, t1 = -1e30; uint64_t n1 = 0; bool blast = false; V3 lo, hi; };
+	mutable Box box;   // trail_bounds' (its samples up to number n1, from t0 to t1)
 	bool missile = false; bool sized = false;   // (sized: a missile's trail, by its diameter)
 	double op_now = 1.0;
 	V3 alb_now = V3(-1, 0, 0);
@@ -345,6 +367,8 @@ struct LiveTrail {
 	V3 origin;
 	std::deque<TrailSample> s;
 	// the aircraft now (for the newest stretch of smoke up to it, and its flame)
+	PlumeLaid pl_now;   // what its motor lays right now (plume.hpp), for the stretch up to it
+	V3 feed_p;   // a missile's own place at its last packet (missile_feed)
 	V3 head_p, head_v, head_wind, head_f;   // (head_f: the body's axis, zero = along head_v)
 	double head_t = -1e9, head_sev = 0, head_fire = 0;
 	bool head_kill = false, any_kill = false;   // any_kill: a wreck's (its life is the kill smoke's)
@@ -365,7 +389,7 @@ inline void trail_feed(LiveTrail& T, const AirIn& a, const DamageCfg& dc)
 	T.head_p = ep; T.head_v = a.v; T.head_f = len(a.f) > 0.5 ? norm(a.f) : V3(); T.head_wind = a.wind; T.head_t = a.t; T.head_sev = sev; T.head_fire = dc.burning(a.damage) ? 1.0 : 0.0;
 	T.head_kill = a.damage >= dc.kill_damage;
 	T.sev_max = std::max(T.sev_max, sev);
-	const bool due = T.s.empty() || a.t - T.last_t >= (T.emit_s > 0 ? T.emit_s : dc.emit_s) || len(ep - T.s.back().p) >= dc.max_seg_m;
+	const bool due = T.s.empty() || a.t - T.last_t >= (T.emit_s > 0 ? T.emit_s : dc.emit_s) || len(ep - T.s.back().p) >= (T.seg_m > 0 ? T.seg_m : dc.max_seg_m);
 	if (due && a.t > T.last_t) {
 		const double au_prev = T.s.empty() ? 0.0 : T.s.back().au + len(ep - T.s.back().p) / std::max((T.kind == 2 ? dc.r0_helo : dc.r0_plane) * T.size * (a.damage >= dc.kill_damage ? dc.kill_r : 1.0), 0.05);   // (sample_r0)
 		T.s.push_back({a.t, ep, a.v, a.wind, sev, T.head_fire, T.next_n++, a.damage >= dc.kill_damage, T.carry, T.op_now, T.alb_now});
@@ -381,11 +405,44 @@ inline void trail_feed(LiveTrail& T, const AirIn& a, const DamageCfg& dc)
 	while (T.s.size() > 20000) T.s.pop_front();
 }
 
+// the physics of the samples laid since the last call (lay(sample)), and their places along the trail
+template <class Lay>
+inline void trail_lay(LiveTrail& T, const PlumeCfg& pc, const Lay& lay)
+{
+	for (size_t i = T.s.size(); i-- > 0 && !T.s[i].pl.ok();) T.s[i].pl = lay(T.s[i]);
+	size_t i0 = T.s.size();
+	while (i0 > 1 && T.s[i0 - 1].pl.seg <= 0) i0--;
+	for (size_t i = std::max<size_t>(i0, 1); i < T.s.size(); i++) {
+		PlumeLaid &q = T.s[i].pl; const PlumeLaid& b = T.s[i - 1].pl;
+		q.at = b.at + (T.s[i].p - T.s[i - 1].p) - T.s[i].wind * (T.s[i].t - T.s[i - 1].t);
+		q.seg = std::max(len(T.s[i].p - T.s[i - 1].p), 1e-6); q.arc = b.arc + q.seg;
+		if (q.ok()) q.r2 = plume_radius(q, pc, PLUME_LUMP_AGE);
+		q.au = q.ok() ? b.au + q.seg / std::max(q.r2, 1e-3) : b.au;   // (smoke laid before the kill has no physics)
+	}
+}
+// a sample's smoke goes by its physics (a missile's, a burning wreck's), and the air's share of it
+inline bool by_physics(const TrailSample& q, const DamageCfg& dc) { return q.pl.ok() && (q.kill ? dc.fire.on : dc.plume.on); }
+inline const PlumeCfg& air_of(const TrailSample& q, const DamageCfg& dc) { return q.kill ? dc.fire.p : dc.plume; }
+// the way it was pushed: out along a rocket's body; along a wreck's fall (it tumbles), through the air
+inline V3 push_dir(const TrailSample& q)
+{
+	const V3 v = q.kill ? q.v - q.wind : q.v;
+	const double vs = len(v);
+	return !q.kill && len(q.fwd) > 0.5 ? q.fwd : (vs > 0.1 ? v / vs : V3());
+}
+
 // where a sample's smoke is at `now`, and how wide it has grown
-inline V3 trail_pos(const TrailSample& q, double now, const DamageCfg& dc)
+inline V3 trail_pos(const TrailSample& q, double now, const DamageCfg& dc, PlumeNow* got = nullptr)   // got: its physics there, when it has any
 {
 	const double since = std::max(now - q.t, 0.0);
 	const double vs = len(q.v);
+	if (by_physics(q, dc)) {   // by its physics: pushed back along its body, risen, carried by the wind and its eddies
+		const PlumeNow n = plume_now(q.pl, air_of(q, dc), since);
+		if (got) *got = n;
+		V3 pos = q.p - push_dir(q) * n.back + q.blown + q.wind * since + n.air + V3(0, n.rise, 0);
+		if (pos.y < q.gy + 1.0) pos.y = q.gy + 1.0;
+		return pos;
+	}
 	// (a rocket's exhaust: backward out of its nozzle, along its body - not along its flight path, which a missile pitching
 	// over after a vertical launch is far off)
 	const V3 xd = len(q.fwd) > 0.5 ? q.fwd : (vs > 0.1 ? q.v / vs : V3());
@@ -433,9 +490,10 @@ inline V3 head_pos(const LiveTrail& T, double now, const DamageCfg& dc)
 {
 	const double tt = std::min(now, T.head_t + dc.head_lead_s) - (T.missile ? dc.head_gap_s : 0.0);
 	if (T.missile && dc.head_fit_s > 0 && !T.s.empty()) {
-		double ts[10]; V3 ps[10]; int n = 0;
+		constexpr int NF = 48;   // (all the samples of the window, however close together)
+		double ts[NF]; V3 ps[NF]; int n = 0;
 		ts[n] = T.head_t; ps[n] = T.head_p; n++;
-		for (size_t i = T.s.size(); i-- > 0 && n < 10;) {
+		for (size_t i = T.s.size(); i-- > 0 && n < NF;) {
 			const TrailSample& q = T.s[i];
 			if (T.head_t - q.t > dc.head_fit_s) break;
 			if (q.t < T.head_t - 1e-6) { ts[n] = q.t; ps[n] = q.p; n++; }
@@ -443,7 +501,7 @@ inline V3 head_pos(const LiveTrail& T, double now, const DamageCfg& dc)
 		if (n >= 3) {
 			// (each packet weighed by its age: the oldest fade out over the window's last 40 %, so one leaving or a new one
 			// coming in never steps the line - with a hard window the head still jumped ~2 m now and then)
-			double w[10], W = 0, mt = 0; V3 mp(0, 0, 0);
+			double w[NF], W = 0, mt = 0; V3 mp(0, 0, 0);
 			for (int i = 0; i < n; i++) {
 				const double a = (T.head_t - ts[i]) / dc.head_fit_s;
 				w[i] = 1.0 - smooth01(0.6, 1.0, a);
@@ -536,37 +594,82 @@ struct TrailShade { const std::vector<AnchorT>* sun_at = nullptr; double k = 1.0
                         if (ao_at && !ao_at->empty() && ao_k > 0) sk = std::min(sk, 1.0 - ao_k * (1.0 - std::clamp(trail_T_at(*ao_at, p, false), 0.0, 1.0)));
                         return {1.0 - k * (1.0 - s), sk};
                     } };
+// the rest of what a trail's drawing reads from the config, kept with it
+struct TrailLook {
+	static constexpr int CFG_SLOT = 3;
+	bool core_on = false; double core_grow = 1.2, core_8x = 10, core_h0 = 8, core_h1 = 40;   // damage_smoke.launch_core
+	Light Lw;   // the light on a wreck's soot (see trail_primitives)
+	double nz_churn = 0.15, nz_settle = 5, blend = 0.5, joint_max_r = 2;
+	bool taper_on = false; double taper_len = 10, taper_min_px = 0, taper_tip = 0.25; int taper_k = 6;   // damage_smoke.head_taper
+	static Json soot_light(const Json& cfg)
+	{
+		Json j; j.type = Json::Obj; j.obj["light"] = cfg["light"];
+		for (auto& [k, v] : cfg["missile_smoke"]["light"].obj) j.obj["light"].obj[k] = v;
+		j.obj["light"].type = Json::Obj;
+		if (const Json& se = cfg["damage_smoke"]["kill"]["surface"]["shade_exposure"]; se.type == Json::Obj) j.obj["light"].obj["shade_exposure"] = se;
+		return j;
+	}
+	explicit TrailLook(const Json& cfg) : Lw(soot_light(cfg))
+	{
+		const Json& d = cfg["damage_smoke"]; const Json& lcj = d["launch_core"]; const Json& bn = cfg["billow"]["noise"]; const Json& ht = d["head_taper"];
+		core_on = lcj.type == Json::Obj && (lcj["enabled"].type == Json::Null || lcj["enabled"].b);
+		core_grow = std::max(0.0, lcj["grow_ms"].d(1.2)); core_8x = std::max(0.5, lcj["decay_8x_s"].d(10.0));
+		core_h0 = lcj["height_m"].lo(8.0); core_h1 = std::max(core_h0 + 0.1, lcj["height_m"].hi(40.0));
+		nz_churn = bn["churn_per_s"].d(0.15); nz_settle = bn["churn_settle_s"].d(5.0);
+		blend = std::clamp(cfg["trail_blend"].d(0.5), 0.0, 1.0); joint_max_r = std::max(0.0, cfg["trail_joint_max_radii"].d(2.0));
+		taper_on = ht.type == Json::Obj && (ht["enabled"].type == Json::Null || ht["enabled"].b);
+		taper_len = ht["length_radii"].d(10.0); taper_min_px = ht["min_px"].d(0);
+		taper_tip = std::clamp(ht["tip_r"].d(0.25), 0.02, 1.0); taper_k = std::clamp(int(ht["pieces"].d(6)), 1, 24);
+	}
+};
 inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, double sun_shade = 1.0, double sky_shade = 1.0, const TrailShade& ts = {})
 {
 	Prims P;
-	const DamageCfg dc(cfg);
+	const CfgRef<DamageCfg> dc_(cfg); const DamageCfg& dc = *dc_;
+	const CfgRef<TrailLook> look(cfg);
 	if (T.s.empty()) return P;
+	// (its samples by number through one flat list: each is bigger than a block of the deque, whose every [] was a division and
+	// two jumps - a quarter of the time here)
+	struct List { std::vector<const TrailSample*> p; size_t n; const TrailSample& operator[](size_t i) const { return *p[i]; } } Ts;
+	Ts.n = T.s.size(); Ts.p.reserve(Ts.n);
+	for (auto& q : T.s) Ts.p.push_back(&q);
 	// the launch core (the project lead 2026-12-18: "the core is still too thick. it looks good leaving the tube, but the
 	// launcher is left in an absolute haze for over a minute. the core of the launch smoke needs to keep expanding,
 	// rolling, and dissipating"): a missile's smoke laid low at its launcher (riding the ground: gy known) keeps growing
 	// by grow_ms (thinning with its area as all trail smoke does) and falls to 1/8 over decay_8x_s, instead of holding
 	// its body for a third of the trail's life; full under height_m[0] above the ground, none over height_m[1]
-	const Json& lcj = cfg["damage_smoke"]["launch_core"];
-	const bool core_on = T.missile && lcj.type == Json::Obj && (lcj["enabled"].type == Json::Null || lcj["enabled"].b);
-	const double core_grow = std::max(0.0, lcj["grow_ms"].d(1.2)), core_8x = std::max(0.5, lcj["decay_8x_s"].d(10.0));
-	const double core_h0 = lcj["height_m"].lo(8.0), core_h1 = std::max(core_h0 + 0.1, lcj["height_m"].hi(40.0));
+	const bool core_on = T.missile && look->core_on;
+	const double core_grow = look->core_grow, core_8x = look->core_8x, core_h0 = look->core_h0, core_h1 = look->core_h1;
 	auto core_w = [&](const TrailSample& q) { return core_on && q.gy > -1e29 ? 1.0 - smooth01(core_h0, core_h1, q.p.y - q.gy) : 0.0; };
-	Light L(cfg);
+	Light L(*CfgRef<Light>(cfg));
 	L.shade(sun_shade, sky_shade);
 	const bool nz_on = frame_settings(P, cfg, L);
 	// the light at a point of the trail: under its own stretch's cloud shadow (ts), else the trail's
 	auto Lat = [&](const V3& p) { if (!ts.on()) return L; Light l = L; const auto [a, b] = ts.at(p); l.shade(a, b); return l; };
+	// a wreck's soot by its physics is lit as a missile's white smoke is (missile_smoke.light: DCS's own exposure under cloud, and
+	// all), and stands at a share of that on the screen. With the shared light a low albedo under a cloud came out at 5 of 255:
+	// no light or shade left to see in it at any distance (the project lead 2026-12-20: "the center of the smoke column loses
+	// all it's definition")
+	Light Lw = L;
+	if (T.any_kill && dc.fire.on) {
+		Lw = look->Lw;
+		if (!ts.on()) Lw.shade(sun_shade, sky_shade);
+	}
+	auto soot_lit = [&](const V3& p, double since) {
+		Light l = Lw;
+		if (ts.on()) { const auto [a, b] = ts.at(p); l.shade(a, b); }
+		const V3 c = l.lit(V3(0.855, 0.855, 0.855)) * (dc.soot_lo + (dc.soot_hi - dc.soot_lo) * smooth01(0.0, 25.0, since));
+		return V3(c.x * 1.03, c.y * 0.98, c.z * 0.97);
+	};
 	auto shade_blob = [&](Blob& B) { if (ts.on()) { const auto [a, b] = ts.at(B.c); B.sun_sh = a; B.sky_sh = b; } };   // (for its relights)
-	const Json& bn = cfg["billow"]["noise"];
-	const double nz_churn = bn["churn_per_s"].d(0.15), nz_settle = bn["churn_settle_s"].d(5.0);
+	const double nz_churn = look->nz_churn, nz_settle = look->nz_settle;
 	const double life = T.life(dc);
-	const double r0 = sample_r0(T, false, dc);   // an ordinary sample's (the noise scale)
-	const double trail_blend = std::clamp(cfg["trail_blend"].d(0.5), 0.0, 1.0);
+	const double trail_blend = look->blend;
 	// the cross-fade at a joint is at most this many tube radii: each tube's thin core runs on along its own axis through
 	// the cross-fade, so on a fast object (long segments, a thin tube) a cross-fade of half a segment stuck out of every
 	// bend as a thin line tens of metres long, ahead and behind (the project lead 2026-12-17: "the spike runs along the
 	// full length of the missile tangentially, going in front and behind")
-	const double joint_max_r = std::max(0.0, cfg["trail_joint_max_radii"].d(2.0));
+	const double joint_max_r = look->joint_max_r;
 	// the aircraft's own stretch and flame: while it reports; when its packets stop, they fade out over 0.5 .. 1 s
 	const double head_k = (!T.ended && T.head_t > -1e8) ? std::clamp(2.0 * (1.0 - (now - T.head_t)), 0.0, 1.0) : 0.0;
 	const bool head_live = head_k > 0;
@@ -609,7 +712,38 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 
 	// (the wind: its smoke fades as if older)
 	auto wind_age = [&](const TrailSample& q, double since) { return dc.wfade_ref > 0 && !q.kill ? since * std::min(1.0 + len(q.wind) / dc.wfade_ref, dc.wfade_max) : since; };
+	const bool phys = (T.missile && dc.plume.on) || (T.any_kill && dc.fire.on && T.pl_now.ok());   // (plume.hpp: its smoke spread over its width, nothing else)
+	// each sample's physics, worked out once a frame at its own age (its place, width and density each used to solve it again, two
+	// or three times over, for every tube it ends)
+	struct Once { bool have = false, sw = false; PlumeNow n; PlumeEddy e; V3 pos; double rad = 0; };
+	std::vector<Once> memo(phys ? Ts.n : 0);
+	const uint64_t n_first = Ts[0].n;
+	auto once_of = [&](const TrailSample& q) -> Once* { const size_t i = size_t(q.n - n_first); return i < memo.size() && &Ts[i] == &q ? &memo[i] : nullptr; };
+	const double bkeep = 1.0 / (BILLOW_S * BILLOW_S * std::max(billow_keeps(T.missile ? P.nz : soot_noise(P.nz)), 0.05));   // (the surface's lumps cut smoke away: made up for)
+	const bool billowing = phys && nz_on && (T.missile ? P.nz.b_carve : P.nz.s_carve) > 0;
+	// how long a stretch of it burns: the fire's time, or till it lies a flame's length behind the wreck - that goes by the fire's
+	// size, and only gently by how fast it falls (the project lead 2026-12-20: "the main lick of flame is too long down the smoke ... a
+	// tesselated string being pulled along"; "should still stretch with airspeed, just not at the magnitude it does now")
+	auto burn_of = [&](const TrailSample& q) { return by_physics(q, dc) && dc.fire.flame_w > 0 ? std::min(fire_s, dc.fire.flame_w * 2.0 * q.pl.r0 * std::pow(std::max(q.pl.V, 1.0) / 100.0, dc.fire.flame_v) / std::max(q.pl.V, 1.0)) : fire_s; };
 	auto dens_of0 = [&](const TrailSample& q, double since, double r) {
+		if (by_physics(q, dc) && q.kill) {
+			// (none from before its fire caught, building up as it spreads, none once it has burnt out; none yet in the flames,
+			// where the soot still burns; the last of it taken away from fade_from of its life on)
+			const double ff = dc.fire.p.fade_from;
+			const double build = (T.build_s > 0 ? smooth01(0.0, T.build_s, q.t - T.ign_t) : (q.t >= T.ign_t ? 1.0 : 0.0)) *
+			                     (T.smoke_end_t < 1e29 ? 1.0 - smooth01(T.smoke_end_t, T.smoke_end_t + T.smoke_out_s, q.t) : 1.0);
+			const double fb = burn_of(q), soot = fb > 1e-3 ? 0.04 + 0.96 * smooth01(0.4 * fb, 1.3 * fb, since) : 1.0;
+			if (T.r_cap > 0) r = std::max(r, plume_radius(q.pl, dc.fire.p, since));   // (a piece's, drawn no wider than r_cap, keeps thinning)
+			return since > life ? 0.0 : q.pl.sig / (3.14159265358979 * r * r) * build * soot * (1.0 - smooth01(ff, 1.0, since / life));
+		}
+		if (by_physics(q, dc)) {
+			const double u = std::clamp((since / life - dc.plume.fade_from) / (1.0 - dc.plume.fade_from), 0.0, 1.0);
+			// what is blown into the ground under the launcher is the launch cloud's
+			double air = 1.0;
+			if (q.gy > -1e29) { const V3 bd = len(q.fwd) > 0.5 ? q.fwd : norm(q.v); const Once* o = once_of(q); const double down = bd.y * (o && o->have ? o->n.back : plume_now(q.pl, dc.plume, since).back); if (down > 1e-3) air = std::clamp((q.p.y - q.gy) / down, 0.0, 1.0); }
+			return since > life ? 0.0 : plume_shows(q.pl, dc.plume, since) * q.pl.sig / (3.14159265358979 * r * r) * air * air * (1.0 - u * u * (3.0 - 2.0 * u)) * T.handoff_k(q.t) *
+			       (1.0 - core_w(q) * (1.0 - std::exp(-2.0794 * since / core_8x)));
+		}
 		const double vr = std::max(len(q.v - q.wind), 1.0);
 		const double sp = q.kill ? std::clamp(dc.ref_speed / vr, dc.kill_sp_lo, dc.kill_sp_hi) : std::clamp(dc.ref_speed / vr, dc.sp_lo, dc.sp_hi);
 		const double q0 = sample_r0(T, q.kill, dc);
@@ -635,24 +769,87 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 		return dc.density * (q.kill ? dc.kill_dens * T.dens_x : q.op) * (0.3 + 0.7 * q.sev) * sp * thin * fade(wind_age(q, since), q.kill, q.n) * build * soot * T.handoff_k(q.t) / std::max(q0, 0.2) *
 		       (1.0 - core_w(q) * (1.0 - std::exp(-2.0794 * wind_age(q, since) / core_8x)));   // (the launch core: dissipating, 1/8 over decay_8x_s)
 	};
-	auto dens_of = [&](const TrailSample& q, double since, double r) { return dens_of0(q, since, r) * (q.kill ? 1.0 : 1.0 + dc.lump_dens * lump(q.n, 77)); };
-	auto rad_of = [&](const TrailSample& q, double since) {
+	auto dens_of = [&](const TrailSample& q, double since, double r) { return dens_of0(q, since, r) * (by_physics(q, dc) || q.kill ? 1.0 : 1.0 + dc.lump_dens * lump(q.n, 77)); };
+	// a wreck's old smoke is drawn in pairs (FireCfg merge_s). How far the sample in the middle of a pair has eased onto the
+	// straight line between its neighbours: all the way when it goes, so nothing jumps (0: not a middle one, or not yet)
+	const uint64_t n_front = Ts[0].n;
+	auto eased = [&](const TrailSample& q, const TrailSample*& a, const TrailSample*& b) {
+		if (!q.kill || !(q.n & 1) || dc.fire.merge_s <= 0 || q.n <= n_front) return 0.0;
+		const size_t i = size_t(q.n - n_front);
+		if (i + 1 >= Ts.n || &Ts[i] != &q) return 0.0;
+		a = &Ts[i - 1]; b = &Ts[i + 1];
+		if (!by_physics(q, dc) || !by_physics(*a, dc) || !by_physics(*b, dc)) return 0.0;
+		return smooth01(dc.fire.merge_s - 6.0, dc.fire.merge_s, now - b->t);
+	};
+	auto swell_of = [&](const TrailSample& q, const PlumeCfg& pc, double r) { return plume_eddy(q.pl, pc, r, T.seed).swell; };
+	// own: at its own age now, from its memo (once_of)
+	auto rad_of = [&](const TrailSample& q, double since, const Once* own = nullptr) {
+		if (by_physics(q, dc)) {
+			const PlumeCfg& pc = air_of(q, dc);
+			double r = own ? own->n.r : plume_radius(q.pl, pc, since);
+			if (q.whirl > 0) {   // blown about from above: mixed wider by it, and what the ground stopped spread out over it
+				const double h = std::max(q.p.y - q.gy, 0.0), stopped = q.gy > -1e29 ? std::max(-q.blown.y - h, 0.0) : 0.0;
+				r = r * (1.0 + 0.09 * std::min(q.whirl, 8.0)) + 0.1 * len(q.blown) + 0.25 * stopped;
+			}
+			const double wk = 1.0 + 0.32 * std::min(q.whirl, 8.0);   // (its billows: bulging the more it is turned over)
+			double sw = (own && q.whirl <= 0 ? own->e.swell : swell_of(q, pc, r)) * wk;
+			const TrailSample *a = nullptr, *b = nullptr;
+			if (const double k = eased(q, a, b); k > 0) sw += (0.5 * (swell_of(*a, pc, r) + swell_of(*b, pc, r)) - sw) * k;
+			r *= std::exp(sw);
+			return q.kill && T.r_cap > 0 ? std::min(r, T.r_cap) : r;
+		}
 		if (q.rise > 0) return std::min(0.7 * q.rtau + PLUME_SPREAD * plume_z(q.rise, q.rtau, since), dc.kill_max_m);   // (the plume, widening as it rises)
 		if (q.kill) { const double r = trail_radius(sample_r0(T, q.kill, dc), since, dc, sample_grow(T, q.kill, dc), q.kill); return T.r_cap > 0 ? std::min(r, T.r_cap) : r; }
 		const double gx = dc.lump_grow > 0 ? std::exp2(dc.lump_grow * lump(q.n, 41)) : 1.0;   // (its own rate of growth)
-		const double sw = (T.missile && dc.swell_speed > 0) ? std::clamp(1.0 - len(q.v - q.wind) / dc.swell_speed, dc.swell_min, 1.0) : 1.0;   // (DamageCfg swell_speed)
+		double sw = (T.missile && dc.swell_speed > 0) ? std::clamp(1.0 - len(q.v - q.wind) / dc.swell_speed, dc.swell_min, 1.0) : 1.0;   // (DamageCfg swell_speed)
+		if (dc.swell_late_s > 0) { const double u = std::max(since, 0.0) / dc.swell_late_s; sw += (1.0 - sw) * (1.0 - std::exp(-u * u)); }   // (the rest of it, later)
 		return trail_radius(sample_r0(T, q.kill, dc), since, dc, sample_grow(T, q.kill, dc) * gx, q.kill, sw) * std::exp(dc.lump_size * lump(q.n, 13)) +
 		       core_w(q) * core_grow * since;   // (the launch core: still expanding)
 	};	// lumps pushed sideways too (the project lead 2026-12-18: "make it look less like it's just the width of the lumps
 	// but also their direction"): each stretch's centre off the line by lump_side x its radius, in a direction turning
 	// smoothly along the trail, square to its flight
-	auto pos_of = [&](const TrailSample& q) {
-		V3 p = trail_pos(q, now, dc);
+	auto pos_of1 = [&](const TrailSample& q, Once* keep = nullptr) {
+		PlumeNow n;
+		V3 p = trail_pos(q, now, dc, &n);
+		if (by_physics(q, dc)) {   // bent by its own eddies, across its length more than along it
+			const PlumeCfg& pc = air_of(q, dc);
+			const double r = n.r;
+			const PlumeEddy e = plume_eddy(q.pl, pc, r, T.seed);
+			if (keep) { keep->n = n; keep->e = e; }
+			V3 o = e.off;
+			const V3 f = push_dir(q);
+			o = o - f * (0.7 * dot(o, f));
+			p = p + o * ((r - q.pl.r0) * (1.0 + 0.15 * std::min(q.whirl, 8.0)));
+			if (p.y < q.gy + 1.0) p.y = q.gy + 1.0;
+			return p;
+		}
 		if (q.kill || dc.lump_side <= 0) return p;
 		V3 sd(lump(q.n, 101), lump(q.n, 211), lump(q.n, 307));
 		const double vs = len(q.v);
 		if (vs > 1e-3) { const V3 f = q.v * (1.0 / vs); sd = sd - f * dot(sd, f); }
 		return p + sd * (dc.lump_side * rad_of(q, std::max(now - q.t, 0.0)));
+	};
+	// (each sample's place worked out once: its tubes and puffs ask for it up to six times)
+	auto pos_of = [&](const TrailSample& q) {
+		Once* O = once_of(q);
+		if (!O) return pos_of1(q);
+		if (!O->have) {
+			O->pos = pos_of1(q, O);
+			const TrailSample *a = nullptr, *b = nullptr;
+			if (const double k = eased(q, a, b); k > 0) {
+				const double f = (q.pl.arc - a->pl.arc) / std::max(b->pl.arc - a->pl.arc, 1e-6);
+				const V3 pa = pos_of1(*a), pb = pos_of1(*b);
+				O->pos = O->pos + (pa + (pb - pa) * f - O->pos) * k;
+			}
+			O->have = true;
+			if (by_physics(q, dc)) O->rad = rad_of(q, std::max(now - q.t, 0.0), O);
+		}
+		return O->pos;
+	};
+	// a stretch's width: its two ends' at their own ages (the same, to second order, as both at its middle's)
+	auto rad_mid = [&](const TrailSample& a, const TrailSample& b, double since) {
+		if (by_physics(a, dc) && by_physics(b, dc)) if (const Once *A = once_of(a), *B = once_of(b); A && B) { pos_of(a); pos_of(b); return 0.5 * (A->rad + B->rad); }
+		return 0.5 * (rad_of(a, since) + rad_of(b, since));
 	};
 
 	auto albedo = [&](double sev, double fire, double since, bool kill = false) {
@@ -668,8 +865,10 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 	const double puffy = dc.puffs_every > 0 ? std::max(dc.puff_share, dc.billow_s > 0 ? dc.puff_share_old : 0.0) : 0.0;
 	// (how much billowing: smoke shed `since` s ago; a wreck's its own)
 	auto billow_k = [&](double since) { return dc.billow_s > 0 ? smooth01(0.0, dc.billow_s, since) : 0.0; };
+	// (a missile trail by its physics: none - one body of smoke with its own lumps, tube_billow; as shapes of their own on top
+	// of it they read as "a rolling tube, with puffs in it" - the project lead 2026-12-20)
 	auto puffy_of = [&](bool kill, double since = 0.0) {
-		if (dc.puffs_every <= 0) return 0.0;
+		if (dc.puffs_every <= 0 || (billowing && (T.missile || kill))) return 0.0;   // (smoke laid before a kill keeps its puffs)
 		if (kill) return dc.kill_puff_share;
 		return dc.puff_share + (dc.puff_share_old - dc.puff_share) * billow_k(since);
 	};
@@ -679,7 +878,8 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 		return smooth01(dc.puff_px_lo, dc.puff_px_hi, r / (std::max(len(c - ts.cam), 1.0) * ts.px));
 	};
 	// a tube's share: its own, plus what the puffs round it handed back
-	auto tube_share = [&](double p, double keep) { return 1.0 - 0.5 * p + p * (1.0 - keep); };
+	// (by its physics: exactly what the puffs do not carry - the two together are the smoke the motor made)
+	auto tube_share = [&](double p, double keep) { return phys ? 1.0 - p * keep : 1.0 - 0.5 * p + p * (1.0 - keep); };
 	const size_t NO_TUBE = size_t(-1);
 	size_t prev = NO_TUBE;
 	auto join = [&]() {
@@ -698,6 +898,43 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 	auto bulges = [&](const TrailSample& qa, const TrailSample& qb) {
 		if (!nz_on || dc.bulge_radii <= 0 || P.tubes.empty()) return;
 		Tube& Tb = P.tubes.back();
+		if (billowing && by_physics(qa, dc) && by_physics(qb, dc)) {   // (tube_billow: lumps a little over a radius across, as long as they are wide)
+			Tb.s *= BILLOW_S; Tb.rho *= bkeep;
+			Tb.lit = ts.on() ? std::clamp(ts.at((Tb.a + Tb.b) * 0.5).first, 0.0, 1.0) : std::clamp(sun_shade, 0.0, 1.0);
+			Tb.nk = P.nz.b_nk;
+			const PlumeCfg& pc = air_of(qb, dc);
+			const double whirl = 0.5 * (std::min(qa.whirl, 8.0) + std::min(qb.whirl, 8.0)) * 0.3;
+			auto au_of = [&](const TrailSample& q) {   // (its place in the texture eased as its place in the world)
+				const TrailSample *a = nullptr, *b = nullptr;
+				const double k = eased(q, a, b);
+				return k > 0 ? q.pl.au + (a->pl.au + (b->pl.au - a->pl.au) * (q.pl.arc - a->pl.arc) / std::max(b->pl.arc - a->pl.arc, 1e-6) - q.pl.au) * k : q.pl.au;
+			};
+			auto place_of = [&](const TrailSample& q) {
+				const TrailSample *a = nullptr, *b = nullptr;
+				const double k = eased(q, a, b);
+				return k > 0 ? q.pl.at + (a->pl.at + (b->pl.at - a->pl.at) * ((q.pl.arc - a->pl.arc) / std::max(b->pl.arc - a->pl.arc, 1e-6)) - q.pl.at) * k : q.pl.at;
+			};
+			const double so = double(T.seed % 997) * 3.1, ua = au_of(qa) * Tb.nk + so, ub = au_of(qb) * Tb.nk + so, base = 8192.0 * std::floor(ua / 8192.0);
+			Tb.no = V3(ua - base, ub - base, 0);   // (z: how far its eddies have wound it - tube_billow)
+			// how much wider it is now than the width its places along it were counted in
+			const double age = std::max(now - 0.5 * (qa.t + qb.t), 0.0);
+			const Once *A = once_of(qa), *B = once_of(qb);
+			const double w0 = A && B && A->have && B->have ? 0.5 * (A->n.r + B->n.r) : plume_radius(qb.pl, pc, age);
+			const double wide = qb.kill && T.r_cap > 0 ? std::min(w0, T.r_cap) : w0;
+			Tb.lvl = std::log2(std::max(wide / std::max(plume_r2(qb.pl, pc), 1e-3), 1e-2));
+			if (!qa.kill && P.nz.b_spin > 0) {   // a missile's: its texture in the air too, wound by its own eddies as it widens and by the blast from above
+				Tb.air = true; Tb.lvl = whirl + P.nz.b_spin * std::clamp(Tb.lvl / 3.0 + 0.35, 0.0, 1.0);
+				Tb.no = (place_of(qa) + place_of(qb) - (Tb.b - Tb.a)) * 0.5;   // (true at its middle: what it has stretched or been squeezed since, shared by its ends)
+			}
+			// a wreck's soot: 1 + how far it has come apart (tube_billow) - the mixing goes on as it spreads, strands and gaps
+			// growing out of an even cloud
+			if (qa.kill) {
+				// where it is in the air: its stretches all read the one field there (tube_billow)
+				Tb.soot = true; Tb.lvl = std::clamp(Tb.lvl / 3.0 + 0.35, 0.0, 1.0);
+				Tb.no = (place_of(qa) + place_of(qb) - (Tb.b - Tb.a)) * 0.5;   // (true at its middle: what it has stretched or been squeezed since, shared by its ends)
+			}
+			return;
+		}
 		Tb.nk = 16.0 / dc.bulge_radii;
 		const double seed_off = double(T.seed % 997) * 3.1;
 		double ua = qa.au * Tb.nk / dc.bulge_along_stretch + seed_off, ub = qb.au * Tb.nk / dc.bulge_along_stretch + seed_off;
@@ -708,50 +945,106 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 		const double phase = double(trail_hash(qa.n * 0x9E3779B97F4A7C15ull ^ T.seed) % 6283) / 1000.0;
 		Tb.no = V3(ua - base, ub - base, std::fmod(phase + spin, 6283.0));
 	};
+	// by its physics, young smoke cut up finely, each piece as old as its place: it crosses the flame in a few hundredths of a
+	// second, widening from the nozzle to the flame's own width (from sample q to b, laid at pb0 at time t1; K pieces, finer
+	// towards b with pw > 1; fk: its strength)
+	auto fine = [&](const TrailSample& q, const TrailSample& b0, const V3& pb0, double t1, int K, double pw, double fk) {
+		if (len(pb0 - q.p) < 0.05) return;
+		TrailSample a = q;
+		V3 pa = pos_of(q);
+		for (int k = 1; k <= K; k++) {
+			const double f = 1.0 - std::pow(1.0 - double(k) / K, pw), da = len(pb0 - q.p) * f;
+			TrailSample b = b0;
+			b.t = q.t + (t1 - q.t) * f;
+			b.p = q.p + (pb0 - q.p) * f; b.v = q.v + (b0.v - q.v) * f;
+			if (len(q.fwd) > 0.5 && len(b0.fwd) > 0.5) b.fwd = norm(q.fwd * (1.0 - f) + b0.fwd * f);
+			b.pl.at = q.pl.at + (b0.pl.at - q.pl.at) * f;
+			b.blown = q.blown + (b0.blown - q.blown) * f; b.whirl = q.whirl + (b0.whirl - q.whirl) * f;
+			b.pl.arc = q.pl.arc + da; b.pl.au = q.pl.au + da / plume_r2(b0.pl, air_of(b0, dc));
+			for (int e = 0; e < AIR_EDDIES; e++) b.pl.air[e] = q.pl.air[e] * (1.0 - f) + b0.pl.air[e] * f;
+			const V3 pb = k == K && &b0 != &q && b0.n != 0 ? pos_of(b0) : pos_of1(b);
+			const double s2 = std::max(now - 0.5 * (a.t + b.t), 0.0), rk = 0.5 * (rad_of(a, s2) + rad_of(b, s2));
+			const double dk = 0.5 * (dens_of(a, s2, rk) + dens_of(b, s2, rk)) * tube_share(puffy_of(q.kill, s2), puff_keep(pb, rk)) * fk;
+			if (dk * rk >= 5e-4 && len(pb - pa) > 1e-3) {
+				P.tubes.push_back({pa, pb, rk, dk, by_physics(b, dc) && b.kill ? soot_lit(pb, s2) : Lat(pb).lit(b.alb.x >= 0 && !b.kill ? b.alb : albedo(b.sev, 0, s2, b.kill)), V3()});
+				bulges(a, b);
+				join();
+			} else prev = NO_TUBE;
+			a = b; pa = pb;
+		}
+	};
 	// the tubes: sample to sample, old smoke in pairs and fours (always the same ones, by sample number)
-	const size_t ns = T.s.size();
+	// and by its physics, samples closer together than can be seen, as one: LOD_PX pixels, or LOD_R of the smoke's own radius
+	// (its smallest eddies are ~2 radii long: what a stretch that short bends is a hundredth of its width). The same ones always,
+	// by sample number; nothing is worked out for the samples between
+	constexpr double LOD_PX = 1.25, LOD_R = 0.35;
+	const size_t ns = Ts.n;
+	const bool lod = phys && ts.px > 0;
+	// (not at the launcher, where the blast and the ground change it from metre to metre)
+	auto at_site = [&](const TrailSample& q, double reach) { return !q.kill && (core_w(q) > 0 || len(q.blown) > 0.15 * reach); };
+	auto pixel_at = [&](const TrailSample& q) { return std::max(len(q.p + q.wind * std::max(now - q.t, 0.0) - ts.cam), 1.0) * ts.px; };   // (m)
 	for (size_t i = 0; i + 1 < ns;) {
 		size_t m = 1;
-		for (size_t mm = 4; mm > 1; mm /= 2) {
-			if (T.s[i].n % mm || i + mm >= ns) continue;
-			const double at = mm == 4 ? dc.merge4 : dc.merge2;
-			if (at > 0 && now - T.s[i + mm].t > at) { m = mm; break; }
+		if (lod && !(Ts[i].n & 1) && i + 2 < ns && by_physics(Ts[i], dc)) {
+			const TrailSample& q = Ts[i];
+			const double reach = std::max(LOD_PX * pixel_at(q), LOD_R * plume_radius(q.pl, air_of(q, dc), now - q.t));
+			if (!at_site(q, reach))
+			for (size_t mm = 2; mm <= 32 && !(q.n % mm) && i + mm < ns; mm *= 2) {
+				const TrailSample& e = Ts[i + mm];
+				if (!by_physics(e, dc) || e.kill != q.kill || e.pl.arc - q.pl.arc > reach) break;
+				m = mm;
+			}
 		}
-		const TrailSample &q0 = T.s[i], &q1 = T.s[i + m];
+		for (size_t mm = 4; mm > 1; mm /= 2) {
+			if (mm <= m || Ts[i].n % mm || i + mm >= ns) continue;
+			const double at = phys && !T.missile ? (mm == 2 ? dc.fire.merge_s : 0.0) : mm == 4 ? dc.merge4 : dc.merge2;
+			if (at > 0 && now - Ts[i + mm].t > at) { m = mm; break; }
+		}
+		const TrailSample &q0 = Ts[i], &q1 = Ts[i + m];
 		i += m;
 		const double since = now - 0.5 * (q0.t + q1.t);
 		if (since > life || since < 0) { prev = NO_TUBE; continue; }
-		const double r = 0.5 * (rad_of(q0, since) + rad_of(q1, since));
+		if (phys && m == 1 && q0.pl.ok() && q1.pl.ok() && now - q1.t < (q1.kill ? 0.5 : 6.0 * dc.plume.flame_s)) {
+			const int K = q1.kill ? 2 : 4, Kl = lod ? std::clamp(int(std::ceil(2.0 * (q1.pl.arc - q0.pl.arc) / pixel_at(q1))), 1, K) : K;   // (no finer than half a pixel)
+			if (Kl > 1) { fine(q0, q1, q1.p, q1.t, Kl, 1.0, 1.0); continue; }
+		}
+		const double r = rad_mid(q0, q1, since);
 		double dens = 0.5 * (dens_of(q0, since, r) + dens_of(q1, since, r)) * tube_share(puffy_of(q0.kill && q1.kill, since), puff_keep((pos_of(q0) + pos_of(q1)) * 0.5, r));
+		// (a wreck's, bent by its eddies, sheared by the wind or squeezed up in its wake: the same soot over the length it has now)
+		if (q0.kill && q1.kill && by_physics(q0, dc) && by_physics(q1, dc)) dens *= std::clamp((q1.pl.arc - q0.pl.arc) / std::max(len(pos_of(q1) - pos_of(q0)), 1e-3), 0.2, 1.4);
 		if (dens * r < 5e-4) { prev = NO_TUBE; continue; }
 		const double fire = std::max(q0.fire, q1.fire);
 		const bool kq = q0.kill && q1.kill;
 		V3 em = (fire > 0 && since < 0.4 && !kq) ? HOT * (dc.fire_lit * dens * (1.0 - since / 0.4)) : V3();
-		P.tubes.push_back({pos_of(q0), pos_of(q1), r, dens, Lat(q0.p).lit(q0.alb.x >= 0 && !kq ? q0.alb : albedo(0.5 * (q0.sev + q1.sev), fire, since, kq)), em});
+		P.tubes.push_back({pos_of(q0), pos_of(q1), r, dens, kq && by_physics(q0, dc) ? soot_lit(q0.p, since) : Lat(q0.p).lit(q0.alb.x >= 0 && !kq ? q0.alb : albedo(0.5 * (q0.sev + q1.sev), fire, since, kq)), em});
 		bulges(q0, q1);
 		join();
 	}
 	// the newest stretch: from the last sample up to the aircraft (a fresh trail starts at its emitter, never a gap)
 	if (head_live) {
-		const TrailSample& q = T.s.back();
+		const TrailSample& q = Ts[Ts.n - 1];
 		const V3 h = head_pos(T, now, dc);
 		const double since = std::max(now - q.t, 0.0) * 0.5;
 		TrailSample hq{T.head_t, T.head_p, T.head_v, T.head_wind, T.head_sev, T.head_fire, 0, T.head_kill, T.carry, T.op_now, T.alb_now};
 		hq.fwd = T.head_f;
+		if (phys) { hq.pl = T.pl_now; hq.pl.arc = q.pl.arc + len(T.head_p - q.p); hq.pl.at = q.pl.at + (h - q.p) - q.wind * std::max(now - q.t, 0.0); hq.pl.seg = q.pl.seg; hq.gy = q.gy; }
 		const double r = rad_of(hq, since);
 		const double dens = dens_of(hq, since, r) * tube_share(puffy_of(T.head_kill), puff_keep(h, r)) * head_k;
-		if (len(h - pos_of(q)) > 0.05 && dens * r >= 5e-4) {
+		if (phys && hq.pl.ok() && q.pl.ok()) {
+			fine(q, hq, h, std::max(now, q.t + 1e-4), T.head_kill ? 3 : 8, 1.5, head_k);
+		} else if (len(h - pos_of(q)) > 0.05 && dens * r >= 5e-4) {
 			const V3 em = (T.head_fire > 0 && !T.head_kill) ? HOT * (dc.fire_lit * dens) : V3();
-			P.tubes.push_back({pos_of(q), h, r, dens, Lat(h).lit(T.alb_now.x >= 0 && !T.head_kill ? T.alb_now : albedo(T.head_sev, T.head_fire, 0, T.head_kill)), em});
+			P.tubes.push_back({pos_of(q), h, r, dens, T.head_kill && phys ? soot_lit(h, 0) : Lat(h).lit(T.alb_now.x >= 0 && !T.head_kill ? T.alb_now : albedo(T.head_sev, T.head_fire, 0, T.head_kill)), em});
 			{ TrailSample hb = hq; hb.au = q.au + len(T.head_p - q.p) / std::max(sample_r0(T, T.head_kill, dc), 0.05); bulges(q, hb); }
 			join();
 		}
 	}
 	// billowing puffs along it: one every puffs_every samples, each a little bigger than the trail and stretched along
 	// it, with the burst clouds' billow noise and lighting (lit by the renderer, by their stable slot = sample number)
-	if (dc.puffs_every > 0 && puffy > 0) {
+	if (dc.puffs_every > 0 && puffy > 0 && !(billowing && T.missile)) {
 		for (size_t i = 0; i < ns; i++) {
-			const TrailSample& q = T.s[i];
+			const TrailSample& q = Ts[i];
+			if (billowing && by_physics(q, dc)) continue;
 			if (!q.kill && q.n % uint64_t(dc.puffs_every)) continue;   // (a wreck's: one per stretch)
 			const double since = now - q.t;
 			if (since > life || since < 0) continue;
@@ -766,7 +1059,7 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 			const double u4 = double((h >> 48) & 0xFFFF) / 65535.0;
 			const V3 c = pos_of(q) + off * (brk * r * (q.kill ? 1.0 : u4));
 			// along the trail (to the next sample, or the previous one at the end)
-			const TrailSample& qn = i + 1 < ns ? T.s[i + 1] : (i > 0 ? T.s[i - 1] : q);
+			const TrailSample& qn = i + 1 < ns ? Ts[i + 1] : (i > 0 ? Ts[i - 1] : q);
 			V3 ax = pos_of(qn) - pos_of(q);
 			if (len(ax) < 1e-3) ax = q.v - q.wind;
 			if (len(ax) < 1e-3) ax = V3(1, 0, 0);
@@ -779,7 +1072,9 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 			// stretched over the whole gap was a needle 100+ m long and half a metre wide, out in front of the head and
 			// behind it at every bend (the project lead 2026-12-17: the leading spikes - "it is OUR CODE")
 			const V3 sig(r * sz, r * sz, std::clamp(0.6 * seg, r * sz, dc.puff_stretch_max * r * sz));
-			const double rho = dens_of(q, since, r) * puffy_of(q.kill, since) * puff_keep(pos_of(q), r) * (r / std::max(sig.x, 1e-3)) * (r / std::max(sig.y, 1e-3));
+			// (a puff longer than the stretch it stands for shares it with its neighbours)
+			const double own = phys && !q.kill ? std::min(1.0, len(ax) * dc.puffs_every / (1.7724538509 * sig.z)) : 1.0;
+			const double rho = own * dens_of(q, since, r) * puffy_of(q.kill, since) * puff_keep(pos_of(q), r) * (r / std::max(sig.x, 1e-3)) * (r / std::max(sig.y, 1e-3));
 			if (rho * sig.x < 5e-4) continue;
 			Blob B;
 			B.c = c;
@@ -841,25 +1136,83 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 	// a burning wreck's fire trail (the project lead 2026-12-17: match DCS's first): over its first kill_fire_s, clumps of
 	// fire along each stretch of the kill smoke, broken up by the billow noise, white-yellow cooling to orange and red
 	// as they fall behind, thickening into the soot they become
-	if (fire_s > 1e-3 && dc.kill_fire_glow > 0) {
+	// by its physics: tongues of flame filling the wake they burn in - a hot core and a redder sleeve, torn by the surface's
+	// strands (tube_billow, T.fire) - cut finely along it, each piece as hot as its age
+	const bool tongues = phys && !T.missile && nz_on && P.nz.s_fire > 0;
+	if (tongues && fire_s > 1e-3 && dc.kill_fire_glow > 0) {
+		const double flick = std::fmod(now * 26.0, 8192.0);
+		for (size_t i = ns; i-- > 0;) {
+			const TrailSample& q = Ts[i];
+			if (!q.kill || !by_physics(q, dc)) break;
+			const bool tail = i + 1 >= ns;
+			if (tail && !head_live) continue;
+			const double t1 = tail ? std::max(now, q.t + 1e-4) : Ts[i + 1].t;
+			const double fb = burn_of(q);
+			if (now - t1 > fb) break;
+			const V3 pa = pos_of(q), pb = tail ? head_pos(T, now, dc) : pos_of(Ts[i + 1]);
+			const double dist = len(pb - pa), vq = len(q.v - q.wind);
+			const double lit_k = smooth01(15.0, 60.0, vq) * (T.flare_s > 0 ? smooth01(0.0, T.flare_s, q.t - T.ign_t) : (q.t >= T.ign_t ? 1.0 : 0.0));
+			if (dist < 0.05 || lit_k <= 0) continue;
+			const double au1 = tail ? q.pl.au + dist / std::max(plume_r2(q.pl, dc.fire.p), 1e-3) : Ts[i + 1].pl.au, r2 = std::max(plume_r2(q.pl, dc.fire.p), 1e-3);
+			const int K = std::clamp(int(std::ceil((t1 - q.t) / (0.08 * fb))), 1, 14);
+			for (int k = 0; k < K; k++) {
+				const double f0 = double(k) / K, f1 = double(k + 1) / K, since = std::max(now - (q.t + (t1 - q.t) * 0.5 * (f0 + f1)), 0.0), a = since / fb;
+				if (a >= 1) continue;
+				const double rw = plume_radius(q.pl, dc.fire.p, since), hot = std::pow(1.0 - a, 1.2) * lit_k * (tail ? 1.0 - smooth01(0.2, 1.0, now - T.head_t) : 1.0);
+				for (int c = 0; c < 2; c++) {   // the core, the sleeve
+					Tube F{};
+					F.a = pa + (pb - pa) * f0; F.b = pa + (pb - pa) * f1;
+					F.s = BILLOW_S * (c == 0 ? 0.28 : 0.62) * rw * std::sqrt(std::max(1.0 - a, 0.02));   // (tapering to its tip)
+					const double G = dc.kill_fire_glow * (c == 0 ? 0.36 * hot * (1.0 - 0.4 * a) : 0.22 * hot);
+					F.em = glow_color(std::clamp(c == 0 ? 0.3 + 0.7 * a : 0.6 + 0.4 * a, 0.0, 1.0)) * (G / (1.7725 * F.s) * 1.6);
+					// (a flame hides what is behind it, as bright as it is: light alone, laid over a blue sky, came out pink)
+					F.rho = 0.55 * G / (1.7725 * F.s); F.col = V3(0.95, 0.46, 0.12) * (1.0 - 0.6 * a);
+					F.fire = true; F.lit = 0; F.nk = P.nz.b_nk;
+					F.lvl = std::log2(std::max(rw / r2, 0.02));
+					const double so = double(T.seed % 997) * 3.1 + 400.0 * c, st = 1.8 * F.nk;   // (tongues a little longer than they are wide; the vortices curl them)
+					const double ua = (q.pl.au + (au1 - q.pl.au) * f0) * st + so, ub = (q.pl.au + (au1 - q.pl.au) * f1) * st + so, base = 8192.0 * std::floor(ua / 8192.0);
+					F.no = V3(ua - base, ub - base, flick + 100.0 * c);
+					// it weaves and bulges as it streams back, more the farther behind (the core and the sleeve each its own way)
+					auto weave = [&](double u, double ag, double* fat) {
+						double g[4], g2[4], g3[4];
+						const double t3 = std::fmod(now * 0.9, 1024.0) + 31.0 * c;
+						gnoise_d(V3(u / 15.0 + 0.3, t3, 0.4), g); gnoise_d(V3(u / 15.0 + 40.3, t3, 7.4), g2); gnoise_d(V3(u / 11.0 + 80.3, t3 * 1.4, 3.4), g3);
+						if (fat) *fat = std::exp(1.1 * g3[0]);
+						return V3(g[0], 0.8 * (g[0] - g2[0]), g2[0]) * (0.75 * rw * smooth01(0.0, 0.35, ag));
+					};
+					double fat = 1.0;
+					const double ab = std::clamp((now - (q.t + (t1 - q.t) * f0)) / fb, 0.0, 1.0), ae = std::clamp((now - (q.t + (t1 - q.t) * f1)) / fb, 0.0, 1.0);
+					weave(0.5 * (ua + ub), a, &fat);
+					F.a = F.a + weave(ua, ab, nullptr); F.b = F.b + weave(ub, ae, nullptr);
+					F.s *= fat; F.em = F.em * (1.0 / fat); F.rho /= fat;
+					F.ja = F.jb = std::min(0.5 * len(F.b - F.a), F.s);
+					P.tubes.push_back(F);
+				}
+			}
+		}
+	}
+	if (!tongues && fire_s > 1e-3 && dc.kill_fire_glow > 0) {
 		const double rk = sample_r0(T, true, dc) * dc.kill_fire_r;
 		for (size_t i = ns; i-- > 0;) {
-			const TrailSample& q0 = T.s[i];
+			const TrailSample& q0 = Ts[i];
 			if (!q0.kill) break;
 			const double s0 = now - q0.t;
 			if (s0 > fire_s) break;
 			const bool tail = i + 1 >= ns;
 			const V3 pa = pos_of(q0);
 			V3 pb;
-			if (!tail) pb = pos_of(T.s[i + 1]);
+			if (!tail) pb = pos_of(Ts[i + 1]);
 			else if (head_live) pb = head_pos(T, now, dc);
 			else pb = pa;
-			for (int k = 0; k < dc.kill_fire_per; k++) {
-				const uint64_t h = trail_hash((q0.n * 8 + uint64_t(k)) * 0x9E3779B97F4A7C15ull ^ T.seed ^ 0x5bd1e995ull);
+			// (as many a second however far apart its samples lie: by the time this stretch took, the newest one's by what it will)
+			const double vs = std::max(len(q0.v), 1.0), took = tail ? std::min(T.emit_s, (T.seg_m > 0 ? T.seg_m : dc.max_seg_m) / vs) : Ts[i + 1].t - q0.t;
+			const int per = T.emit_s > 0 && by_physics(q0, dc) ? std::clamp(int(std::lround(dc.kill_fire_per * took / dc.emit_s)), 1, 16) : dc.kill_fire_per;
+			for (int k = 0; k < per; k++) {
+				const uint64_t h = trail_hash((q0.n * 16 + uint64_t(k)) * 0x9E3779B97F4A7C15ull ^ T.seed ^ 0x5bd1e995ull);
 				const uint64_t h2 = trail_hash(h ^ 0xA0761D6478BD642Full);
 				auto u = [&](int j) { return j < 6 ? ((h >> (j * 10)) & 0x3FF) / 1023.0 : ((h2 >> ((j - 6) * 10)) & 0x3FF) / 1023.0; };
-				const double f = (k + u(0)) / dc.kill_fire_per;
-				const double t_b = tail ? (head_live ? T.head_t : q0.t) : T.s[i + 1].t;   // (towards the newer end: younger)
+				const double f = (k + u(0)) / per;
+				const double t_b = tail ? (head_live ? T.head_t : q0.t) : Ts[i + 1].t;   // (towards the newer end: younger)
 				const double since = std::max(s0 - f * std::max(t_b - q0.t, 0.0), 0.0);
 				const double a = std::clamp(since / fire_s, 0.0, 1.0);
 				const double hot = std::clamp(1.0 - a / 0.8, 0.0, 1.0);
@@ -870,7 +1223,7 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 				// thinner the faster it goes (the project lead 2026-12-17: "faster wrecks get longer, thinner trails"): the
 				// gap is bridged by stretching along the path, not by swelling; slow, it is barely a trail (the flames
 				// engulf the airframe instead: burning_primitives)
-				const double gap = len(pb - pa) / dc.kill_fire_per;
+				const double gap = len(pb - pa) / per;
 				const double vq = len(q0.v - q0.wind);
 				const double r = rk * (0.6 + 0.8 * u(1)) * std::clamp(std::sqrt(100.0 / std::max(vq, 1.0)), 0.45, 1.4) * (0.7 + 1.1 * a);
 				double along = std::max(r * (1.3 + 0.5 * u(6)), 0.7 * gap * (0.8 + 0.4 * u(1)) * (0.7 + 1.1 * a));
@@ -923,16 +1276,15 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 	// (and once its motor is out, at the last smoke it laid: the trail tails off there too - burnt out, it ended in the same
 	// full-width block, a solid tip far away)
 	if (T.missile && (head_live || (!T.s.empty() && !T.burst_end))) {
-		const Json& ht = cfg["damage_smoke"]["head_taper"];
-		const bool on = ht.type == Json::Obj && (ht["enabled"].type == Json::Null || ht["enabled"].b);
-		double L = std::max(0.1, ht["length_radii"].d(10.0) * sample_r0(T, false, dc));
+		const bool on = look->taper_on;
+		double L = std::max(0.1, look->taper_len * sample_r0(T, false, dc));
 		// and at least min_px on the screen (the project lead 2026-12-18: "at a distance, the trail looks like a solid square
 		// tip where the missile actually is" - 20 m of taper is under a pixel there, so the trail ended at full strength)
-		const V3 end_p = head_live ? head_pos(T, now, dc) : pos_of(T.s.back());
-		if (ts.px > 0 && ht["min_px"].d(0) > 0) L = std::max(L, ht["min_px"].d(0) * ts.px * std::max(len(end_p - ts.cam), 1.0));
-		const double tip = std::clamp(ht["tip_r"].d(0.25), 0.02, 1.0);
-		const int K = std::clamp(int(ht["pieces"].d(6)), 1, 24);
-		if (on) {
+		const V3 end_p = head_live ? head_pos(T, now, dc) : pos_of(Ts[Ts.n - 1]);
+		if (ts.px > 0 && look->taper_min_px > 0) L = std::max(L, look->taper_min_px * ts.px * std::max(len(end_p - ts.cam), 1.0));
+		const double tip = look->taper_tip;
+		const int K = look->taper_k;
+		if (on && !(phys && head_live)) {   // (by its physics it starts thin, narrow and unseen in the flame)
 			const V3 N = end_p;
 			auto fr = [&](double u) { u = std::clamp(u, 0.0, 1.0); return tip + (1.0 - tip) * std::sqrt(std::max(0.0, 1.0 - (1.0 - u) * (1.0 - u))); };
 			auto fd = [&](double u) { u = std::clamp(u, 0.0, 1.0); return u * u * (3.0 - 2.0 * u); };
@@ -947,6 +1299,8 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 					Tube p = t;
 					p.a = t.a + (t.b - t.a) * (double(q) / k);
 					p.b = t.a + (t.b - t.a) * (double(q + 1) / k);
+					if (t.air || t.soot) p.no = t.no + (p.a - t.a);   // (each piece its own place in the texture)
+					else if (t.nk > 0) { p.no.x = t.no.x + (t.no.y - t.no.x) * q / k; p.no.y = t.no.x + (t.no.y - t.no.x) * (q + 1) / k; }
 					const double u = len((p.a + p.b) * 0.5 - N) / L;
 					p.s = t.s * fr(u);
 					p.rho = t.rho * fd(u);
@@ -964,9 +1318,12 @@ inline Prims trail_primitives(const LiveTrail& T, double now, const Json& cfg, d
 }
 
 // a box round everything the trail draws now (for skipping it when off screen)
+// (kept for a moment: every sample's place solved every frame for this alone was a quarter of our time, and all of it with
+// nothing on the screen. The older samples' box covers the next keep_s: it is taken now and at the end of that time, as each
+// moves and spreads one way between; the newest samples and the head every frame)
 inline void trail_bounds(const LiveTrail& T, double now, const Json& cfg, V3& lo, V3& hi)
 {
-	const DamageCfg dc(cfg);
+	const CfgRef<DamageCfg> dc_(cfg); const DamageCfg& dc = *dc_;
 	lo = V3(1e30, 1e30, 1e30); hi = V3(-1e30, -1e30, -1e30);
 	auto add = [&](const V3& p, double r) {
 		lo = V3(std::min(lo.x, p.x - r), std::min(lo.y, p.y - r), std::min(lo.z, p.z - r));
@@ -974,7 +1331,30 @@ inline void trail_bounds(const LiveTrail& T, double now, const Json& cfg, V3& lo
 	};
 	// (the lumps: up to exp(lump_size x 1.3) wider, growing up to 2^(lump_grow x 1.3) as fast, pushed lump_side radii aside)
 	const double lump_k = std::exp(dc.lump_size * 1.3) * std::exp2(dc.lump_grow * 1.3) * (1.0 + dc.lump_side * 1.3);
-	for (auto& q : T.s) add(trail_pos(q, now, dc), 3.0 * dc.puff_hi * std::max(dc.kill_puff_x, dc.puff_grow_old) * trail_radius(sample_r0(T, q.kill, dc), now - q.t, dc, sample_grow(T, q.kill, dc), q.kill) * (q.kill ? 1.0 : lump_k) + 1.0);
+	const double km = 1.0 + 2.0 * dc.plume.eddy, kf = BILLOW_S * 3.0 * std::exp(2.0 * dc.fire.p.eddy_swell) + 2.0 * dc.fire.p.eddy;
+	auto add_sample = [&](const TrailSample& q, double at) {
+		if (!by_physics(q, dc)) { add(trail_pos(q, at, dc), 3.0 * dc.puff_hi * std::max(dc.kill_puff_x, dc.puff_grow_old) * trail_radius(sample_r0(T, q.kill, dc), at - q.t, dc, sample_grow(T, q.kill, dc), q.kill) * (q.kill ? 1.0 : lump_k) + 1.0); return; }
+		PlumeNow n;
+		const V3 p = trail_pos(q, at, dc, &n);
+		if (q.kill) { add(p, kf * n.r + 1.0); return; }
+		const double wh = std::min(q.whirl, 8.0), r = n.r * (1.0 + 0.09 * wh) + 0.35 * len(q.blown);   // (wider by the blast from above too: rad_of)
+		add(p, (3.0 * BILLOW_S * std::exp(1.2 * dc.plume.eddy_swell * (1.0 + 0.32 * wh)) + km * (1.0 + 0.15 * wh)) * r + 1.0);
+	};
+	const size_t ns = T.s.size();
+	LiveTrail::Box& K = T.box;
+	if (ns > 24) {
+		// (a burning motor's blast moves the smoke under it: looked at often, with room for what it can do meanwhile)
+		const bool blast = T.missile && dc.plume.blast_m > 0 && now - T.head_t < 0.5;
+		if (!(now >= K.t0 && now <= K.t1) || K.n1 < T.s.front().n || blast != K.blast) {
+			const double keep_s = blast ? 0.1 : 0.5;
+			K.t0 = now; K.t1 = now + keep_s; K.blast = blast; K.n1 = T.s[ns - 9].n;
+			for (size_t i = 0; i + 8 < ns; i++) { add_sample(T.s[i], K.t0); add_sample(T.s[i], K.t1); }
+			const double room = blast ? 20.0 : 1.0;
+			K.lo = lo - V3(room, room, room); K.hi = hi + V3(room, room, room);
+		}
+		lo = K.lo; hi = K.hi;
+		for (size_t i = size_t(K.n1 - T.s.front().n) + 1; i < ns; i++) add_sample(T.s[i], now);
+	} else for (auto& q : T.s) add_sample(q, now);
 	if (T.head_t > -1e8) add(head_pos(T, now, dc), T.size * (T.head_kill ? 0.5 * dc.kill_r : 1.0) * dc.flame_hi + 2.0);
 	if (lo.x > hi.x) lo = hi = T.origin;
 }

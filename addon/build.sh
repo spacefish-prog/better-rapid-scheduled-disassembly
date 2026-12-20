@@ -14,6 +14,12 @@ clang++ -std=c++20 -O1 -Wall -Wextra -o build/test_math tests/test_math.cpp
 ./build/test_math
 clang++ -std=c++20 -O2 -Wall -Wextra -o build/test_wake tests/test_wake.cpp
 ./build/test_wake ..
+clang++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -o build/test_plume tests/test_plume.cpp
+./build/test_plume ..
+# the shader's trail surface against its CPU copy: its own text, HLSL's marks taken out
+sed -n '/^float3 gnoise_grad/,/^float tube_erosion/p' shaders/impacts.hlsl | sed '$d' | sed -E 's/\[(branch|loop|unroll|flatten)\]//g; s/\bout float /float\& /g' > build/surface.inc
+clang++ -std=c++20 -O2 -w -o build/test_shader tests/test_shader.cpp
+./build/test_shader
 clang++ -std=c++20 -O2 -Wall -Wextra -o build/test_impacts tests/test_impacts.cpp
 ./build/test_impacts ..
 clang++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -o build/test_trail_occlusion tests/test_trail_occlusion.cpp

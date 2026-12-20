@@ -492,6 +492,52 @@ int main(int argc, char** argv)
 	// areas and too gray in others")
 	CHECK(lmax > 1.3 * lmin, "no self-shadowing (%.3f..%.3f)", lmin, lmax);
 	CHECK(primitives(R73, R73.life_max + 1, cfg).blobs.empty(), "nothing must be drawn after life_max");
+	{   // the pixel floor widens only the directions thinner than it (the project lead 2026-12-19: a burning wreck 64 km off
+		// drawn as "a massive dancing red and orange shape": a thin flame's length was scaled with its width)
+		const V3 u = norm(V3(1, 0.4, 0.2)), e1 = norm(cross(u, V3(0, 1, 0))), e2 = cross(u, e1);
+		const V3 ax[3] = {e1, e2, u};
+		const double px = 0.00098, d = 64418.0, floor_m = 0.8 * px * d;
+		auto sig = [](const Blob& b, const V3& v) { double q = 0; const double w[3] = {v.x, v.y, v.z}; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) q += w[i] * b.M[i][j] * w[j]; return 1.0 / std::sqrt(q); };
+		auto run = [&](const V3& s, double dist) { Prims P; Blob b{}; b.c = V3(0, 0, dist); make_M(ax, s, b.M); b.rho = 1; b.em = V3(1, 1, 1); P.blobs.push_back(b); footprint(P, V3(0, 0, 0), px, 0.8); return P.blobs[0]; };
+		const Blob far = run(V3(0.5, 0.5, 6), d), mid = run(V3(0.5, 0.5, 6), 2000.0), ball = run(V3(2, 2, 2), d), near_b = run(V3(0.5, 0.5, 6), 200.0);
+		std::printf("pixel floor: a 0.5 x 6 m flame at 64 km %.1f x %.1f m (floor %.1f), at 2 km %.2f x %.2f m\n", sig(far, e1), sig(far, u), floor_m, sig(mid, e1), sig(mid, u));
+		CHECK(std::fabs(sig(far, u) - floor_m) < 0.01 && std::fabs(sig(far, e1) - floor_m) < 0.01, "a far flame is a dot of the floor's size");
+		CHECK(std::fabs(sig(mid, u) - 6.0) < 1e-6 && std::fabs(sig(mid, e1) - 0.8 * px * 2000.0) < 1e-6, "only its thin directions are widened");
+		CHECK(std::fabs(sig(ball, u) - floor_m) < 0.01 && std::fabs(ball.em.x - std::pow(2.0 / floor_m, 2)) < 1e-6, "a round puff: its glow through the middle by the square root of its area");
+		CHECK(near_b.em.x == 1.0 && std::fabs(sig(near_b, u) - 6.0) < 1e-9, "nothing widened near");
+	}
+	{   // a burst blots out as much of the world near as far (the project lead 2026-12-20: "explosions and trails at a distance
+		// are scaled too large ... giant black blobs"; 700 m2 at 1 km was 40 000 m2 at 80): the integral of its opacity over
+		// the picture, in m2, with the pixel floor and the level of detail of its distance
+		const double px = 2.0 * std::tan(29.35 * 0.017453292519943295) / 1080;
+		auto area_at = [&](const char* w, double kg, double v, double age, double D) {
+			ShotIn in; in.weapon = w; in.kg = kg; in.seed = 7; in.pos = V3(0, 6000, 0); in.vel = V3(v, 0, 0);
+			Shot S = simulate(in, cfg);
+			V3 lo, hi; shot_bounds(S, age, lo, hi);
+			const double rad = 0.5 * len(hi - lo);
+			S.view_lod = std::clamp(rad / D / px / cfg["view_lod"]["full_px"].d(120), cfg["view_lod"]["min"].d(0.02), 1.0);
+			Prims P = primitives(S, age, cfg);
+			V3 c; double ww = 0; for (auto& b : P.blobs) { c = c + b.c * b.rho; ww += b.rho; } c = c * (1.0 / ww);
+			const V3 cam = c + V3(0, 0, -D);
+			footprint(P, cam, px, cfg["min_pixel_footprint"].d(0.8), cfg["tube_filter_px"].d(0));
+			const double half = std::min(0.6 * rad, 250.0) + 8 * px * D, step = std::max(half / 40, 0.5 * px * D) / D;
+			const int R = int(half / D / step) + 1;
+			double A = 0;
+			for (int y = -R; y <= R; y++) for (int x = -R; x <= R; x++) {
+				const V3 d = norm(V3(x * step, y * step, 1));
+				double tau = 0;
+				for (auto& b : P.blobs) tau += b.rho * blob_integral(V3(), d, b.c - cam, b.M, 1e7);
+				for (auto& t : P.tubes) tau += t.rho * tube_integral(V3(), d, t.a - cam, t.b - cam, t.s, 1e7, nullptr, t.ja, t.jb);
+				A += (1 - std::exp(-tau)) * std::pow(step * D, 2);
+			}
+			return A;
+		};
+		for (double D : {20000.0, 80000.0}) {
+			const double a0 = area_at("AIM_120C", 20, 900, 8, 1500), a1 = area_at("AIM_120C", 20, 900, 8, D), s0 = area_at("SA5B55", 133, 1200, 8, 1500), s1 = area_at("SA5B55", 133, 1200, 8, D);
+			std::printf("distance scaling: AIM-120 burst %.0f m2 at 1.5 km, %.0f at %.0f km; SA-10 %.0f, %.0f\n", a0, a1, D / 1000, s0, s1);
+			CHECK(a1 < 1.6 * a0 && a1 > 0.6 * a0 && s1 < 2.5 * s0 && s1 > 0.6 * s0, "a burst covers a different area at %.0f km", D / 1000);
+		}
+	}
 	{   // haze: nothing at 100 m, a lot at 20 km along the ground, less from high up; far smoke goes towards the haze
 		Haze h; h.on = true; h.measured = true; h.exposure = 1.0;
 		h.bR = V3(5.8e-6, 13.5e-6, 28e-6); h.bMe = V3(12.5e-6, 12.5e-6, 12.5e-6); h.HR = 8000; h.HM = 1600;

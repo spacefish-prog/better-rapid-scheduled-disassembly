@@ -35,14 +35,16 @@ install)
   run "dir \"$BIN\\mfx_loader.addon64\" \"$BIN\\missile_fx\""
   ;;
 core)
-  put shaders/impacts.hlsl "$BINF/missile_fx/impacts.hlsl"
+  put shaders/impacts.hlsl "$BINF/missile_fx/impacts.hlsl.new"   # (swapped in whole: DCS reads it as soon as it changes)
+  run "move /Y \"$BIN\\missile_fx\\impacts.hlsl.new\" \"$BIN\\missile_fx\\impacts.hlsl\""
   put ../config/impacts.json "$BINF/missile_fx/impacts.json"
   put ../config/impacts_classic.json "$BINF/missile_fx/impacts_classic.json"
   put build/mfx_core.dll "$BINF/missile_fx/mfx_core.dll.new"
   run "move /Y \"$BIN\\missile_fx\\mfx_core.dll.new\" \"$BIN\\missile_fx\\mfx_core.dll\""
   ;;
 impacts)
-  put shaders/impacts.hlsl "$BINF/missile_fx/impacts.hlsl"
+  put shaders/impacts.hlsl "$BINF/missile_fx/impacts.hlsl.new"   # (swapped in whole: DCS reads it as soon as it changes)
+  run "move /Y \"$BIN\\missile_fx\\impacts.hlsl.new\" \"$BIN\\missile_fx\\impacts.hlsl\""
   put ../config/impacts.json "$BINF/missile_fx/impacts.json"
   put ../config/impacts_classic.json "$BINF/missile_fx/impacts_classic.json"
   ;;

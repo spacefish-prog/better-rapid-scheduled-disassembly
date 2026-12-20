@@ -4,6 +4,7 @@
 // logged and the previous shader keeps running.
 #pragma once
 #include "impacts_bin.hpp"
+#include "shader_store.hpp"
 
 #include <windows.h>
 #include <d3d11_1.h>
@@ -37,20 +38,17 @@ public:
 		rel(bb_rtv_); bb_tex_ = nullptr;
 		for (auto& q : q_) { rel(q.disj); rel(q.a); rel(q.b); q.pending = false; }
 		dev_ = nullptr;
-		shader_time_ = {};
+		shader_version_ = 0;
 	}
 
-	// (re)compiles when the file changed; returns true when a shader is available
+	// takes the compiled shaders as they come (shader_store.hpp: on its own thread); true when there is one to draw with
 	bool ensure(ID3D11Device* dev, const std::wstring& hlsl_path, const LogFn& log)
 	{
 		if (dev != dev_) { release(); dev_ = dev; }
 		if (!dev_) return false;
-		WIN32_FILE_ATTRIBUTE_DATA fa;
-		if (GetFileAttributesExW(hlsl_path.c_str(), GetFileExInfoStandard, &fa) &&
-		    std::memcmp(&fa.ftLastWriteTime, &shader_time_, sizeof shader_time_) != 0) {
-			shader_time_ = fa.ftLastWriteTime;
-			compile(hlsl_path, log);
-		}
+		ShaderStore& st = shader_store();
+		st.poll(hlsl_path, log);
+		if (st.ready && st.version != shader_version_) { shader_version_ = st.version; if (!make_shaders(*st.ready, log)) st.bad(log); }
 		if (!state_) {
 			ID3D11Device1* d1 = nullptr;
 			if (SUCCEEDED(dev_->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void**>(&d1)))) {
@@ -155,7 +153,11 @@ public:
 			f.lift[0] = float(B.nz.lift_top); f.lift[1] = 0.0f; f.lift[2] = scene_light_mip; f.lift[3] = float(B.nz.glow_through);   // (lift.y: scene light, set below once its copy is made)
 			f.noise6[0] = float(B.nz.c_detail); f.noise6[1] = float(B.nz.c_edge); f.noise6[2] = float(B.nz.c_wisp); f.noise6[3] = float(B.nz.c_sharp);
 			f.lift[1] = scene_light > 0 && light_ok_for(bb) ? scene_light : 0.0f;
-			f.order[0] = float(B.order_lo); f.order[1] = float(B.order_k); f.order[2] = B.order_k > 0 ? 1.0f : 0.0f; f.order[3] = 0.0f;
+			f.order[0] = float(B.order_lo); f.order[1] = float(B.order_k); f.order[2] = B.order_k > 0 ? 1.0f : 0.0f; f.order[3] = float(B.nz.b_nk);
+			f.surf[0] = float(B.nz.b_carve); f.surf[1] = float(B.nz.b_hollow); f.surf[2] = float(B.nz.b_shade); f.surf[3] = float(B.nz.b_crease);
+			f.surf2[0] = float(B.nz.s_carve); f.surf2[1] = float(B.nz.s_strands); f.surf2[2] = float(B.nz.s_shade); f.surf2[3] = float(B.nz.s_crease);
+			f.surf3[0] = float(B.nz.s_fine); f.surf3[1] = float(B.nz.s_old); f.surf3[2] = float(B.nz.s_fire); f.surf3[3] = float(B.nz.b_fine);
+			f.surf4[0] = float(B.nz.s_spin); f.surf4[1] = float(B.nz.s_gone); f.surf4[2] = float(B.nz.s_fspin); f.surf4[3] = 0.0f;
 			f.camPos[0] = float(cv.pos.x); f.camPos[1] = float(cv.pos.y); f.camPos[2] = float(cv.pos.z); f.camPos[3] = dcs_ctx ? 1.0f : 0.0f;
 			D3D11_MAPPED_SUBRESOURCE m;
 			if (FAILED(ctx->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) ok = false;
@@ -647,7 +649,7 @@ private:
 	bool depth_ms_ = false;
 	ID3D11Texture2D* bb_tex_ = nullptr;
 	ID3D11RenderTargetView* bb_rtv_ = nullptr;
-	FILETIME shader_time_{};
+	uint64_t shader_version_ = 0;   // the ShaderStore's set this device has
 	struct Q { ID3D11Query *disj = nullptr, *a = nullptr, *b = nullptr; bool pending = false; };
 	Q q_[4];
 	int q_i_ = 0;
@@ -681,87 +683,36 @@ private:
 		q_i_ = (q_i_ + 1) % 4;
 	}
 
-	void compile(const std::wstring& path, const LogFn& log)
+	// the compiled shaders into this device (ShaderStore's, the same for both renderers); a failed one keeps the one before it
+	bool make_shaders(const ShaderSet& S, const LogFn& log)
 	{
-		HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
-		auto compile_fn = dc ? reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(dc, "D3DCompile"))) : nullptr;
-		if (!compile_fn) { log("impacts: D3DCompile unavailable"); return; }
-		FILE* f = _wfopen(path.c_str(), L"rb");
-		if (!f) { log("impacts: shader file not found"); return; }
-		std::string src;
-		char buf[4096];
-		size_t n;
-		while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) src.append(buf, n);
-		std::fclose(f);
-		auto one = [&](const char* entry, const char* target, bool ms, ID3DBlob** out) {
-			const D3D_SHADER_MACRO defs[] = {{"DEPTH_MS", "1"}, {nullptr, nullptr}};
-			ID3DBlob* err = nullptr;
-			HRESULT hr = compile_fn(src.data(), src.size(), "impacts.hlsl", ms ? defs : nullptr, nullptr, entry, target,
-			                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &err);
-			if (FAILED(hr)) {
-				std::string m = "impacts: shader compile FAILED (keeping the previous shader): ";
-				if (err) m.append(static_cast<const char*>(err->GetBufferPointer()), std::min<size_t>(err->GetBufferSize(), 600));
-				log(m.c_str());
-			}
-			if (err) err->Release();
-			return SUCCEEDED(hr);
+		auto ps = [&](int k) {
+			ID3D11PixelShader* a = nullptr;
+			if (S.code[k].empty() || FAILED(dev_->CreatePixelShader(S.code[k].data(), S.code[k].size(), nullptr, &a))) return static_cast<ID3D11PixelShader*>(nullptr);
+			return a;
 		};
-		ID3DBlob *bv = nullptr, *bm = nullptr, *bs = nullptr, *bdm = nullptr, *bds = nullptr;
-		if (one("ps_depth", "ps_5_0", true, &bdm) && one("ps_depth", "ps_5_0", false, &bds)) {
-			ID3D11PixelShader *a = nullptr, *b = nullptr;
-			if (SUCCEEDED(dev_->CreatePixelShader(bdm->GetBufferPointer(), bdm->GetBufferSize(), nullptr, &a)) &&
-			    SUCCEEDED(dev_->CreatePixelShader(bds->GetBufferPointer(), bds->GetBufferSize(), nullptr, &b))) {
-				rel(ps_dms_); rel(ps_dss_); ps_dms_ = a; ps_dss_ = b;
-			} else { rel(a); rel(b); }
-		}
-		rel(bdm); rel(bds);
-		ID3DBlob *bhm = nullptr, *bhs = nullptr, *bhp = nullptr;
-		if (one("ps_heal_gather", "ps_5_0", true, &bhm) && one("ps_heal_gather", "ps_5_0", false, &bhs) && one("ps_heal_put", "ps_5_0", false, &bhp)) {
-			ID3D11PixelShader *a = nullptr, *b = nullptr, *c = nullptr;
-			if (SUCCEEDED(dev_->CreatePixelShader(bhm->GetBufferPointer(), bhm->GetBufferSize(), nullptr, &a)) &&
-			    SUCCEEDED(dev_->CreatePixelShader(bhs->GetBufferPointer(), bhs->GetBufferSize(), nullptr, &b)) &&
-			    SUCCEEDED(dev_->CreatePixelShader(bhp->GetBufferPointer(), bhp->GetBufferSize(), nullptr, &c))) {
-				rel(ps_hgm_); rel(ps_hgs_); rel(ps_hput_); ps_hgm_ = a; ps_hgs_ = b; ps_hput_ = c;
-			} else { rel(a); rel(b); rel(c); }
-		}
-		rel(bhm); rel(bhs); rel(bhp);
-		ID3DBlob *bum = nullptr, *bus = nullptr;
-		if (one("ps_up", "ps_5_0", true, &bum) && one("ps_up", "ps_5_0", false, &bus)) {
-			ID3D11PixelShader *a = nullptr, *b = nullptr;
-			if (SUCCEEDED(dev_->CreatePixelShader(bum->GetBufferPointer(), bum->GetBufferSize(), nullptr, &a)) &&
-			    SUCCEEDED(dev_->CreatePixelShader(bus->GetBufferPointer(), bus->GetBufferSize(), nullptr, &b))) {
-				rel(ps_upm_); rel(ps_ups_); ps_upm_ = a; ps_ups_ = b;
-			} else { rel(a); rel(b); }
-		}
-		rel(bum); rel(bus);
+		auto put = [&](std::initializer_list<std::pair<ID3D11PixelShader**, int>> L) {   // (all of them, or none)
+			std::vector<ID3D11PixelShader*> v;
+			bool ok = true;
+			for (auto& [to, k] : L) { v.push_back(ps(k)); ok = ok && v.back(); }
+			size_t n = 0;
+			for (auto& [to, k] : L) { if (ok) { rel(*to); *to = v[n]; } else rel(v[n]); n++; }
+			return ok;
+		};
+		put({{&ps_dms_, SH_DEPTH_MS}, {&ps_dss_, SH_DEPTH}});
+		put({{&ps_hgm_, SH_HEAL_GATHER_MS}, {&ps_hgs_, SH_HEAL_GATHER}, {&ps_hput_, SH_HEAL_PUT}});
+		put({{&ps_upm_, SH_UP_MS}, {&ps_ups_, SH_UP}});
 		if (!cb_up_) { D3D11_BUFFER_DESC cbd{16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0}; dev_->CreateBuffer(&cbd, nullptr, &cb_up_); }
-		ID3DBlob* bg = nullptr;
-		if (one("ps_cloud_glow", "ps_5_0", false, &bg)) {   // (on its own: a failure leaves the rest running, without the glow)
-			ID3D11PixelShader* a = nullptr;
-			if (SUCCEEDED(dev_->CreatePixelShader(bg->GetBufferPointer(), bg->GetBufferSize(), nullptr, &a))) { rel(ps_glow_); ps_glow_ = a; }
+		put({{&ps_glow_, SH_GLOW}});   // (on its own: a failure leaves the rest running, without the glow)
+		put({{&ps_probe_, SH_PROBE}});
+		ID3D11VertexShader* v = nullptr;
+		if (!S.code[SH_VS].empty() && SUCCEEDED(dev_->CreateVertexShader(S.code[SH_VS].data(), S.code[SH_VS].size(), nullptr, &v)) && put({{&ps_ms_, SH_MAIN_MS}, {&ps_ss_, SH_MAIN}})) {
+			rel(vs_); vs_ = v;
+			return true;
 		}
-		rel(bg);
-		ID3DBlob* bp = nullptr;
-		if (one("ps_probe", "ps_5_0", false, &bp)) {
-			ID3D11PixelShader* a = nullptr;
-			if (SUCCEEDED(dev_->CreatePixelShader(bp->GetBufferPointer(), bp->GetBufferSize(), nullptr, &a))) { rel(ps_probe_); ps_probe_ = a; }
-		}
-		rel(bp);
-		if (one("vs_main", "vs_5_0", false, &bv) && one("ps_main", "ps_5_0", true, &bm) && one("ps_main", "ps_5_0", false, &bs)) {
-			ID3D11VertexShader* v = nullptr;
-			ID3D11PixelShader *pm = nullptr, *pss = nullptr;
-			if (SUCCEEDED(dev_->CreateVertexShader(bv->GetBufferPointer(), bv->GetBufferSize(), nullptr, &v)) &&
-			    SUCCEEDED(dev_->CreatePixelShader(bm->GetBufferPointer(), bm->GetBufferSize(), nullptr, &pm)) &&
-			    SUCCEEDED(dev_->CreatePixelShader(bs->GetBufferPointer(), bs->GetBufferSize(), nullptr, &pss))) {
-				rel(vs_); rel(ps_ms_); rel(ps_ss_);
-				vs_ = v; ps_ms_ = pm; ps_ss_ = pss;
-				log("impacts: shader compiled");
-			} else {
-				rel(v); rel(pm); rel(pss);
-				log("impacts: shader object creation failed (keeping the previous shader)");
-			}
-		}
-		rel(bv); rel(bm); rel(bs);
+		rel(v);
+		log("impacts: shader object creation failed (keeping the previous shader)");
+		return false;
 	}
 
 	bool upload(ID3D11DeviceContext* ctx, int i, const void* data, size_t count, size_t stride)

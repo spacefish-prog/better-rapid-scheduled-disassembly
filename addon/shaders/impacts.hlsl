@@ -22,8 +22,12 @@ cbuffer Frame : register(b0)
 	float4 noise5;    // x sharp, y wisp, z wisp_freq, w roll
 	float4 lift;      // x: the relief's lift rolls off towards max(x, the smoke's own colour); 0 = no limit; y: scene light strength (0 = off), z: its blur (mip)
 	float4 noise6;    // a burning wreck's billows (seed >= 4096, impacts_sim.hpp CRISP_SEED): x detail, y edge, z wisp, w sharp
-	float4 order;     // smoke in depth order (impacts_sim.hpp DepthBins): x log(distance) of the first bin, y bins per unit of it, z on
+	float4 order;     // smoke in depth order (impacts_sim.hpp DepthBins): x log(distance) of the first bin, y bins per unit of it, z on; w: a missile trail's surface, noise units per radius
 	float4 camPos;    // xyz: the camera's world position the shapes were placed from (m); w: 1 = correct it by DCS's own (DcsContext)
+	float4 surf;      // a missile trail's surface (tube_billow): x carve, y hollow, z shade, w crease
+	float4 surf2;     // a burning wreck's: x carve, y strands, z shade, w crease
+	float4 surf3;     // x its finer detail, y strands once spread out, z its flames' strands, w a missile trail's finer detail
+	float4 surf4;     // x its vortices' winding once spread out (rad), y what the air mixes away of it, z the flames' vortices
 };
 // DCS's own per-pass constants (its context buffer, pixel-shader slot 7 in its passes): gOrigin (float4 97) + gCameraPos
 // (float4 98) = this pass's camera in the world, exactly, this frame. Bound for the targeting pod's picture (the project
@@ -318,8 +322,152 @@ float4 trail_noise(float3 p, float tpp)
 	}
 	return float4(saturate(0.5 + 0.9 * n), clamp(0.9 * 4.0 * d, -1.0, 1.0));
 }
-float tube_erosion(float3 rel, float q, float4 tn, out float relief, float t, float3 ab, float s)
+// a missile trail's surface: impacts_sim.hpp tube_billow, line for line - keep them identical (lit: its share of the sun)
+#define BILLOW_N 0.6
+#define BILLOW_S 1.25
+#define BILLOW_STEPS 4
+#define SOOT_TEX 0.48
+#define SOOT_TEX_SD 0.131
+#define SOOT_SD 0.111
+struct Billow { float3 ax, e1, e2, Lg; float x0, x1, L, s, tpm, pix, w, m, b, bn, k0, thick, lit, ks; float3 no; float spin, gone; bool soot, fire, air_f; };
+// impacts_sim.hpp vortex / vortices, line for line
+float3 vortex(float3 c, float cell, float shift, float S)
 {
+	const float3 u = (c + float3(shift, 1.7 * shift, 0.6 * shift)) / cell, i = floor(u);
+	const int3 j = int3(i);
+	uint h = (uint(j.x) * 73856093u) ^ (uint(j.y) * 19349663u) ^ (uint(j.z) * 83492791u);
+	h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+	const float hx = float(h & 255u) / 255.0, hy = float((h >> 8) & 255u) / 255.0, hz = float((h >> 16) & 255u) / 255.0, hs = float(h >> 24) / 255.0;
+	const float3 d = u - i - float3(0.43 + 0.14 * hx, 0.43 + 0.14 * hy, 0.43 + 0.14 * hz);
+	const float k = 1.0 - dot(d, d) / (0.43 * 0.43);
+	if (k <= 0) return c;
+	float3 ax = float3(hy - 0.5, hz - 0.5, hx - 0.5);
+	ax = ax / sqrt(dot(ax, ax) + 1e-4);
+	const float th = S * (hs - 0.5 < 0 ? -1.0 : 1.0) * (0.15 + 1.6 * abs(2.0 * hs - 1.0)) * k * k, cs = cos(th), sn = sin(th);
+	return c + (d * cs + cross(ax, d) * sn + ax * (dot(ax, d) * (1.0 - cs)) - d) * cell;
+}
+float3 vortices(float3 c, float S) { return S <= 0 ? c : vortex(vortex(vortex(c, 17.0, 5.0, 0.7 * S), 11.0, 60.0, S), 7.0, 23.0, 1.2 * S); }
+// at a place in it (p: from the axis, a: along it): the share of the smoke there, and its light
+float billow_at(Billow B, float3 p, float a, float qk, out float light)
+{
+	float n = BILLOW_N, dn = 0, var = SOOT_SD * SOOT_SD * B.w * B.w;
+	float3 gw = 0;
+	[branch] if (B.w > 0)
+	{
+		const float3 air = (B.no + B.ax * a + p) * (order.w * exp2(-B.m));
+		const float x = B.x0 + (B.x1 - B.x0) * clamp(a, -0.5 * B.L, 1.5 * B.L) / B.L, y = dot(p, B.e1) * B.tpm, z = dot(p, B.e2) * B.tpm, pu = B.pix * B.tpm * 2.5;
+		float3 c0 = float3(x * B.k0, y + (B.fire ? B.no.z : 0.0), z), c1 = float3(x * 0.5 * B.k0, c0.y, z);
+		if (B.air_f) { c0 = air; c1 = air * 0.5; }
+		const float3 u0 = c0, u1 = c1;
+		[branch] if (B.spin > 0) { c0 = vortices(c0, B.spin); if (B.b > 0.01) c1 = vortices(c1, B.spin); }
+		float4 f0 = trail_noise(c0 + float3(37.0 * B.m, 11.0, 37.0), pu), f1 = float4(0.5, 0, 0, 0);
+		[branch] if (B.b > 0.01) f1 = trail_noise(c1 + float3(37.0 * (B.m + 1.0), 11.0, 37.0), pu);
+		float n0 = 0.5 + ((f0.x - 0.5) * (1.0 - B.b) + (f1.x - 0.5) * B.b) * B.bn;
+		n = BILLOW_N + (n0 - BILLOW_N) * B.w; dn = (n0 - 0.5) * B.w;
+		float3 g3 = lerp(f0.yzw, f1.yzw, B.b), fi = 0;
+		const float fine_k = B.soot ? surf3.x : surf3.w;
+		[branch] if (fine_k > 0)   // its finer detail
+		{
+			const float3 dr = float3(g3.y * 11.0, -g3.x * 11.0 + g3.z * 7.0, -g3.y * 11.0);
+			[unroll] for (int o = 0; o < 2; o++)
+			{
+				const float F = o == 0 ? 2.9 : 8.3, wt = fine_k * (o == 0 ? (B.soot ? -0.24 : 0.24) : 0.16), tpx = B.pix * B.tpm * F;
+				const float fade = tpx > 0 ? saturate(16.0 / tpx / 3.0 - 0.5) : 1.0;
+				[branch] if (fade > 0)
+				{
+					const float lod = tpx > 0 ? max(0.0, log2(tpx) + 1.0) : 0.0;
+					const float3 off = float3(5.0, 23.0, 41.0) * float(o + 1);
+					float4 a4 = noise_at((u0 + (c0 - u0) * 0.25 + float3(19.0 * B.m, 0, 0) + dr * 0.5) * F + off, lod);
+					[branch] if (B.b > 0.01) a4 = lerp(a4, noise_at((u1 + (c1 - u1) * 0.25 + float3(19.0 * (B.m + 1.0), 0, 0) + dr * 0.5) * F + off, lod), B.b);
+					const float df = (a4.x - SOOT_TEX) * B.bn * 2.0 * wt * fade * B.w;
+					n += df; dn += df; var += 4.0 * SOOT_TEX_SD * SOOT_TEX_SD * wt * wt * fade * fade * B.w * B.w;
+					fi += a4.yzw * (2.2 * wt * fade);
+				}
+			}
+		}
+		g3 = g3 * B.bn + fi;
+		if (B.air_f) gw = g3 * B.w; else gw = (B.ax * g3.x + B.e1 * g3.y + B.e2 * g3.z) * B.w;
+	}
+	float3 N = p / max(length(p), 0.6 * B.s) - gw * (B.soot ? 2.0 : 1.2);
+	N /= max(length(N), 1.0);
+	light = clamp((1.0 + B.thick * surf.z * (0.6 + 0.4 * B.lit) * (dot(N, B.Lg) - 0.45 * B.lit)) * (1.0 + B.thick * surf.w * (n - 0.5 - 0.2 * B.lit) * 1.5), 0.3, 1.5);
+	[branch] if (B.soot)
+	{
+		light = clamp((1.0 + B.thick * surf2.z * (dot(N, B.Lg) - 0.45 * B.lit)) * (1.0 + (0.3 + 0.7 * B.thick) * surf2.w * (n - 0.6) * 2.0), 0.3, 1.8);
+		const float gs = max(1.0 - surf2.x * (1.0 - saturate(n)), 0.1);
+		return max(exp(clamp(2.0 * B.ks * dn - 2.0 * B.ks * B.ks * var - min(qk * (1.0 / (gs * gs) - 1.0), 60.0), -60.0, 3.0)) - B.gone, 0.0);
+	}
+	float g = 1.0 - surf.x * (1.0 - n);
+	return exp(-min(qk * (1.0 / (g * g) - 1.0), 60.0)) * (1.0 - surf.y * (1.0 - n));
+}
+float tube_billow(float3 rel, float q, float4 tn, out float relief, float t, float3 ab, float s, float rho, float3 d, float lit, float lvl, bool soot, bool fire, bool in_air, float zmax)
+{
+	Billow B;
+	float L = max(length(ab), 1e-6);
+	s = max(s, 1e-3);
+	float3 ax = ab / L;
+	float al = dot(rel, ax), da = dot(d, ax), tau0 = 1.7724538509 * rho * s;
+	float3 perp = rel - ax * al, dp = d - ax * da;
+	B.spin = fire ? surf4.z : soot ? surf4.x * saturate(lvl) : in_air ? lvl : tn.z;
+	B.gone = soot && !fire ? surf4.y * smoothstep(0.45, 1.0, lvl) : 0.0;
+	B.soot = soot; B.fire = fire; B.air_f = (soot && !fire) || in_air; B.no = tn.xyz; B.ks = fire ? surf3.z : soot ? lerp(surf2.y, surf3.y, saturate(lvl)) : 0.0;
+	const float lev = B.air_f ? log2(s / BILLOW_S) : lvl;
+	B.ax = ax; B.L = L; B.s = s; B.lit = lit; B.x0 = tn.x; B.x1 = tn.y;
+	const float3 side = abs(ax.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0);
+	B.e1 = normalize(cross(ax, side)); B.e2 = cross(ax, B.e1);
+	float tpm = order.w / s, pix = noise3.y * max(t, 0.0);
+	B.tpm = tpm; B.pix = pix;
+	B.w = pix > 0 ? saturate(16.0 / tpm / pix / 2.0 - 0.5) : 1.0;
+	B.m = floor(lev);
+	float bl = lev - B.m;
+	B.b = bl * bl * (3.0 - 2.0 * bl); B.bn = 1.0 / sqrt((1.0 - B.b) * (1.0 - B.b) + B.b * B.b);
+	B.k0 = 0.65 * exp2(-B.m);   // (lumps half again as long as they are wide)
+	B.Lg = normalize(float3(0, 1.0 - lit, 0) + sunDir.xyz * lit + float3(0, 1e-3, 0));
+	B.thick = 1.0 - exp(-(soot ? 1.2 : 0.35) * tau0);
+	const float near_k = pix > 0 ? saturate((s / pix - 8.0) / 12.0) : 1.0;
+	float v1 = 0, r1 = 1, v2 = 0, r2 = 1;
+	[branch] if (near_k < 1)
+	{
+		float dl = max(length(dp), 0.2), h = sqrt(max(clamp(log(1.0 + tau0), 0.2, 2.5) - q, 0.0)) * s;
+		v1 = billow_at(B, perp - dp * (h / dl), al - da * h / dl, q, r1);
+	}
+	[branch] if (near_k > 0)
+	{
+		float sn2 = max(dot(dp, dp), 1e-4), tc = t - dot(perp, dp) / sn2;
+		float3 pc = perp + dp * (tc - t);
+		float hf = sqrt(max(4.84 * s * s - dot(pc, pc), 0.0) / sn2);
+		float A = max(tc - hf, 0.0), E = min(tc + hf, zmax);
+		if (abs(da) > 1e-3)
+		{
+			float e = 2.0 * s, u0 = t + (-e - al) / da, u1 = t + (L + e - al) / da, A0 = A, E0 = max(A, E);
+			A = clamp(min(u0, u1), A0, E0); E = clamp(max(u0, u1), A0, E0);
+		}
+		if (E < A) E = A;
+		{
+			float h = max(E - A, 0.02 * s) / BILLOW_STEPS, sv = 0, sw = 0, sl = 0, st = 0, Tr = 1;
+			[loop] for (int k = 0; k < BILLOW_STEPS; k++)
+			{
+				float tk = A + h * (k + 0.5);
+				float3 p = perp + dp * (tk - t);
+				float qk = dot(p, p) / (s * s), wk = max(exp(-qk), 1e-9), l;
+				float vk = billow_at(B, p, al + da * (tk - t), qk, l), o = 1.0 - exp(-rho * wk * vk * h);
+				sv += wk * vk; sw += wk; sl += Tr * (o + 1e-6) * l; st += Tr * (o + 1e-6); Tr *= 1.0 - o;
+			}
+			v2 = sv / sw; r2 = sl / st;
+		}
+	}
+	relief = lerp(r1, r2, near_k);
+	return lerp(v1, v2, near_k);
+}
+float tube_erosion(float3 rel, float q, float4 tn, out float relief, float t, float3 ab, float s, float rho, float3 d, float zmax)
+{
+	[branch] if (tn.w >= 1000.0)
+	{
+		const bool in_air = tn.w >= 600000.0, fire = !in_air && tn.w >= 400000.0, soot = !in_air && tn.w >= 200000.0;   // (+ 200000: a burning wreck's; + 400000: its flames; + 600000: a missile's, in the air)
+		tn.w -= in_air ? 600000.0 : fire ? 400000.0 : soot ? 200000.0 : 0.0;
+		const float k = floor(tn.w / 1000.0);
+		return tube_billow(rel, q, tn, relief, t, ab, s, rho, d, (k - 1.0) * 0.01, (tn.w - 1000.0 * k - 200.0) / 20.0, soot, fire, in_air, zmax);   // (its packing: impacts_bin.hpp)
+	}
 	relief = 1.0;
 	// in the smoke's own coordinates: impacts_sim.hpp tube_erosion, line for line
 	float L = max(length(ab), 1e-6);
@@ -449,6 +597,12 @@ PSOut ps_main(VSOut i)
 		if (raw > 1e-7) zmax = camU.w / raw * dl;  // reversed infinite depth: view depth = near / raw; along the unit ray x dl
 	}
 
+	// the cockpit is sealed (the project lead 2026-12-20: "the missile trails are visible in the cockpit"): flying through
+	// smoke - a missile's just fired from the wing - it also filled the half metre between the eye and the panel, the canopy
+	// frame and the mirrors. Nothing of ours in front of anything nearer than this: only a cockpit is that close to a camera.
+	const float COCKPIT_FROM = 2.5, COCKPIT_TO = 3.5;   // m: none nearer, all of it farther
+	const float outside = smoothstep(COCKPIT_FROM, COCKPIT_TO, zmax);
+	if (outside <= 0.0) discard;
 	float tau = 0, wsum = 0, zt = 0, zw = 0;
 	float dbg_rl = 0, dbg_blob = 0, dbg_dark_b = 0, dbg_dark_t = 0;   // (and the near-black contributions: puffs, tubes)   // (debug_tint: the relief and the puffs' share, weighted by smoke)
 	float3 em = 0;
@@ -498,7 +652,7 @@ PSOut ps_main(VSOut i)
 			{
 				float rl = 1.0;
 				[branch] if (noise.w >= 0.5 && T.nz.w > 0 && (I * T.rho >= 1e-3 || I * max(T.em.x, max(T.em.y, T.em.z)) >= 1e-3))
-					I *= tube_erosion(d * tp - T.a, tq, T.nz, rl, tp, T.b - T.a, T.s);
+					I *= tube_erosion(d * tp - T.a, tq, T.nz, rl, tp, T.b - T.a, T.s, T.rho, d, zmax);
 				tau += I * T.rho; if (ordered) db_add(db, I * T.rho, tp, relief_lift(T.col, rl)); else kb_add(kb, I * T.rho, tp, T.s, relief_lift(T.col, rl)); em += T.em * I; wsum += I;
 				dbg_rl += I * T.rho * rl;
 				{ float3 cc = relief_lift(T.col, rl); if (max(cc.r, max(cc.g, cc.b)) < 0.05) dbg_dark_t += I * T.rho; }
@@ -507,6 +661,8 @@ PSOut ps_main(VSOut i)
 			}
 		}
 	}
+	tau *= outside; em *= outside;
+	if (ordered) { [unroll] for (int bo = 0; bo < DEPTH_BINS; bo++) db[bo] *= outside; }
 	float a = 1.0 - exp(-tau);
 	float3 smoke = tau > 1e-9 ? (ordered ? db_premult(db) : kb_colour(kb, lsharp) * a) : 0;
 	em *= oc_through(oc);   // the fire behind our smoke is hidden by it

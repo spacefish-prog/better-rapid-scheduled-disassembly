@@ -55,13 +55,12 @@ local R = {
 	any_heading = true,             -- each from its own heading across the field (runway, same_track unused); false = the runway
 	cross_m = {-3000, 3000},        -- (any_heading) passing this far beside the field
 	ceiling_m = 2100,               -- ... and never above this (sea level): under the cloud deck (the project lead: 7500 ft)
-	-- every target at this height above sea level instead (alt_m / ceiling_m unused): in the cloud deck, so the bursts
-	-- are in cloud (the project lead 2026-12-18: "put all targets in the clouds first off 10,300 feet or above"; before,
-	-- 17,000 ft above the deck); nil = alt_m
-	msl_m = 10300 * 0.3048,
-	-- a share below the cloud layer at low_msl_m (the project lead 2026-12-18, earlier: "some ... below the cloud layer at
-	-- 6000ft"); none for now: all in the clouds
-	low_share = 0, low_msl_m = 6000 * 0.3048,
+	-- every target at this height above sea level instead (alt_m / ceiling_m unused); and low_share of
+	-- them, in turn, at low_msl_m (the project lead 2026-12-20: "the cloud deck is at 8500 feet, spawn some planes
+	-- above and some below (50/50)"); msl_m nil = alt_m
+	-- (the project lead later that day: "move all targets below cloud deck <9500ft": 7500 ft and 6000 ft, in turn)
+	msl_m = 7500 * 0.3048,
+	low_share = 0.5, low_msl_m = 6000 * 0.3048,
 	planes = {
 		{"F-16C_50", 230}, {"F-15C", 240}, {"FA-18C_hornet", 230}, {"F-4E-45MC", 240}, {"F-5E-3", 220},
 		{"A-10C", 170}, {"AV8BNA", 200}, {"Tornado IDS", 240}, {"F-14B", 240}, {"B-1B", 250},
@@ -212,7 +211,12 @@ local function spawn_air()
 	local p2 = {x = ox + dx * R.past_km * 1500, y = oz + dz * R.past_km * 1500}
 	local gnd = land.getHeight(p0)
 	local galt = math.min(math.max(land.getHeight(p1), gnd) + alt, R.ceiling_m)
-	if R.msl_m and not helo then galt = (math.random() < (R.low_share or 0)) and R.low_msl_m or R.msl_m end
+	if R.msl_m and not helo then   -- (in turn, not by chance: the share is exact)
+		R.low_due = (R.low_due or 0) + (R.low_share or 0)
+		local low = R.low_due >= 1 - 1e-9
+		if low then R.low_due = R.low_due - 1 end
+		galt = low and R.low_msl_m or R.msl_m
+	end
 	R.seq = R.seq + 1
 	local name = string.format("MFX range %s %d", t[1], R.seq)
 	local wp = function(p) return {x = p.x, y = p.y, alt = galt, alt_type = "BARO", speed = spd, type = "Turning Point", action = "Turning Point", task = {id = "ComboTask", params = {tasks = {}}}} end

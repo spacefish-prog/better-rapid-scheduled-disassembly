@@ -32,15 +32,21 @@ coalition.addGroup = function(cid, cat, g)
 		else for i, u in ipairs(g.units) do if u.type ~= b.units[i][1] then bad = bad + 1 end end end
 		local here = string.format("%.1f %.1f", g.units[1].x, g.units[1].y)
 		SAM_AT = SAM_AT or {}
-		SAM_AT[kind or "?"] = SAM_AT[kind or "?"] or here
-		if here ~= SAM_AT[kind or "?"] then bad = bad + 1 end
+		-- (as many places as sam_bearings gives, never more)
+		if not SAM_AT[here] then SAM_AT[here] = true; N_AT = (N_AT or 0) + 1 end
+		if N_AT > #(mfx_range.sam_bearings or {0}) then bad = bad + 1 end
 		KINDS = KINDS or {}
 		KINDS[#KINDS + 1] = kind
 	end
 	if cat ~= 2 and not (#g.route.points == 3 and g.units[1].alt and g.units[1].speed) then bad = bad + 1 end
-	-- every target at msl_m when it is set (above the cloud deck: the project lead 2026-12-18, 17,000 ft), else under the deck
-	if cat ~= 2 and (mfx_range.msl_m and math.abs(g.units[1].alt - mfx_range.msl_m) > 0.5 or not mfx_range.msl_m and g.units[1].alt > 2100) then bad = bad + 1 end
-	if cat ~= 2 then   -- along the runway, either way
+	-- every target at msl_m or low_msl_m when set (above the cloud deck and below it), else under the deck
+	if cat ~= 2 then
+		local alt, R = g.units[1].alt, mfx_range
+		local hi, lo = R.msl_m and math.abs(alt - R.msl_m) < 0.5, R.msl_m and (R.low_share or 0) > 0 and math.abs(alt - R.low_msl_m) < 0.5
+		if R.msl_m and not (hi or lo) or not R.msl_m and alt > 2100 then bad = bad + 1 end
+		N_HI = (N_HI or 0) + (hi and 1 or 0); N_LO = (N_LO or 0) + (lo and 1 or 0)
+	end
+	if cat ~= 2 and not mfx_range.any_heading then   -- along the runway, either way
 		local p0, p2 = g.route.points[1], g.route.points[3]
 		local h = math.deg(math.atan2(p2.y - p0.y, p2.x - p0.x)) % 180
 		if math.abs(h - 82) > 1 then bad = bad + 1 end
@@ -78,7 +84,8 @@ for _ in pairs(groups) do left = left + 1 end
 if mfx_range.hold then   -- held on one kind: every battery that kind
 	for _, k in ipairs(KINDS or {}) do if k ~= mfx_range.hold then bad = bad + 1 end end
 elseif KINDS and #KINDS >= 2 and KINDS[1] == KINDS[2] then bad = bad + 1 end   -- the next battery is another kind
+if mfx_range.msl_m and math.abs(N_LO - (mfx_range.low_share or 0) * (N_HI + N_LO)) > 1 then bad = bad + 1 end   -- low_share of them low, exactly
 print("RANGE kinds " .. table.concat(KINDS or {}, " "))
 print(string.format("RANGE sams %d aircraft %d emptied %d errors %d bad %d left %d", n_sam, n_air, n_out, errs, bad, left))
--- the reload: asked once, after the fifth launch (T 80) and its 25 s to play out
+-- the reload: asked once, after the fifth launch (four batteries sharing this stub's count: T 50) and its 25 s to play out
 print(string.format("RELOAD at %s", tostring(RELOAD_AT)))

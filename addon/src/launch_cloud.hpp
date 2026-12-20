@@ -121,6 +121,7 @@ struct LaunchCfg {
 		c.n_exh = n(n_exh); c.n_dust = n(n_dust); c.n_chunks = n(n_chunks); c.n_embers = n(n_embers);
 		return c;
 	}
+	static constexpr int CFG_SLOT = 5;
 	explicit LaunchCfg(const Json& cfg)
 	{
 		const Json& c = cfg["launch_cloud"];

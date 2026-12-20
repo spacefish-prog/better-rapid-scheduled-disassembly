@@ -105,6 +105,7 @@ struct WreckCfg {
 	double st_head_m = 0.12, st_flame_m = 2.5, st_wisp_m = 0.08, st_wisp_grow = 0.35;
 	double sp_rate = 20.0, sp_tau = 4.0, sp_st_rate = 15.0, sp_life_lo = 0.6, sp_life_hi = 1.8, sp_dv = 6.0;
 	double sp_vt_lo = 8, sp_vt_hi = 18, sp_glow = 1.5, sp_shutter_s = 0.05;
+	static constexpr int CFG_SLOT = 4;
 	explicit WreckCfg(const Json& cfg)
 	{
 		const Json& w = cfg["wreck"];
@@ -320,12 +321,15 @@ struct WreckBody {
 	std::shared_ptr<LiveTrail> trail;
 	double burn_end = -1;   // a broken-off piece: when its fire starts burning out (model time); -1 = burns until down
 	double t_ign = 0;      // when its own fire catches (model time): the main wreck's is Wreck::t_ign, each piece its own
+	double fallen = 0;     // how far through the air it has come (m)
+	double drag_a = 0;     // what the air holds it back with, per kg (m/s2; smoothed over ~0.5 s): its smoke's wake
 	double debris_t = 0;   // when it starts shedding streamers and sparks (model time)
 };
 
 struct Wreck {
 	uint64_t id = 0, seed = 1;
 	int kind = 1;
+	double mass = 15000;   // (kg)
 	double t_kill = 0, t_sim = 0, span = 12, length = 15;
 	double t_ign = 0;   // when its fire catches: 1 .. 5 s after the kill (WreckCfg onset)
 	V3 wind, p0, gdir = V3(1, 0, 0), lift_dir = V3(0, 1, 0);
@@ -414,7 +418,6 @@ inline V3 rotate(const V3& x, const V3& axis_angle)
 // a new wreck from the kill packet; `trail0`, when the aircraft was already trailing smoke, becomes its main body's
 inline Wreck make_wreck(const KillIn& k, const WreckCfg& wc, const DamageCfg& dc, std::shared_ptr<LiveTrail> trail0)
 {
-	(void)dc;
 	const AirIn& a = k.a;
 	Wreck W;
 	W.id = a.id; W.kind = a.kind; W.type = a.type;
@@ -428,6 +431,8 @@ inline Wreck make_wreck(const KillIn& k, const WreckCfg& wc, const DamageCfg& dc
 	}
 	W.span = a.span > 0 ? a.span : (a.kind == 2 ? 14.0 : 12.0);
 	W.length = a.length > 0 ? a.length : W.span * 1.2;
+	// (no mass sent: by its span - a fighter 15 t, a B-52 230 t)
+	W.mass = a.mass > 0 ? a.mass : (a.kind == 2 ? 5000.0 * std::pow(W.span / 14.0, 2.0) : 15000.0 * std::pow(W.span / 11.4, 1.7));
 	W.wind = a.wind; W.p0 = a.p; W.sp0 = len(a.v - a.wind);
 	const V3 vh(a.v.x, 0, a.v.z);
 	// the way the hook sampled the ground (mfx_logic.lua kill_packet: the same tests)
@@ -449,6 +454,7 @@ inline Wreck make_wreck(const KillIn& k, const WreckCfg& wc, const DamageCfg& dc
 		b.ax[0] = nose; b.ax[1] = right; b.ax[2] = up;
 		b.w = norm(R.normal3()) * R.uni(wc.tumble_lo, wc.tumble_hi) * (i == 0 ? 1.0 : 1.6);
 		b.vt = R.uni(wc.vt_lo, wc.vt_hi) * (i == 0 ? 1.0 : 1.15);
+		b.drag_a = std::min(9.81 * dot(a.v - a.wind, a.v - a.wind) / (b.vt * b.vt) * std::exp(-std::max(a.p.y, 0.0) / 8500.0), 50.0);
 		if (i == 0 && trail0) b.trail = trail0;
 		else { b.trail = std::make_shared<LiveTrail>(); b.trail->seed = W.seed + 7919ull * uint64_t(i + 1); }
 		b.trail->carry = wc.carry_s;
@@ -522,7 +528,18 @@ inline void feed_body(const Wreck& W, WreckBody& b, const WreckCfg& wc, const Da
 	a.length = 1e-6;   // the emitter is a.p itself
 	a.span = W.span * std::sqrt(b.share);
 	a.damage = dc.on ? 1.0 : 0.0;   // damage smoke switched off: no wreck smoke either
-	trail_feed(*b.trail, a, dc);
+	LiveTrail& T = *b.trail;
+	T.emit_s = dc.fire.on && W.burns ? dc.fire.every_s : -1;   // (switched live: at once)
+	trail_feed(T, a, dc);
+	// by its physics (plume.hpp fire_lay): the soot and heat of its burning fuel, the air its fall drags along
+	if (!dc.fire.on || !W.burns) return;
+	const bool piece = &b != &W.bodies[0];
+	// (a big aircraft burns over less of itself: a wing root, an engine or two - by the 0.7th power of its size, a fighter's as is)
+	const double S = W.span * W.length, A = dc.fire.area * S * std::pow(std::max(S, 200.0) / 200.0, -0.3) * std::sqrt(W.fuel) * (piece ? b.share : 1.0);
+	const double agl = a.p.y - W.ground_at(a.p), drag = W.mass * b.share * b.drag_a;
+	auto lay = [&](const V3& p, double t, const V3& v) { return fire_lay(dc.fire, A, drag, p, t, v, W.wind, agl, piece ? wc.piece_smoke : 1.0, b.fallen, double(T.seed % 251)); };
+	trail_lay(T, dc.fire.p, [&](const TrailSample& q) { return q.kill ? lay(q.p, q.t, q.v) : PlumeLaid(); });
+	T.pl_now = lay(a.p, a.t, a.v);
 }
 
 // a report of DCS's wreck: the main piece follows it from now on (pulled onto it smoothly in advance())
@@ -597,6 +614,7 @@ inline void advance(Wreck& W, double now, const WreckCfg& wc, const DamageCfg& d
 			const V3 vrel = b.v - W.wind;
 			const V3 acc = V3(0, -9.81, 0) + W.lift_dir * (9.81 * lift_g) - vrel * (k * len(vrel));
 			b.v = b.v + acc * dt;
+			const V3 v0 = b.v - acc * dt;
 			b.p = b.p + b.v * dt;
 			for (auto& x : b.ax) x = rotate(x, b.w * dt);
 			// following DCS's wreck: pulled onto where its last report puts it now (never a jump), at its speed
@@ -617,6 +635,13 @@ inline void advance(Wreck& W, double now, const WreckCfg& wc, const DamageCfg& d
 					t = norm(t - n * dot(t, n));
 					b.ax[0] = n; b.ax[2] = t; b.ax[1] = cross(n, t);
 				}
+			}
+			{   // the air's hold on it, from how it really moves: whatever of its acceleration is not gravity, against its way
+				// through the air (pulled onto DCS's wreck: that one's; a jump as its reports start is not a drag)
+				const V3 vr = b.v - W.wind;
+				b.fallen += len(vr) * dt;
+				const double s = len(vr), d = s > 1 ? std::clamp(-dot((b.v - v0) * (1.0 / dt) + V3(0, 9.81, 0), vr) / s, 0.0, 50.0) : 0.0;
+				b.drag_a += (d - b.drag_a) * (1.0 - std::exp(-dt / 0.5));
 			}
 			// the ground: DCS says when its wreck is down (it stops where DCS's did: pulled there, never a jump); without
 			// reports, the ground along the track
@@ -795,6 +820,31 @@ inline void burning_primitives(const Wreck& W, size_t bi, double now, const Wrec
 		const double letgo = std::min(sp * wc.fire_swept_s * smooth01(0.55, 1.0, a) * a * cyc / 0.3, 0.5 * Lk);   // the root torn off (fading)
 		const V3 root = b.p + o + down * letgo;
 		const double wav = 6.2832 * u(10), wf = 5.0 + 4.0 * u(11);
+		if (noise && P.nz.s_fire > 0 && P.nz.b_nk > 0) {   // a tongue: one tapering, wavering flame with a torn edge (tube_billow, Tube::fire)
+			const int K = 5;
+			auto at_s = [&](double s) { return root + down * (Lk * 1.15 * s) + (side * std::sin(wav + wf * s - 9.0 * age_s) + side2 * std::cos(wav * 1.7 + wf * 0.8 * s - 7.0 * age_s)) * (0.55 * r * s); };
+			double shim = 1.0;
+			if (out_on > 0) {   // (burning out: shimmer and brief flashes, as below)
+				shim = 0.55 + 0.45 * std::sin(41.0 * now + 6.2832 * u(6)) * std::sin(17.0 * now + 3.1 * u(10));
+				if ((trail_hash(h2 ^ (uint64_t(std::floor(now / 0.07)) * 0x9E3779B97F4A7C15ull)) & 0xFF) < 32) shim *= 2.2;
+			}
+			for (int j = 0; j < K; j++) {
+				const double s0 = double(j) / K, s1 = double(j + 1) / K, sm = 0.5 * (s0 + s1);
+				Tube F{};
+				F.a = at_s(s0); F.b = at_s(s1);
+				F.s = BILLOW_S * r * (0.75 * std::pow(1.0 - sm, 0.7) + 0.1) * (0.55 + 0.45 * smooth01(0.0, 0.3, a));
+				const double hj = std::clamp(hot * (1.0 - 0.6 * sm), 0.0, 1.0);
+				double hue = std::clamp(0.25 + 0.75 * (1.0 - hj), 0.0, 1.0); hue += (1.0 - hue) * out_red;
+				F.em = glow_color(hue) * (wc.fire_glow * 0.5 * std::pow(hj, 1.2) * fade * (0.7 + 0.6 * u(6)) * out_k * shim / (1.7725 * F.s) * 1.6);
+				F.fire = true; F.lit = 0; F.nk = P.nz.b_nk; F.lvl = 0;
+				F.rho = 0.28 * wc.fire_glow * std::pow(hj, 1.2) * fade * out_k / (1.7725 * F.s); F.col = V3(0.95, 0.46, 0.12) * hj;   // (it hides what is behind it)
+				const double so = double(h2 % 4096), st = 0.7 * F.nk * Lk / std::max(r, 1e-3) / K;   // (streaming: the tongue runs on past its root)
+				F.no = V3(so + st * j - std::fmod(60.0 * age_s, 4096.0), so + st * (j + 1) - std::fmod(60.0 * age_s, 4096.0), 20.0 * age_s);
+				F.ja = F.jb = std::min(0.5 * len(F.b - F.a), F.s);
+				P.tubes.push_back(F);
+			}
+			continue;
+		}
 		const int K = 4;
 		const V3 a2 = down;
 		for (int j = 0; j < K; j++) {
@@ -1039,7 +1089,7 @@ inline void fire_light(Prims& P, double k)
 		ls.push_back({b.c, b.em * std::max(r / 3.0, 0.5), 4.0 * r * r});
 	}
 	for (auto& t : P.tubes)
-		if (mx(t.em) > 1e-3) ls.push_back({(t.a + t.b) * 0.5, t.em * std::max(t.s / 3.0, 0.5) * std::min(len(t.b - t.a) / std::max(2.0 * t.s, 1e-3), 4.0), 4.0 * std::max(t.s * t.s, 0.25)});
+		if (mx(t.em) > 1e-3) ls.push_back({(t.a + t.b) * 0.5, t.em * std::max(t.s / 3.0, 0.5) * std::min(len(t.b - t.a) / std::max(2.0 * t.s, 1e-3), 4.0) * (t.fire ? 2.0 : 1.0), (t.fire ? 36.0 : 4.0) * std::max(t.s * t.s, 0.25)});   // (a flame's core and sleeve are thinner than the fire they stand for: it shines as far as that)
 	if (ls.empty()) return;
 	if (ls.size() > 32) {
 		std::nth_element(ls.begin(), ls.begin() + 32, ls.end(), [&](const Lt& a, const Lt& b) { return mx(a.col) * a.R2 > mx(b.col) * b.R2; });
@@ -1057,7 +1107,11 @@ inline void fire_light(Prims& P, double k)
 	}
 	for (auto& t : P.tubes) {
 		if (t.rho <= 0 || mx(t.em) > 1e-3) continue;
-		t.em += at((t.a + t.b) * 0.5) * (k / std::max(t.s / 3.0, 0.5));
+		// (a plume by its physics is as wide as the air has made it already in the flames: it shines by the soot in it, not
+		// by its width - thin, it let a bright furry sleeve stand round the fire)
+		if (t.fire) continue;
+		const double th = t.soot && t.lit >= 0 ? 0.35 * (1.0 - std::exp(-t.rho * t.s)) : 1.0;
+		t.em += at((t.a + t.b) * 0.5) * (k * th / std::max(t.s / 3.0, 0.5));
 	}
 }
 
